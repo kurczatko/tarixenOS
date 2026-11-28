@@ -9,6 +9,7 @@
 #include <graphics/czcionka.h>
 #include <graphics/okno.h>
 #include <fs/system_plikow.h>
+#include <kernel/apps/img_decode.h>
 #include <kernel/sys/zegar.h>
 #include <drivers/bluetooth/bluetooth.h>
 #include <drivers/baterie/bateria.h>
@@ -21,10 +22,8 @@
 #endif
 #define DOCK_WYSOKOSC_PX    60
 #define DOCK_MARGINES_DOLNY 10
-#define DOCK_MAG_GORA       28    /* miejsce nad dockiem na powiekszone ikony */
-/* gorna krawedz pasa, ktory przerysowujemy razem z dockiem */
+#define DOCK_MAG_GORA       28
 #define DOCK_PAS_Y          (EKRAN_WYSOKOSC - DOCK_MARGINES_DOLNY - DOCK_WYSOKOSC_PX - DOCK_MAG_GORA)
-/* gorna krawedz samego szkla docka */
 #define DOCK_SZKLO_Y        (DOCK_PAS_Y + DOCK_MAG_GORA)
 #define OKNA_DOL_MAKS       (DOCK_SZKLO_Y - 6)
 extern void menu_start_rysuj_dock(void);
@@ -33,13 +32,11 @@ extern void okno_odrysuj_dolny_pas(void);
 #define CURSOR_W 12
 #define CURSOR_H 18
 #define KOLOR_TLA 0x0098C74C
-#define KOLOR_PASKA_ZADAN 0x002D3E50   /* uzywany przez rozmyj_prostokat (okna) */
+#define KOLOR_PASKA_ZADAN 0x002D3E50
 
-/* ---- wyglad gornego paska (ciemne, rozmazane szklo) ---- */
 #define KOLOR_SZKLO_GORNE 0x001E293B
 #define SZKLO_GORNE_ALFA  130
 
-/* ---- polozenie elementow po prawej stronie gornego paska ---- */
 #define CZAS_X       (EKRAN_SZEROKOSC - 72)
 #define CZAS_Y       8
 #define INTERNET_X   (EKRAN_SZEROKOSC - 92)
@@ -49,19 +46,21 @@ extern void okno_odrysuj_dolny_pas(void);
 #define KAM_TOP_X    (EKRAN_SZEROKOSC - 120)
 #define KAM_TOP_Y    4
 
-static inline uint8_t vbe_read8(volatile uint8_t *base, uint32_t off) {
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Warray-bounds"
-    volatile char *p = (volatile char *)base;
-    return *(volatile uint8_t *)(p + off);
-#pragma GCC diagnostic pop
-}
 #define KOLOR_TEKST_BIALY 0x00FFFFFF
 
 #define NAPIS_SZEROKOSC (27 * 8)
 #define NAPIS_X (EKRAN_SZEROKOSC - NAPIS_SZEROKOSC - 16)
 #define NAPIS_Y (DOCK_SZKLO_Y - 22)
 #define NAPIS_WYSOKOSC 8
+
+static inline uint8_t vbe_read8(volatile uint8_t *base, uint32_t off)
+{
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Warray-bounds"
+    volatile char *p = (volatile char *)base;
+    return *(volatile uint8_t *)(p + off);
+#pragma GCC diagnostic pop
+}
 
 static volatile uint8_t *pamiec_graficzna = (volatile uint8_t *)0xFD000000;
 static uint32_t framebuffer_pitch = EKRAN_SZEROKOSC * 4;
@@ -105,23 +104,42 @@ uint32_t *obraz = (uint32_t *)0x00400000;
 #define TAPETA_BITMAPA_ADRES 0x02000000u
 #define TAPETA_BITMAPA_BAJTY (EKRAN_SZEROKOSC * EKRAN_WYSOKOSC * 4u)
 #define PLIK_TAPETA_CIEMNA "TAPETA.BMP"
-#define PLIK_TAPETA_JASNA "TAPETAJ.BMP"
+#define PLIK_TAPETA_JASNA  "TAPETAJ.BMP"
+#define PLIK_TAPETA_CFG    "TAPETA.CFG"
 static uint32_t *tapeta_bitmapa = (uint32_t *)TAPETA_BITMAPA_ADRES;
 static int tapeta_bitmapa_wczytana;
 static int tapeta_jasna;
 static uint32_t kolor_tapety = KOLOR_TLA;
 static int tapeta_gradientowa = 1;
+/* Nazwa aktualnej tapety-obrazu w biezacym katalogu (8.3 + kropka + ext). */
+static char tapeta_plik[13] = PLIK_TAPETA_CIEMNA;
 
-/* Bufor na surowy plik BMP: lezy w pamieci zaraz za bitmapa tapety
- * (zaokraglony w gore do 1 MB).
- */
+/* Bufor na surowy plik obrazu tapety (zaraz za bitmapa tapety, zaokraglony do 1 MB). */
 #define TAPETA_BMP_BUF_ADRES (TAPETA_BITMAPA_ADRES + ((TAPETA_BITMAPA_BAJTY + 0xFFFFFu) & ~0xFFFFFu))
 #define TAPETA_BMP_BUF_MAX   (10u * 1024u * 1024u)
-/* Full HD 1920x1080: 24 bpp = 6.2 MB, 32 bpp = 8.3 MB (+ naglowki).
- * Razem z bitmapa tapety (8.3 MB) uzywamy pamieci do ok. 0x03200000,
- * czyli potrzeba > 50 MB RAM-u. */
-static int bmp_src_x[EKRAN_SZEROKOSC];
-static uint8_t *const bmp_file_buf = (uint8_t *)TAPETA_BMP_BUF_ADRES;
+static uint8_t *const tapeta_file_buf = (uint8_t *)TAPETA_BMP_BUF_ADRES;
+
+/* Bufory robocze dekodera. Ten sam obszar co w browser.c: przegladarka i tapeta
+ * nigdy nie dekoduja jednoczesnie (tapeta dekoduje tylko przy zmianie tapety). */
+#define TAPETA_WORK_A_ADRES  0x04100000u
+#define TAPETA_WORK_A_BYTES  (17u * 1024u * 1024u)
+#define TAPETA_WORK_B_ADRES  (TAPETA_WORK_A_ADRES + TAPETA_WORK_A_BYTES)
+#define TAPETA_WORK_B_BYTES  (7u * 1024u * 1024u)
+#define TAPETA_WORK_C_ADRES  (TAPETA_WORK_B_ADRES + TAPETA_WORK_B_BYTES)
+#define TAPETA_GIF_ADRES     (0x03400000u + 9u * 1024u * 1024u + (uint32_t)740u * 460u * 4u)
+static struct img_buffers tapeta_bufs;
+
+static void tapeta_bufs_setup(void)
+{
+    tapeta_bufs.work_a = (uint8_t *)TAPETA_WORK_A_ADRES;
+    tapeta_bufs.work_a_max = (uint32_t)TAPETA_WORK_A_BYTES;
+    tapeta_bufs.work_b = (uint8_t *)TAPETA_WORK_B_ADRES;
+    tapeta_bufs.work_b_max = (uint32_t)TAPETA_WORK_B_BYTES;
+    tapeta_bufs.work_rgb = (uint32_t *)TAPETA_WORK_C_ADRES;
+    tapeta_bufs.work_rgb_max = 1920u * 1088u;
+    tapeta_bufs.gif_index = (uint8_t *)TAPETA_GIF_ADRES;
+    tapeta_bufs.gif_index_max = 1920u * 1080u;
+}
 
 static uint32_t kolor_tla_dla_x(int x)
 {
@@ -159,10 +177,7 @@ static void narysuj_tlo_poziome(int y0, int y1)
 }
 
 /* ====================================================================
- * SZKLO: rozmyte, zaokraglone, polprzezroczyste tlo (gorny pasek, dock,
- * menu rozwijane). z_obrazu = 0: rozmywa sama tapete (wynik zawsze taki
- * sam, mozna rysowac wielokrotnie), z_obrazu = 1: rozmywa to, co jest
- * teraz w buforze (okna pod spodem).
+ * SZKLO: rozmyte, zaokraglone, polprzezroczyste tlo.
  * ==================================================================== */
 static const int gauss_kernel[9] = {1, 4, 9, 14, 16, 14, 9, 4, 1};
 #define GAUSS_SUM 72
@@ -207,7 +222,6 @@ void rysuj_szklo(int x, int y, int w, int h, int promien, uint32_t tint,
     if (promien > w / 2) promien = w / 2;
     if (promien > h / 2) promien = h / 2;
 
-    /* przebieg poziomy: wiersze od y-4 do y+h+3 */
     for (int ty = 0; ty < h + 8; ty++) {
         int sy = y + ty - 4;
         for (int px = 0; px < w; px++) {
@@ -220,11 +234,10 @@ void rysuj_szklo(int x, int y, int w, int h, int promien, uint32_t tint,
                 b += (p & 0xFF) * wag;
             }
             szklo_temp[(uint32_t)ty * EKRAN_SZEROKOSC + (uint32_t)px] =
-                (r / GAUSS_SUM << 16) | (g / GAUSS_SUM << 8) | (b / GAUSS_SUM);
+                ((r / GAUSS_SUM) << 16) | ((g / GAUSS_SUM) << 8) | (b / GAUSS_SUM);
         }
     }
 
-    /* przebieg pionowy + tint + ramka + zaokraglone rogi */
     for (int i = 0; i < h; i++) {
         int py = y + i;
         if (py < 0 || py >= EKRAN_WYSOKOSC) continue;
@@ -241,7 +254,7 @@ void rysuj_szklo(int x, int y, int w, int h, int promien, uint32_t tint,
                 g += ((p >> 8) & 0xFF) * wag;
                 b += (p & 0xFF) * wag;
             }
-            uint32_t c = (r / GAUSS_SUM << 16) | (g / GAUSS_SUM << 8) | (b / GAUSS_SUM);
+            uint32_t c = ((r / GAUSS_SUM) << 16) | ((g / GAUSS_SUM) << 8) | (b / GAUSS_SUM);
             c = mieszaj_alfa(c, tint, alfa);
             if (promien > 0 && (i == 0 || i == h - 1 || px == in || px == w - in - 1))
                 c = mieszaj_alfa(c, 0x00FFFFFF, i == 0 ? 130 : 80);
@@ -250,7 +263,6 @@ void rysuj_szklo(int x, int y, int w, int h, int promien, uint32_t tint,
     }
 }
 
-/* fragment gornego paska (szklo + cienka dolna kreska) */
 static void szklo_gorne(int x, int w)
 {
     rysuj_szklo(x, 0, w, PASEK_GORNY_WYSOKOSC, 0, KOLOR_SZKLO_GORNE, SZKLO_GORNE_ALFA, 0);
@@ -263,7 +275,7 @@ static void narysuj_ikone_internetu(void)
         0x03F0, 0x0C0C, 0x1002, 0x23C1, 0x2C31, 0x3019, 0x3019,
         0x3019, 0x2C31, 0x23C1, 0x1002, 0x0C0C, 0x03F0, 0x0000
     };
-    uint32_t kolor = internet_dostepny ? KOLOR_BIALY : KOLOR_SZARY;
+    uint32_t kolor = internet_dostepny ? KOLOR_TEKST_BIALY : 0x00808080;
     for (int pion = 0; pion < 14; pion++) {
         for (int poziom = 0; poziom < 12; poziom++) {
             if (bitmapa[pion] & (0x0800 >> poziom))
@@ -274,7 +286,7 @@ static void narysuj_ikone_internetu(void)
 
 static void narysuj_czas_paska(void)
 {
-    rysuj_tekst_chicago(CZAS_X, CZAS_Y, czas_paska, KOLOR_BIALY);
+    rysuj_tekst_chicago(CZAS_X, CZAS_Y, czas_paska, KOLOR_TEKST_BIALY);
 }
 
 void ustaw_czas_paska(const char *czas)
@@ -283,7 +295,6 @@ void ustaw_czas_paska(const char *czas)
     while (czas[i] && i < 8) { czas_paska[i] = czas[i]; i++; }
     czas_paska[i] = 0;
     while (i < 8) czas_paska[i++] = ' ';
-    /* najpierw odtwarzamy szklo pod zegarem, zeby cyfry sie nie nakladaly */
     szklo_gorne(CZAS_X - 4, EKRAN_SZEROKOSC - (CZAS_X - 4));
     narysuj_czas_paska();
     odswiez_fragment_widoku(CZAS_X - 4, 0, EKRAN_SZEROKOSC - (CZAS_X - 4), PASEK_GORNY_WYSOKOSC);
@@ -297,8 +308,7 @@ void ustaw_status_internetu(uint8_t dostepny)
     odswiez_fragment_widoku(INTERNET_X - 2, 0, 16, PASEK_GORNY_WYSOKOSC);
 }
 
-/* Ikony minimalizowanych okien sa teraz w docku (menu_start.c);
- * funkcja zostaje tylko dla zgodnosci. */
+/* Ikony minimalizowanych okien sa w docku (menu_start.c); funkcja zostaje dla zgodnosci. */
 void pasek_zadan_rysuj_ikony_minimalizowanych(void)
 {
 }
@@ -327,9 +337,7 @@ static void kopiuj_pamiec(volatile uint8_t *dst, const uint32_t *src, uint32_t b
 {
     volatile uint32_t *d = (volatile uint32_t *)dst;
     uint32_t dwords = bajty / 4;
-    for (uint32_t i = 0; i < dwords; i++) {
-        d[i] = src[i];
-    }
+    for (uint32_t i = 0; i < dwords; i++) d[i] = src[i];
 }
 
 static int framebuffer_ma_szybki_format(void)
@@ -380,9 +388,7 @@ void odswiez_fragment_widoku(int x, int y, int szerokosc, int wysokosc)
 
 static void narysuj_napis_systemowy(void)
 {
-    int tekst_x = NAPIS_X;
-    int tekst_y = NAPIS_Y;
-    rysuj_tekst_chicago(tekst_x, tekst_y, ""/*kiedys tu byl napis ale nie ma go*/, KOLOR_TEKST_BIALY);
+    rysuj_tekst_chicago(NAPIS_X, NAPIS_Y, "", KOLOR_TEKST_BIALY);
 }
 
 void odswiez_widok(void)
@@ -407,7 +413,7 @@ void odswiez_widok(void)
     narysuj_kursor_bitmapa(kursor_x, kursor_y);
 }
 
-/* Przywraca tapete (bez gornego paska - ten rysuje narysuj_pasek_zadan). */
+/* Przywraca tapete w prostokacie (bez gornego paska - rysuje go narysuj_pasek_zadan). */
 void odtworz_fragment_tla_bufor(int x, int y, int szerokosc, int wysokosc)
 {
     if (x < 0) {
@@ -424,8 +430,7 @@ void odtworz_fragment_tla_bufor(int x, int y, int szerokosc, int wysokosc)
 
     for (int py = y; py < y + wysokosc; py++) {
         uint32_t offset = (uint32_t)py * EKRAN_SZEROKOSC + (uint32_t)x;
-        if (py < PASEK_GORNY_WYSOKOSC)
-            continue;
+        if (py < PASEK_GORNY_WYSOKOSC) continue;
         for (int px = 0; px < szerokosc; px++) {
             if (tapeta_bitmapa_wczytana) {
                 obraz[offset + px] = tapeta_bitmapa[offset + px];
@@ -469,9 +474,7 @@ void rysuj_prostokat(int x, int y, int szerokosc, int wysokosc, uint32_t kolor)
         uint32_t offset = (uint32_t)py * EKRAN_SZEROKOSC;
         for (int poziom = 0; poziom < szerokosc; poziom++) {
             int px = x + poziom;
-            if (px >= 0 && px < EKRAN_SZEROKOSC) {
-                obraz[offset + px] = kolor;
-            }
+            if (px >= 0 && px < EKRAN_SZEROKOSC) obraz[offset + px] = kolor;
         }
     }
 }
@@ -511,9 +514,7 @@ void wypelnij_okrag(int x0, int y0, int promien, uint32_t kolor)
     int r2 = promien * promien;
     for (int y = -promien; y <= promien; y++) {
         int dx = promien;
-        while (dx > 0 && dx * dx + y * y > r2) {
-            dx--;
-        }
+        while (dx > 0 && dx * dx + y * y > r2) dx--;
         rysuj_prostokat(x0 - dx, y0 + y, 2 * dx, 1, kolor);
     }
 }
@@ -550,8 +551,7 @@ void rysuj_okrag_3d(int cx, int cy, int cz, int promien, uint32_t kolor)
 {
     int sx, sy;
     projektuj_3d(cx, cy, cz, &sx, &sy);
-    int kamera_z = 500;
-    int z_persp = cz + kamera_z;
+    int z_persp = cz + 500;
     if (z_persp < 1) z_persp = 1;
     int screen_promien = (promien * 300) / z_persp;
     if (screen_promien < 1) screen_promien = 1;
@@ -562,8 +562,7 @@ void wypelnij_okrag_3d(int cx, int cy, int cz, int promien, uint32_t kolor)
 {
     int sx, sy;
     projektuj_3d(cx, cy, cz, &sx, &sy);
-    int kamera_z = 500;
-    int z_persp = cz + kamera_z;
+    int z_persp = cz + 500;
     if (z_persp < 1) z_persp = 1;
     int screen_promien = (promien * 300) / z_persp;
     if (screen_promien < 1) screen_promien = 1;
@@ -573,16 +572,11 @@ void wypelnij_okrag_3d(int cx, int cy, int cz, int promien, uint32_t kolor)
 void rysuj_kwadrat_3d(int x, int y, int z, int bok, uint32_t kolor)
 {
     int half = bok / 2;
-    int x1 = x - half, y1 = y - half;
-    int x2 = x + half, y2 = y - half;
-    int x3 = x + half, y3 = y + half;
-    int x4 = x - half, y4 = y + half;
-
     int sx1, sy1, sx2, sy2, sx3, sy3, sx4, sy4;
-    projektuj_3d(x1, y1, z, &sx1, &sy1);
-    projektuj_3d(x2, y2, z, &sx2, &sy2);
-    projektuj_3d(x3, y3, z, &sx3, &sy3);
-    projektuj_3d(x4, y4, z, &sx4, &sy4);
+    projektuj_3d(x - half, y - half, z, &sx1, &sy1);
+    projektuj_3d(x + half, y - half, z, &sx2, &sy2);
+    projektuj_3d(x + half, y + half, z, &sx3, &sy3);
+    projektuj_3d(x - half, y + half, z, &sx4, &sy4);
 
     rysuj_linie(sx1, sy1, sx2, sy2, kolor);
     rysuj_linie(sx2, sy2, sx3, sy3, kolor);
@@ -593,43 +587,20 @@ void rysuj_kwadrat_3d(int x, int y, int z, int bok, uint32_t kolor)
 void rysuj_szescian_3d(int x, int y, int z, int bok, uint32_t kolor)
 {
     int half = bok / 2;
-    int f_x1 = x - half, f_y1 = y - half, f_z1 = z - half;
-    int f_x2 = x + half, f_y2 = y - half, f_z2 = z - half;
-    int f_x3 = x + half, f_y3 = y + half, f_z3 = z - half;
-    int f_x4 = x - half, f_y4 = y + half, f_z4 = z - half;
+    int fsx[4], fsy[4], bsx[4], bsy[4];
+    int fx[4] = {x - half, x + half, x + half, x - half};
+    int fy[4] = {y - half, y - half, y + half, y + half};
 
-    int b_x1 = x - half, b_y1 = y - half, b_z1 = z + half;
-    int b_x2 = x + half, b_y2 = y - half, b_z2 = z + half;
-    int b_x3 = x + half, b_y3 = y + half, b_z3 = z + half;
-    int b_x4 = x - half, b_y4 = y + half, b_z4 = z + half;
-
-    int fsx1, fsy1, fsx2, fsy2, fsx3, fsy3, fsx4, fsy4;
-    int bsx1, bsy1, bsx2, bsy2, bsx3, bsy3, bsx4, bsy4;
-
-    projektuj_3d(f_x1, f_y1, f_z1, &fsx1, &fsy1);
-    projektuj_3d(f_x2, f_y2, f_z2, &fsx2, &fsy2);
-    projektuj_3d(f_x3, f_y3, f_z3, &fsx3, &fsy3);
-    projektuj_3d(f_x4, f_y4, f_z4, &fsx4, &fsy4);
-
-    projektuj_3d(b_x1, b_y1, b_z1, &bsx1, &bsy1);
-    projektuj_3d(b_x2, b_y2, b_z2, &bsx2, &bsy2);
-    projektuj_3d(b_x3, b_y3, b_z3, &bsx3, &bsy3);
-    projektuj_3d(b_x4, b_y4, b_z4, &bsx4, &bsy4);
-
-    rysuj_linie(fsx1, fsy1, fsx2, fsy2, kolor);
-    rysuj_linie(fsx2, fsy2, fsx3, fsy3, kolor);
-    rysuj_linie(fsx3, fsy3, fsx4, fsy4, kolor);
-    rysuj_linie(fsx4, fsy4, fsx1, fsy1, kolor);
-
-    rysuj_linie(bsx1, bsy1, bsx2, bsy2, kolor);
-    rysuj_linie(bsx2, bsy2, bsx3, bsy3, kolor);
-    rysuj_linie(bsx3, bsy3, bsx4, bsy4, kolor);
-    rysuj_linie(bsx4, bsy4, bsx1, bsy1, kolor);
-
-    rysuj_linie(fsx1, fsy1, bsx1, bsy1, kolor);
-    rysuj_linie(fsx2, fsy2, bsx2, bsy2, kolor);
-    rysuj_linie(fsx3, fsy3, bsx3, bsy3, kolor);
-    rysuj_linie(fsx4, fsy4, bsx4, bsy4, kolor);
+    for (int i = 0; i < 4; i++) {
+        projektuj_3d(fx[i], fy[i], z - half, &fsx[i], &fsy[i]);
+        projektuj_3d(fx[i], fy[i], z + half, &bsx[i], &bsy[i]);
+    }
+    for (int i = 0; i < 4; i++) {
+        int n = (i + 1) & 3;
+        rysuj_linie(fsx[i], fsy[i], fsx[n], fsy[n], kolor);
+        rysuj_linie(bsx[i], bsy[i], bsx[n], bsy[n], kolor);
+        rysuj_linie(fsx[i], fsy[i], bsx[i], bsy[i], kolor);
+    }
 }
 
 void rysuj_trojkat_3d(int x1, int y1, int z1, int x2, int y2, int z2, int x3, int y3, int z3, uint32_t kolor)
@@ -672,7 +643,7 @@ void wypelnij_trojkat_3d(int x1, int y1, int z1, int x2, int y2, int z2, int x3,
         int beta_i = i - (second_half ? sy2 - sy1 : 0);
 
         int A_x = sx1 + ((sx3 - sx1) * alpha_i) / total_height;
-        int B_x = second_half ? 
+        int B_x = second_half ?
                   sx2 + ((sx3 - sx2) * beta_i) / segment_height :
                   sx1 + ((sx2 - sx1) * beta_i) / segment_height;
 
@@ -680,9 +651,7 @@ void wypelnij_trojkat_3d(int x1, int y1, int z1, int x2, int y2, int z2, int x3,
         if (y < 0 || y >= EKRAN_WYSOKOSC) continue;
 
         if (A_x > B_x) { int t = A_x; A_x = B_x; B_x = t; }
-        for (int x = A_x; x <= B_x; x++) {
-            rysuj_piksel(x, y, kolor);
-        }
+        for (int x = A_x; x <= B_x; x++) rysuj_piksel(x, y, kolor);
     }
 }
 
@@ -691,36 +660,31 @@ static void narysuj_kursor_bitmapa(int x, int y)
     for (int cy = 0; cy < CURSOR_H; cy++) {
         int py = y + cy;
         if (py < 0 || py >= EKRAN_WYSOKOSC) continue;
-
         for (int cx = 0; cx < CURSOR_W; cx++) {
             uint8_t typ = kursor_bitmapa[cy][cx];
             if (typ == 0) continue;
-
             int px = x + cx;
             if (px < 0 || px >= EKRAN_SZEROKOSC) continue;
-
             uint32_t kolor = (typ == 1) ? 0x00000000 : 0x00FFFFFF;
             zapisz_piksel_framebuffera(px, py, kolor);
         }
     }
 }
 
-/* Gorny pasek (24 px) + dock. Dock rozmywa to, co jest pod nim (tapete i okna),
- * wiec najpierw odtwarzamy dolny pas sceny (tapeta + okna, razem z miejscem na
- * powiekszone ikony), a dopiero potem rysujemy na nim dock. Dzieki temu
- * wielokrotne przerysowanie nie kumuluje rozmycia. */
+/* Gorny pasek (24 px) + dock. Dock rozmywa to, co jest pod nim, wiec najpierw
+ * odtwarzamy dolny pas sceny, a dopiero potem rysujemy dock. */
 void narysuj_pasek_zadan(void)
 {
     szklo_gorne(0, EKRAN_SZEROKOSC);
 
-    menu_start_rysuj_przycisk();      /* lewy gorny rog: logo + nazwa aktywnego okna */
+    menu_start_rysuj_przycisk();
     narysuj_czas_paska();
     narysuj_ikone_internetu();
     bluetooth_ui_rysuj_pasek();
     quickcam_ui_rysuj_pasek();
     bateria_ui_rysuj_pasek();
 
-    okno_odrysuj_dolny_pas();         /* czysta scena pod dockiem */
+    okno_odrysuj_dolny_pas();
     menu_start_rysuj_dock();
 
     odswiez_fragment_widoku(0, 0, EKRAN_SZEROKOSC, PASEK_GORNY_WYSOKOSC);
@@ -752,11 +716,10 @@ void rozmyj_prostokat(int x, int y, int szerokosc, int wysokosc)
                 g += ((p >> 8) & 0xFF) * w;
                 b += (p & 0xFF) * w;
             }
-            blur_row_temp[px] = (r / GAUSS_SUM_5 << 16) | (g / GAUSS_SUM_5 << 8) | (b / GAUSS_SUM_5);
+            blur_row_temp[px] = ((r / GAUSS_SUM_5) << 16) | ((g / GAUSS_SUM_5) << 8) | (b / GAUSS_SUM_5);
         }
-        for (int px = x; px < x + szerokosc; px++) {
+        for (int px = x; px < x + szerokosc; px++)
             obraz[(uint32_t)py * EKRAN_SZEROKOSC + (uint32_t)px] = blur_row_temp[px];
-        }
     }
 
     for (int px = x; px < x + szerokosc; px++) {
@@ -772,7 +735,7 @@ void rozmyj_prostokat(int x, int y, int szerokosc, int wysokosc)
                 g += ((p >> 8) & 0xFF) * w;
                 b += (p & 0xFF) * w;
             }
-            uint32_t blurred = (r / GAUSS_SUM_5 << 16) | (g / GAUSS_SUM_5 << 8) | (b / GAUSS_SUM_5);
+            uint32_t blurred = ((r / GAUSS_SUM_5) << 16) | ((g / GAUSS_SUM_5) << 8) | (b / GAUSS_SUM_5);
 
             uint32_t taskbar = KOLOR_PASKA_ZADAN;
             uint32_t alpha = 70;
@@ -780,7 +743,7 @@ void rozmyj_prostokat(int x, int y, int szerokosc, int wysokosc)
             g = ((blurred >> 8) & 0xFF) * (255 - alpha) + ((taskbar >> 8) & 0xFF) * alpha;
             b = (blurred & 0xFF) * (255 - alpha) + (taskbar & 0xFF) * alpha;
 
-            obraz[(uint32_t)py * EKRAN_SZEROKOSC + (uint32_t)px] = (r / 255 << 16) | (g / 255 << 8) | (b / 255);
+            obraz[(uint32_t)py * EKRAN_SZEROKOSC + (uint32_t)px] = ((r / 255) << 16) | ((g / 255) << 8) | (b / 255);
         }
     }
 }
@@ -800,7 +763,7 @@ void rysuj_prostokat_polprzezroczysty(int x, int y, int szerokosc, int wysokosc,
             uint32_t r = ((dest >> 16) & 0xFF) * (255 - alpha) + ((kolor >> 16) & 0xFF) * alpha;
             uint32_t g = ((dest >> 8) & 0xFF) * (255 - alpha) + ((kolor >> 8) & 0xFF) * alpha;
             uint32_t b = (dest & 0xFF) * (255 - alpha) + (kolor & 0xFF) * alpha;
-            obraz[offset + px] = (r / 255 << 16) | (g / 255 << 8) | (b / 255);
+            obraz[offset + px] = ((r / 255) << 16) | ((g / 255) << 8) | (b / 255);
         }
     }
 }
@@ -813,9 +776,7 @@ void wypelnij_ekran(uint32_t kolor)
     if (hal_gfx_mial_sterownik()) {
         hal_gfx_fillrect(0, 0, EKRAN_SZEROKOSC, EKRAN_WYSOKOSC, kolor);
     } else {
-        for (uint32_t i = 0; i < EKRAN_SZEROKOSC * EKRAN_WYSOKOSC; i++) {
-            obraz[i] = kolor_tapety;
-        }
+        for (uint32_t i = 0; i < EKRAN_SZEROKOSC * EKRAN_WYSOKOSC; i++) obraz[i] = kolor_tapety;
     }
     narysuj_pasek_zadan();
     narysuj_napis_systemowy();
@@ -832,7 +793,7 @@ void ustaw_kolor_tapety(uint32_t kolor)
     if (okno_liczba_okien() > 0) {
         okno_odrysuj_wszystkie();
     } else {
-        narysuj_pasek_zadan();   /* szklo musi sie rozmyc na nowej tapecie */
+        narysuj_pasek_zadan();
         odswiez_fragment_widoku(0, 0, EKRAN_SZEROKOSC, EKRAN_WYSOKOSC);
     }
 }
@@ -842,172 +803,126 @@ uint32_t pobierz_kolor_tapety(void)
     return kolor_tapety;
 }
 
-#define PLIK_TAPETA "TAPETA.CFG"
-
 static void narysuj_tapete_tlo(void);
+static void my_strcpy_12(char *dst, const char *src);
 
 int tapeta_czy_jasna(void)
 {
     return tapeta_jasna;
 }
 
-static int tapeta_zaladuj_bmp(const char *filename);
+/* ------------------------------------------------------------------ */
+/*  Tapety-obrazy: dekodowanie przez img_decode (BMP/PNG/JPG/JPEG/GIF) */
+/* ------------------------------------------------------------------ */
 
-/* Domyslne tapety (ciemna / jasna) to pliki BMP w katalogu glownym:
- * TAPETA.BMP i TAPETAJ.BMP (generowane przez Makefile). */
-int tapeta_ustaw_obraz(int jasna)
+/* Wysrodkowuje obraz o wymiarach ow x oh w bitmapie tapety (ekran W x H).
+ * Obraz lezy na poczatku bufora (lewy gorny rog), wiec przesuwamy wiersze
+ * od dolu do gory. Kopiowanie wiersza od konca bezpiecznie nadpisuje
+ * tylko juz przetworzone dane. Obszar poza obrazem wypelniamy czernia. */
+static void tapeta_wycentruj(int ow, int oh)
 {
-    const char *plik = jasna ? PLIK_TAPETA_JASNA : PLIK_TAPETA_CIEMNA;
-    fs_reset_directory();
-    if (!tapeta_zaladuj_bmp(plik)) return 0;
-    tapeta_jasna = jasna != 0;
-    narysuj_tapete_tlo();
-    return 1;
-}
+    int ox = (EKRAN_SZEROKOSC - ow) / 2;
+    int oy = (EKRAN_WYSOKOSC - oh) / 2;
+    if (ow == EKRAN_SZEROKOSC && oh == EKRAN_WYSOKOSC) return;
 
-/* ---- wczytywanie tapety z pliku BMP ----
- * Obslugiwane: 8 bpp (z paleta), 16 bpp (555 / 565), 24 bpp, 32 bpp,
- * bez kompresji (BI_RGB) lub BI_BITFIELDS dla 16/32 bpp; naglowek
- * BITMAPINFOHEADER lub nowszy; obrazy bottom-up i top-down.
- * Obraz jest skalowany (najblizszy sasiad) do rozmiaru ekranu. */
-static uint16_t bmp_u16(const uint8_t *p)
-{
-    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
-}
-
-static uint32_t bmp_u32(const uint8_t *p)
-{
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
-           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
-
-/* Dekoduje BMP do tapeta_bitmapa, NIE rysuje (zwraca 1 = OK, 0 = blad;
- * przy bledzie aktualna tapeta zostaje nietknieta). */
-static int tapeta_zaladuj_bmp(const char *filename)
-{
-    /* UWAGA: tu celowo NIE ma fs_reset_directory() - plik jest w biezacym
-     * katalogu eksploratora. Reset wracal do roota i BMP z podkatalogu
-     * nie byl znajdowany (a eksplorator "skakal" do roota). */
-    int sz = read_file(filename, (char *)bmp_file_buf, TAPETA_BMP_BUF_MAX);
-    if (sz < 54) return 0;
-
-    const uint8_t *f = bmp_file_buf;
-    if (f[0] != 'B' || f[1] != 'M') return 0;
-
-    uint32_t rozmiar_pliku = bmp_u32(f + 2);
-    if (rozmiar_pliku != 0 && rozmiar_pliku > (uint32_t)sz) return 0;   /* plik obciety / za duzy na bufor */
-
-    uint32_t data_off = bmp_u32(f + 10);
-    uint32_t dib_size = bmp_u32(f + 14);
-    if (dib_size < 40) return 0;                    /* stary naglowek OS/2 - nieobslugiwany */
-
-    int32_t width = (int32_t)bmp_u32(f + 18);
-    int32_t height = (int32_t)bmp_u32(f + 22);
-    uint16_t planes = bmp_u16(f + 26);
-    uint16_t bpp = bmp_u16(f + 28);
-    uint32_t compression = bmp_u32(f + 30);
-    uint32_t colors_used = bmp_u32(f + 46);
-
-    /* ujemna wysokosc = obraz top-down, to jest poprawny BMP */
-    if (width <= 0 || height == 0 || planes != 1) return 0;
-    int top_down = height < 0;
-    int32_t abs_h = top_down ? -height : height;
-    if (width > 16384 || abs_h > 16384) return 0;
-
-    if (bpp != 8 && bpp != 16 && bpp != 24 && bpp != 32) return 0;
-    if (compression != 0 && !(compression == 3 && (bpp == 16 || bpp == 32))) return 0;   /* bez RLE */
-
-    uint32_t row_stride = (((uint32_t)width * bpp + 31u) / 32u) * 4u;
-    uint32_t dane_bajty = row_stride * (uint32_t)abs_h;
-    if (data_off >= (uint32_t)sz) return 0;
-    if (dane_bajty > (uint32_t)sz - data_off) return 0;     /* dane wychodza poza plik */
-
-    /* paleta dla 8 bpp: wpisy po 4 bajty B,G,R,A tuz za naglowkiem DIB */
-    const uint8_t *paleta = 0;
-    uint32_t paleta_wpisy = 0;
-    if (bpp == 8) {
-        paleta_wpisy = colors_used ? colors_used : 256;
-        if (paleta_wpisy > 256) return 0;
-        uint32_t paleta_off = 14u + dib_size;
-        if (paleta_off + paleta_wpisy * 4u > (uint32_t)sz) return 0;
-        paleta = f + paleta_off;
+    for (int y = oh - 1; y >= 0; y--) {
+        uint32_t *src = tapeta_bitmapa + (uint32_t)y * (uint32_t)ow;
+        uint32_t *dst = tapeta_bitmapa + (uint32_t)(oy + y) * EKRAN_SZEROKOSC + (uint32_t)ox;
+        for (int x = ow - 1; x >= 0; x--) dst[x] = src[x];
     }
-
-    /* 16 bpp: BI_BITFIELDS zwykle oznacza 565, BI_RGB to 555 */
-    int rgb565 = (bpp == 16 && compression == 3);
-
-    /* tablica kolumn zrodlowych liczona raz (bez dzielenia na kazdy piksel) */
-    for (int x = 0; x < EKRAN_SZEROKOSC; x++) {
-        int sx = (int)((uint32_t)x * (uint32_t)width / EKRAN_SZEROKOSC);
-        if (sx >= width) sx = width - 1;
-        bmp_src_x[x] = sx;
-    }
-
-    /* wszystko sprawdzone - dopiero teraz piszemy do bitmapy tapety */
     for (int y = 0; y < EKRAN_WYSOKOSC; y++) {
-        int src_y = (int)((uint32_t)y * (uint32_t)abs_h / EKRAN_WYSOKOSC);
-        if (src_y >= abs_h) src_y = abs_h - 1;
-        if (!top_down) src_y = abs_h - 1 - src_y;
-        const uint8_t *row_ptr = f + data_off + (uint32_t)src_y * row_stride;
-
         for (int x = 0; x < EKRAN_SZEROKOSC; x++) {
-            int src_x = bmp_src_x[x];
-            uint32_t color = 0x00FFFFFF;
-
-            if (bpp == 24) {
-                const uint8_t *p = row_ptr + src_x * 3;
-                color = ((uint32_t)p[2] << 16) | ((uint32_t)p[1] << 8) | (uint32_t)p[0];
-            } else if (bpp == 32) {
-                const uint8_t *p = row_ptr + src_x * 4;
-                color = ((uint32_t)p[2] << 16) | ((uint32_t)p[1] << 8) | (uint32_t)p[0];
-            } else if (bpp == 16) {
-                uint32_t val = bmp_u16(row_ptr + src_x * 2);
-                uint32_t r, g, b;
-                if (rgb565) {
-                    r = (val >> 11) & 0x1F;
-                    g = (val >> 5) & 0x3F;
-                    b = val & 0x1F;
-                    r = (r << 3) | (r >> 2);
-                    g = (g << 2) | (g >> 4);
-                    b = (b << 3) | (b >> 2);
-                } else {
-                    r = (val >> 10) & 0x1F;
-                    g = (val >> 5) & 0x1F;
-                    b = val & 0x1F;
-                    r = (r << 3) | (r >> 2);
-                    g = (g << 3) | (g >> 2);
-                    b = (b << 3) | (b >> 2);
-                }
-                color = (r << 16) | (g << 8) | b;
-            } else { /* 8 bpp */
-                uint32_t idx = row_ptr[src_x];
-                if (idx < paleta_wpisy) {
-                    const uint8_t *p = paleta + idx * 4;
-                    color = ((uint32_t)p[2] << 16) | ((uint32_t)p[1] << 8) | (uint32_t)p[0];
-                }
-            }
-            tapeta_bitmapa[(uint32_t)y * EKRAN_SZEROKOSC + (uint32_t)x] = color;
+            if (y < oy || y >= oy + oh || x < ox || x >= ox + ow)
+                tapeta_bitmapa[(uint32_t)y * EKRAN_SZEROKOSC + (uint32_t)x] = 0x00000000;
         }
     }
+}
+
+/* Wczytuje plik obrazu z biezacego katalogu do bitmapy tapety.
+ * Zwraca 1 przy sukcesie. Przy bledzie bitmapa jest uniewazniana
+ * (wtedy widac tlo gradientowe), a nie zostawiamy polowy obrazu. */
+static int tapeta_zaladuj_plik(const char *filename)
+{
+    int sz = read_file(filename, (char *)tapeta_file_buf, TAPETA_BMP_BUF_MAX);
+    if (sz <= 0) return 0;
+
+    tapeta_bufs_setup();
+    int ow = 0, oh = 0;
+    if (!img_decode(tapeta_file_buf, (uint32_t)sz, &tapeta_bufs, tapeta_bitmapa,
+                    EKRAN_SZEROKOSC, EKRAN_WYSOKOSC, &ow, &oh)) {
+        tapeta_bitmapa_wczytana = 0;
+        tapeta_gradientowa = 1;
+        return 0;
+    }
+    tapeta_wycentruj(ow, oh);
     tapeta_bitmapa_wczytana = 1;
     tapeta_gradientowa = 0;
     return 1;
 }
 
-/* Ustawia tapete z pliku BMP z biezacego katalogu (eksplorator plikow). */
+/* Zapis konfiguracji: 0xRRGGBB, tryb, nazwa pliku tapety (tryb 2 albo 3). */
+static void tapeta_zapisz_konfig(void)
+{
+    char buf[40];
+    int pos = 0;
+    uint32_t v = kolor_tapety;
+    buf[pos++] = '0';
+    buf[pos++] = 'x';
+    for (int i = 0; i < 8; i++) buf[pos++] = "0123456789ABCDEF"[(v >> (28 - i * 4)) & 0xF];
+    buf[pos++] = ' ';
+    buf[pos++] = tapeta_bitmapa_wczytana ? (tapeta_jasna ? '3' : '2') : (tapeta_gradientowa ? '1' : '0');
+    if (tapeta_bitmapa_wczytana) {
+        buf[pos++] = ' ';
+        for (int i = 0; tapeta_plik[i] && pos < 36; i++) buf[pos++] = tapeta_plik[i];
+    }
+    buf[pos++] = '\n';
+    buf[pos] = 0;
+
+    fs_reset_directory();
+    if (write_file(PLIK_TAPETA_CFG, buf, (uint32_t)pos) != 0) {
+        if (create_file(PLIK_TAPETA_CFG, (uint32_t)pos) != 0 ||
+            write_file(PLIK_TAPETA_CFG, buf, (uint32_t)pos) != 0) {
+            return;
+        }
+    }
+}
+
+/* Domyslne tapety ciemna / jasna (TAPETA.BMP / TAPETAJ.BMP w katalogu glownym). */
+int tapeta_ustaw_obraz(int jasna)
+{
+    const char *plik = jasna ? PLIK_TAPETA_JASNA : PLIK_TAPETA_CIEMNA;
+    fs_reset_directory();
+    if (!tapeta_zaladuj_plik(plik)) return 0;
+    tapeta_jasna = jasna != 0;
+    my_strcpy_12(tapeta_plik, plik);
+    narysuj_tapete_tlo();
+    tapeta_zapisz_konfig();
+    return 1;
+}
+
+/* Ustawia tapete z pliku w biezacym katalogu (BMP, PNG, JPG, JPEG, GIF).
+ * Wywolywane z eksploratora plikow. Zapisuje wybor w TAPETA.CFG. */
 int tapeta_ustaw_bmp(const char *filename)
 {
-    if (!tapeta_zaladuj_bmp(filename)) return 0;
+    if (!tapeta_zaladuj_plik(filename)) return 0;
+    tapeta_jasna = 0;
+    my_strcpy_12(tapeta_plik, filename);
     narysuj_tapete_tlo();
+    tapeta_zapisz_konfig();
     return 1;
+}
+
+static void my_strcpy_12(char *dst, const char *src)
+{
+    int i = 0;
+    while (src[i] && i < 12) { dst[i] = src[i]; i++; }
+    dst[i] = 0;
 }
 
 static uint32_t parsuj_hex(char **p)
 {
     uint32_t v = 0;
-    if ((*p)[0] == '0' && ((*p)[1] == 'x' || (*p)[1] == 'X')) {
-        *p += 2;
-    }
+    if ((*p)[0] == '0' && ((*p)[1] == 'x' || (*p)[1] == 'X')) *p += 2;
     while (**p) {
         char c = **p;
         uint32_t cyfra;
@@ -1028,36 +943,49 @@ static void narysuj_tapete_tlo(void)
     if (okno_liczba_okien() > 0) {
         okno_odrysuj_wszystkie();
     } else {
-        narysuj_pasek_zadan();   /* szklo musi sie rozmyc na nowej tapecie */
+        narysuj_pasek_zadan();
         odswiez_fragment_widoku(0, 0, EKRAN_SZEROKOSC, EKRAN_WYSOKOSC);
     }
 }
 
+/* Odczyt konfiguracji przy starcie. Format: "0xRRGGBB T [NAZWA]".
+ * T: 0 brak, 1 gradient, 2 obraz ciemny, 3 obraz jasny. */
 int tapeta_wczytaj(void)
 {
     char buf[64];
     char tryb = '2';
+    char nazwa[13] = "";
     fs_reset_directory();
-    int n = read_file(PLIK_TAPETA, buf, sizeof(buf) - 1);
+    int n = read_file(PLIK_TAPETA_CFG, buf, sizeof(buf) - 1);
     if (n > 0) {
         buf[n] = 0;
         char *p = buf;
         while (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t') p++;
         kolor_tapety = parsuj_hex(&p);
         while (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t') p++;
-        if (*p) tryb = *p;
+        if (*p) tryb = *p++;
+        while (*p == ' ' || *p == '\t') p++;
+        int k = 0;
+        while (*p && *p != '\n' && *p != '\r' && *p != ' ' && k < 12) nazwa[k++] = *p++;
+        nazwa[k] = 0;
     }
     tapeta_jasna = tryb == '3';
     tapeta_gradientowa = tryb == '1';
     tapeta_bitmapa_wczytana = 0;
+
     if (tryb == '2' || tryb == '3') {
-        const char *plik = tapeta_jasna ? PLIK_TAPETA_JASNA : PLIK_TAPETA_CIEMNA;
+        if (nazwa[0]) {
+            my_strcpy_12(tapeta_plik, nazwa);
+        } else {
+            my_strcpy_12(tapeta_plik, tapeta_jasna ? PLIK_TAPETA_JASNA : PLIK_TAPETA_CIEMNA);
+        }
         fs_reset_directory();
-        tapeta_bitmapa_wczytana = tapeta_zaladuj_bmp(plik);
+        tapeta_bitmapa_wczytana = tapeta_zaladuj_plik(tapeta_plik);
         if (!tapeta_bitmapa_wczytana && tapeta_jasna) {
             tapeta_jasna = 0;
+            my_strcpy_12(tapeta_plik, PLIK_TAPETA_CIEMNA);
             fs_reset_directory();
-            tapeta_bitmapa_wczytana = tapeta_zaladuj_bmp(PLIK_TAPETA_CIEMNA);
+            tapeta_bitmapa_wczytana = tapeta_zaladuj_plik(PLIK_TAPETA_CIEMNA);
         }
         if (!tapeta_bitmapa_wczytana && n <= 0) return 0;
         tapeta_gradientowa = 0;
@@ -1066,27 +994,10 @@ int tapeta_wczytaj(void)
     return 1;
 }
 
+/* Publiczny zapis konfiguracji (np. po zmianie koloru tla). */
 void tapeta_zapisz(void)
 {
-    char buf[32];
-    int pos = 0;
-    uint32_t v = kolor_tapety;
-    buf[pos++] = '0';
-    buf[pos++] = 'x';
-    for (int i = 0; i < 8; i++) {
-        buf[pos++] = "0123456789ABCDEF"[(v >> (28 - i * 4)) & 0xF];
-    }
-    buf[pos++] = ' ';
-    buf[pos++] = tapeta_bitmapa_wczytana ? (tapeta_jasna ? '3' : '2') : (tapeta_gradientowa ? '1' : '0');
-    buf[pos++] = '\n';
-    buf[pos] = 0;
-    fs_reset_directory();
-    if (write_file(PLIK_TAPETA, buf, (uint32_t)pos) != 0) {
-        if (create_file(PLIK_TAPETA, (uint32_t)pos) != 0 ||
-            write_file(PLIK_TAPETA, buf, (uint32_t)pos) != 0) {
-            return;
-        }
-    }
+    tapeta_zapisz_konfig();
 }
 
 void kursor_graficzny_init(void)
@@ -1121,31 +1032,27 @@ void kursor_graficzny_pozycja(int *x, int *y)
     *y = kursor_y;
 }
 
-/* Ekran powitalny: logi ladowania na czarnym tle, bialy tekst czcionka 8x8. */
+/* Ekran powitalny: logi ladowania na czarnym tle. */
 static void ekran_logi_ladowania(void)
 {
     int lx = 0;
     int ly = 0;
 
-    /* Czarnie tlo - czysc caly bufor obrazu. */
-    for (uint32_t i = 0; i < (uint32_t)EKRAN_SZEROKOSC * EKRAN_WYSOKOSC; i++) {
-        obraz[i] = KOLOR_CZARNY;
-    }
+    for (uint32_t i = 0; i < (uint32_t)EKRAN_SZEROKOSC * EKRAN_WYSOKOSC; i++) obraz[i] = 0x00000000;
 
-    rysuj_tekst_chicago(lx, ly, "tarixenOS - ladowanie systemu", KOLOR_BIALY); ly += 16;
-    rysuj_tekst_chicago(lx, ly, "  tryb graficzny VESA... OK", KOLOR_BIALY); ly += 12;
-    rysuj_tekst_chicago(lx, ly, "  GDT... OK", KOLOR_BIALY); ly += 12;
-    rysuj_tekst_chicago(lx, ly, "  IDT... OK", KOLOR_BIALY); ly += 12;
-    rysuj_tekst_chicago(lx, ly, "  zegar systemowy... OK", KOLOR_BIALY); ly += 12;
-    rysuj_tekst_chicago(lx, ly, "  system plikow... OK", KOLOR_BIALY); ly += 12;
-    rysuj_tekst_chicago(lx, ly, "  sterowniki urzadzen... OK", KOLOR_BIALY); ly += 12;
-    rysuj_tekst_chicago(lx, ly, "  stos sieciowy... OK", KOLOR_BIALY); ly += 12;
-    rysuj_tekst_chicago(lx, ly, "  srodowisko graficzne... uruchamianie", KOLOR_BIALY); ly += 20;
-    rysuj_tekst_chicago(lx, ly, "Czekaj 5 sekund...", KOLOR_BIALY);
+    rysuj_tekst_chicago(lx, ly, "tarixenOS - ladowanie systemu", KOLOR_TEKST_BIALY); ly += 16;
+    rysuj_tekst_chicago(lx, ly, "  tryb graficzny VESA... OK", KOLOR_TEKST_BIALY); ly += 12;
+    rysuj_tekst_chicago(lx, ly, "  GDT... OK", KOLOR_TEKST_BIALY); ly += 12;
+    rysuj_tekst_chicago(lx, ly, "  IDT... OK", KOLOR_TEKST_BIALY); ly += 12;
+    rysuj_tekst_chicago(lx, ly, "  zegar systemowy... OK", KOLOR_TEKST_BIALY); ly += 12;
+    rysuj_tekst_chicago(lx, ly, "  system plikow... OK", KOLOR_TEKST_BIALY); ly += 12;
+    rysuj_tekst_chicago(lx, ly, "  sterowniki urzadzen... OK", KOLOR_TEKST_BIALY); ly += 12;
+    rysuj_tekst_chicago(lx, ly, "  stos sieciowy... OK", KOLOR_TEKST_BIALY); ly += 12;
+    rysuj_tekst_chicago(lx, ly, "  srodowisko graficzne... uruchamianie", KOLOR_TEKST_BIALY); ly += 20;
+    rysuj_tekst_chicago(lx, ly, "Czekaj 5 sekund...", KOLOR_TEKST_BIALY);
 
     odswiez_widok();
 
-    /* Zatrzymanie na 5 sekund uzywajac zegara systemowego. */
     char czas[9];
     zegar_pobierz(czas);
     uint8_t start_sekunda = (uint8_t)((czas[6] - '0') * 10 + (czas[7] - '0'));
@@ -1201,16 +1108,14 @@ void rysowanie_init(void)
 #pragma GCC diagnostic pop
     }
 
-    /* Najpierw: ekran powitalny z logami ladowania na czarnym tle. */
     ekran_logi_ladowania();
 
-    /* Potem: normalne srodowisko graficzne (tapeta + pasek zadan). */
     tapeta_gradientowa = 1;
-    narysuj_tlo_poziome(0, EKRAN_WYSOKOSC);   /* cala tapeta, szklo rozmyje ja potem */
+    narysuj_tlo_poziome(0, EKRAN_WYSOKOSC);
 
     internet_dostepny = 0;
     narysuj_napis_systemowy();
-    narysuj_pasek_zadan();                    /* gorny pasek + dock */
+    narysuj_pasek_zadan();
 
     odswiez_widok();
     kursor_graficzny_init();
@@ -1243,19 +1148,19 @@ void quickcam_ui_init(void)
 {
 }
 
-/* ikona kamery w gornym pasku (bez ramki) */
+/* ikona kamery w gornym pasku */
 void quickcam_ui_rysuj_pasek(void)
 {
     extern unsigned char quickcam_driver_is_detected(void);
     extern unsigned char quickcam_driver_is_streaming(void);
     if (!quickcam_driver_is_detected()) return;
     uint8_t streaming = quickcam_driver_is_streaming();
-    uint32_t kolor = streaming ? KOLOR_CZERWONY : KOLOR_BIALY;
+    uint32_t kolor = streaming ? 0x00FF0000 : KOLOR_TEKST_BIALY;
     rysuj_prostokat(KAM_TOP_X + 2, KAM_TOP_Y + 3, 12, 10, kolor);
     rysuj_prostokat(KAM_TOP_X + 14, KAM_TOP_Y + 5, 3, 6, kolor);
     rysuj_kwadrat(KAM_TOP_X + 6, KAM_TOP_Y + 6, 4, 0x00000000);
     if (streaming)
-        rysuj_prostokat(KAM_TOP_X + 16, KAM_TOP_Y + 1, 3, 3, KOLOR_CZERWONY);
+        rysuj_prostokat(KAM_TOP_X + 16, KAM_TOP_Y + 1, 3, 3, 0x00FF0000);
 }
 
 int quickcam_ui_icon_at(int x, int y)

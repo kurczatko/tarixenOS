@@ -1,4 +1,9 @@
-
+/*
+* prawa autorskie (C) gpl v3.0 naleza sie do mnie (radosław sitarski)
+* prosze nie kraść
+* 2026
+* kurczatkojestslodkie@gmail.com
+*/
 
 #include <graphics/eksplorator_plikow.h>
 #include <graphics/okno.h>
@@ -27,6 +32,7 @@ static int view_floppy = 0;
 static int view_cdrom = 0;
 static int view_usb = 0;
 
+/* Porownanie konca nazwy z rozszerzeniem, bez wzgledu na wielkosc liter. */
 static int ma_rozszerzenie(const char *nazwa, const char *rozszerzenie)
 {
     int dlugosc = 0;
@@ -42,6 +48,14 @@ static int ma_rozszerzenie(const char *nazwa, const char *rozszerzenie)
         if (znak != oczekiwany) return 0;
     }
     return 1;
+}
+
+/* Pliki obrazow, ktore mozna ustawic jako tapete (dekoder img_decode). */
+static int jest_obrazem(const char *nazwa)
+{
+    return ma_rozszerzenie(nazwa, ".BMP") || ma_rozszerzenie(nazwa, ".PNG") ||
+           ma_rozszerzenie(nazwa, ".JPG") || ma_rozszerzenie(nazwa, ".JPEG") ||
+           ma_rozszerzenie(nazwa, ".GIF");
 }
 
 static void rysuj_zawartosc_plikow(int x, int y, int szerokosc, int wysokosc)
@@ -211,24 +225,26 @@ static void obsluz_klik_plikow(int x, int y)
     if (klikniety_index < 0) klikniety_index = -1;
 
     if (klikniety_index >= 0 && klikniety_index < liczba_plikow) {
-        if (ma_rozszerzenie(lista_plikow[klikniety_index].name, ".C")) {
+        const char *nazwa = lista_plikow[klikniety_index].name;
+        if (ma_rozszerzenie(nazwa, ".C")) {
             if (wybrany_element == klikniety_index) {
-                kompiluj_i_uruchom(lista_plikow[klikniety_index].name);
+                kompiluj_i_uruchom(nazwa);
             } else {
-                notatnik_otworz_plik(lista_plikow[klikniety_index].name);
+                notatnik_otworz_plik(nazwa);
                 wybrany_element = klikniety_index;
             }
         } else if (wybrany_element == klikniety_index) {
             if (lista_plikow[klikniety_index].is_directory) {
-                if (cd(lista_plikow[klikniety_index].name) == 0) wybrany_element = -1;
-            } else if (ma_rozszerzenie(lista_plikow[klikniety_index].name, ".TXT")) {
-                notatnik_otworz_plik(lista_plikow[klikniety_index].name);
-            } else if (ma_rozszerzenie(lista_plikow[klikniety_index].name, ".BMP")) {
-                tapeta_ustaw_bmp(lista_plikow[klikniety_index].name);
-            } else if (ma_rozszerzenie(lista_plikow[klikniety_index].name, ".TSI")) {
-                zainstaluj_pakiet_tsi(lista_plikow[klikniety_index].name);
-            } else if (ma_rozszerzenie(lista_plikow[klikniety_index].name, ".ELF")) {
-                proces_zaladuj_elf(lista_plikow[klikniety_index].name);
+                if (cd(nazwa) == 0) wybrany_element = -1;
+            } else if (ma_rozszerzenie(nazwa, ".TXT")) {
+                notatnik_otworz_plik(nazwa);
+            } else if (jest_obrazem(nazwa)) {
+                /* dwuklik na obrazie = ustaw jako tapete (dekoder z img_decode) */
+                tapeta_ustaw_bmp(nazwa);
+            } else if (ma_rozszerzenie(nazwa, ".TSI")) {
+                zainstaluj_pakiet_tsi(nazwa);
+            } else if (ma_rozszerzenie(nazwa, ".ELF")) {
+                proces_zaladuj_elf(nazwa);
             }
         } else {
             wybrany_element = klikniety_index;
@@ -256,6 +272,27 @@ void eksplorator_plikow(void)
     okno_ustaw_obsluge_klikniecia(&pliki, obsluz_klik_plikow);
 }
 
+/* Zapisuje tekst statusu w status_plikow (obciete do rozmiaru bufora). */
+static void ustaw_status(const char *tekst)
+{
+    int j = 0;
+    while (tekst[j] && j < (int)sizeof(status_plikow) - 1) {
+        status_plikow[j] = tekst[j];
+        j++;
+    }
+    status_plikow[j] = 0;
+}
+
+/* Buduje nazwe "nazwa.ext" z bufora nazwy nowego pliku. */
+static void zbuduj_nazwe(char *out, const char *ext)
+{
+    int i;
+    for (i = 0; i < dlugosc_nazwy; i++) out[i] = nazwa_nowego[i];
+    out[i++] = '.';
+    for (int k = 0; ext[k]; k++) out[i++] = ext[k];
+    out[i] = 0;
+}
+
 void eksplorator_plikow_obsluz_klawiature_znak(char znak)
 {
     if (!okno_czy_aktywne(&pliki)) return;
@@ -265,34 +302,15 @@ void eksplorator_plikow_obsluz_klawiature_znak(char znak)
         } else if (znak == '\n' || znak == '\r') {
             if (dlugosc_nazwy > 0) {
                 if (tryb_tworz == 1) {
-                    const char *status = create_dir(nazwa_nowego) == 0 ? "OK" : "BLAD";
-                    int j = 0;
-                    while (status[j]) { status_plikow[j] = status[j]; j++; }
-                    status_plikow[j] = 0;
+                    ustaw_status(create_dir(nazwa_nowego) == 0 ? "OK" : "BLAD");
                 } else if (tryb_tworz == 2) {
                     char nazwa_pliku[13];
-                    int i;
-                    for (i = 0; i < dlugosc_nazwy; i++) nazwa_pliku[i] = nazwa_nowego[i];
-                    nazwa_pliku[i++] = '.';
-                    nazwa_pliku[i++] = 'T';
-                    nazwa_pliku[i++] = 'X';
-                    nazwa_pliku[i++] = 'T';
-                    nazwa_pliku[i] = 0;
-                    const char *status = create_file(nazwa_pliku, 0) == 0 ? "OK" : "BLAD";
-                    int j = 0;
-                    while (status[j]) { status_plikow[j] = status[j]; j++; }
-                    status_plikow[j] = 0;
+                    zbuduj_nazwe(nazwa_pliku, "TXT");
+                    ustaw_status(create_file(nazwa_pliku, 0) == 0 ? "OK" : "BLAD");
                 } else if (tryb_tworz == 3) {
                     char nazwa_pliku[13];
-                    int i;
-                    for (i = 0; i < dlugosc_nazwy; i++) nazwa_pliku[i] = nazwa_nowego[i];
-                    nazwa_pliku[i++] = '.';
-                    nazwa_pliku[i++] = 'C';
-                    nazwa_pliku[i] = 0;
-                    const char *status = create_file(nazwa_pliku, 0) == 0 ? "OK" : "BLAD";
-                    int j = 0;
-                    while (status[j]) { status_plikow[j] = status[j]; j++; }
-                    status_plikow[j] = 0;
+                    zbuduj_nazwe(nazwa_pliku, "C");
+                    ustaw_status(create_file(nazwa_pliku, 0) == 0 ? "OK" : "BLAD");
                 }
             }
             tryb_tworz = 0;

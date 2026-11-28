@@ -6,6 +6,7 @@
 */
 
 #include <kernel/apps/browser.h>
+#include <kernel/apps/img_decode.h>
 #include <kernel/security/tls_client.h>
 #include <net/net.h>
 #include <drivers/input/keyboard.h>
@@ -15,6 +16,7 @@
 #include <kernel/apps/browser_css.h>
 #include <kernel/apps/browser_js.h>
 #include <kernel/core/proces.h>
+#include <kernel/sys/zegar.h>
 #include <fs/system_plikow.h>
 
 #define BROWSER_WIDTH 760
@@ -35,6 +37,11 @@
 
 #define FIELD_MARKER '\x02'
 #define BULLET_MARKER '\x03'
+
+/* Obszar obrazu w oknie: pod paskiem kart i paskiem adresu. */
+#define BROWSER_IMG_AREA_Y    (30 + BROWSER_TAB_BAR_H + 48)
+/* Dwa klikniecia w obszarze obrazu w odstepie <= 1 s = zapis obrazu. */
+#define BROWSER_DBLCLICK_S    1
 
 struct browser_link {
     uint16_t start;
@@ -116,7 +123,74 @@ static char js_elem_id[32][64];
 static int js_elem_page[32];
 static int js_elem_count;
 
+/* ------------------------------------------------------------------ */
+/*  Bufory obrazow                                                    */
+/* ------------------------------------------------------------------ */
+
+/* Uklad pamieci (od 0x03400000):
+ *   [surowy plik obrazu 9 MB][piksele wyniku 740x460x4][indeksy GIF 1920x1080]
+ * Bufory robocze dekodera (od 0x04100000):
+ *   A: 17 MB - PNG inflate / JPEG wspolczynniki
+ *   B:  7 MB - JPEG plany probek
+ *   C:  8,4 MB - pelny RGB przed skalowaniem
+ * Koniec ok. 0x06100000 (~97 MB): QEMU potrzebuje co najmniej -m 128. */
+#define BROWSER_IMG_RAW_MAX      (9u * 1024u * 1024u)
+#define BROWSER_IMG_OUT_W        740
+#define BROWSER_IMG_OUT_H        460
+#define BROWSER_IMG_RAW_ADRES    0x03400000u
+#define BROWSER_IMG_PIXELS_ADRES (BROWSER_IMG_RAW_ADRES + BROWSER_IMG_RAW_MAX)
+#define BROWSER_GIF_INDEX_ADRES  (BROWSER_IMG_PIXELS_ADRES + (uint32_t)BROWSER_IMG_OUT_W * BROWSER_IMG_OUT_H * 4u)
+#define BROWSER_GIF_INDEX_BYTES  (1920u * 1080u)
+
+#define BROWSER_WORK_ADRES       0x04100000u
+#define BROWSER_WORK_A_BYTES     (17u * 1024u * 1024u)
+#define BROWSER_WORK_B_BYTES     (7u * 1024u * 1024u)
+#define BROWSER_WORK_B_ADRES     (BROWSER_WORK_ADRES + BROWSER_WORK_A_BYTES)
+#define BROWSER_WORK_C_ADRES     (BROWSER_WORK_B_ADRES + BROWSER_WORK_B_BYTES)
+#define BROWSER_WORK_C_PIXELS    (1920u * 1088u)
+
+static uint8_t  *const img_raw = (uint8_t *)BROWSER_IMG_RAW_ADRES;
+static uint32_t *const browser_img_pixels = (uint32_t *)BROWSER_IMG_PIXELS_ADRES;
+static struct img_buffers img_bufs;
+static int browser_img_width = 0;
+static int browser_img_height = 0;
+static int is_image_page = 0;
+
+/* Dane obrazu do zapisu: offset i dlugosc tresci (bez naglowkow HTTP) w img_raw. */
+static uint32_t img_body_off = 0;
+static uint32_t img_body_len = 0;
+static char img_ext[5] = "";
+
+/* Ostatni klik w obszarze obrazu (sekundy od polnocy) - do wykrycia dwukliku. */
+static uint32_t img_click_seconds = 0;
+static uint8_t img_click_pending = 0;
+
+static void img_buffers_setup(void)
+{
+    img_bufs.work_a = (uint8_t *)BROWSER_WORK_ADRES;
+    img_bufs.work_a_max = (uint32_t)BROWSER_WORK_A_BYTES;
+    img_bufs.work_b = (uint8_t *)BROWSER_WORK_B_ADRES;
+    img_bufs.work_b_max = (uint32_t)BROWSER_WORK_B_BYTES;
+    img_bufs.work_rgb = (uint32_t *)BROWSER_WORK_C_ADRES;
+    img_bufs.work_rgb_max = BROWSER_WORK_C_PIXELS;
+    img_bufs.gif_index = (uint8_t *)BROWSER_GIF_INDEX_ADRES;
+    img_bufs.gif_index_max = BROWSER_GIF_INDEX_BYTES;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Deklaracje wyprzedzajace                                          */
+/* ------------------------------------------------------------------ */
+
 static void browser_fetch(void);
+static void tab_clear_page(void);
+static void tab_save_current(void);
+static int extract_host_path(char *host, uint32_t host_capacity, char *path, uint32_t path_capacity, uint16_t *port);
+static void page_from_response(int response_length);
+static int response_location_is_https(void);
+
+/* ------------------------------------------------------------------ */
+/*  Funkcje pomocnicze                                                */
+/* ------------------------------------------------------------------ */
 
 static void js_note_element(const char *tag, const char *id, int page_index)
 {
@@ -413,1534 +487,117 @@ static void create_field(uint8_t type, const char *value, int width, const char 
 }
 
 /* ------------------------------------------------------------------ */
-/*  Bufory obrazow                                                    */
+/*  Obrazy: rozpoznanie, dekodowanie, zapis, dwuklik                  */
 /* ------------------------------------------------------------------ */
 
-/* Surowy plik obrazu (BMP/GIF/PNG/JPEG): do 9 MB.
- * Uklad pamieci (od 0x03400000):
- *   [raw 9 MB][pixels 740x460x4 = 1,3 MB][indeksy GIF 1920x1080 = 2 MB]
- * Bufory robocze dekoderow PNG/JPEG (od 0x04100000, poza powyzszym):
- *   A: 17 MB - PNG: strumien po inflate; JPEG: wspolczynniki DCT (int16)
- *   B:  7 MB - JPEG: plany probek Y/Cb/Cr
- *   C:  8,4 MB - pelny obraz RGB 0x00RRGGBB przed skalowaniem
- * Koniec ok. 0x06100000 (~97 MB) - QEMU powinien miec co najmniej -m 128. */
-#define BROWSER_IMG_RAW_MAX      (9u * 1024u * 1024u)
-#define BROWSER_IMG_OUT_W        740
-#define BROWSER_IMG_OUT_H        460
-#define BROWSER_IMG_RAW_ADRES    0x03400000u
-#define BROWSER_IMG_PIXELS_ADRES (BROWSER_IMG_RAW_ADRES + BROWSER_IMG_RAW_MAX)
-#define BROWSER_GIF_INDEX_ADRES  (BROWSER_IMG_PIXELS_ADRES + (uint32_t)BROWSER_IMG_OUT_W * BROWSER_IMG_OUT_H * 4u)
-#define BROWSER_GIF_INDEX_MAX    (1920u * 1080u)
-
-#define BROWSER_WORK_ADRES       0x04100000u
-#define BROWSER_WORK_A_MAX       (17u * 1024u * 1024u)
-#define BROWSER_WORK_B_MAX       (7u * 1024u * 1024u)
-#define BROWSER_WORK_B_ADRES     (BROWSER_WORK_ADRES + BROWSER_WORK_A_MAX)
-#define BROWSER_WORK_C_ADRES     (BROWSER_WORK_B_ADRES + BROWSER_WORK_B_MAX)
-#define BROWSER_IMG_PIXELS_LIMIT (1920u * 1088u)
-
-static uint8_t  *const img_raw = (uint8_t *)BROWSER_IMG_RAW_ADRES;
-static uint32_t *const browser_img_pixels = (uint32_t *)BROWSER_IMG_PIXELS_ADRES;
-static uint8_t  *const gif_index = (uint8_t *)BROWSER_GIF_INDEX_ADRES;
-static uint8_t  *const work_a = (uint8_t *)BROWSER_WORK_ADRES;
-static uint8_t  *const work_b = (uint8_t *)BROWSER_WORK_B_ADRES;
-static uint32_t *const work_rgb = (uint32_t *)BROWSER_WORK_C_ADRES;
-static int browser_img_width = 0;
-static int browser_img_height = 0;
-static int is_image_page = 0;
-
-static uint16_t bmp_u16(const uint8_t *p)
+/* Czy sciezka konczy sie na obslugiwane rozszerzenie obrazu (bez ?query i #fragment).
+ * Sluzy tylko do wyboru duzego bufora; format rozpoznawany jest po naglowku pliku. */
+static int path_is_image(const char *path)
 {
-    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
-}
-
-static uint32_t bmp_u32(const uint8_t *p)
-{
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
-           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
-
-static uint32_t img_be16(const uint8_t *p)
-{
-    return ((uint32_t)p[0] << 8) | (uint32_t)p[1];
-}
-
-static uint32_t img_be32(const uint8_t *p)
-{
-    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
-           ((uint32_t)p[2] << 8) | (uint32_t)p[3];
-}
-
-/* Skalowanie pelnego obrazu RGB do okna: kazdy piksel wyjsciowy to srednia
- * z prostokata zrodla (bez aliasingu). Wynik: browser_img_pixels. */
-static void img_downscale_rgb(const uint32_t *src, int sw, int sh)
-{
-    int tw = sw, th = sh;
-    if (tw > BROWSER_IMG_OUT_W) { th = (int)((uint32_t)th * BROWSER_IMG_OUT_W / (uint32_t)tw); tw = BROWSER_IMG_OUT_W; }
-    if (th > BROWSER_IMG_OUT_H) { tw = (int)((uint32_t)tw * BROWSER_IMG_OUT_H / (uint32_t)th); th = BROWSER_IMG_OUT_H; }
-    if (tw < 1) tw = 1;
-    if (th < 1) th = 1;
-    browser_img_width = tw;
-    browser_img_height = th;
-
-    for (int y = 0; y < th; y++) {
-        int sy0 = (int)((uint32_t)y * (uint32_t)sh / (uint32_t)th);
-        int sy1 = (int)((uint32_t)(y + 1) * (uint32_t)sh / (uint32_t)th);
-        if (sy1 <= sy0) sy1 = sy0 + 1;
-        if (sy1 > sh) sy1 = sh;
-        for (int x = 0; x < tw; x++) {
-            int sx0 = (int)((uint32_t)x * (uint32_t)sw / (uint32_t)tw);
-            int sx1 = (int)((uint32_t)(x + 1) * (uint32_t)sw / (uint32_t)tw);
-            if (sx1 <= sx0) sx1 = sx0 + 1;
-            if (sx1 > sw) sx1 = sw;
-            uint32_t r = 0, g = 0, b = 0;
-            for (int sy = sy0; sy < sy1; sy++) {
-                for (int sx = sx0; sx < sx1; sx++) {
-                    uint32_t c = src[(uint32_t)sy * (uint32_t)sw + (uint32_t)sx];
-                    r += (c >> 16) & 0xFF;
-                    g += (c >> 8) & 0xFF;
-                    b += c & 0xFF;
-                }
-            }
-            uint32_t n = (uint32_t)(sx1 - sx0) * (uint32_t)(sy1 - sy0);
-            browser_img_pixels[(uint32_t)y * (uint32_t)tw + (uint32_t)x] =
-                ((r / n) << 16) | ((g / n) << 8) | (b / n);
-        }
+    int n = 0;
+    while (path[n] && path[n] != '?' && path[n] != '#') n++;
+    if (n >= 4 && path[n - 4] == '.') {
+        char a = (char)lower_char(path[n - 3]);
+        char b = (char)lower_char(path[n - 2]);
+        char c = (char)lower_char(path[n - 1]);
+        if ((a == 'b' && b == 'm' && c == 'p') || (a == 'g' && b == 'i' && c == 'f') ||
+            (a == 'p' && b == 'n' && c == 'g') || (a == 'j' && b == 'p' && c == 'g')) return 1;
     }
-}
-
-static uint32_t bmp_read_pixel(const uint8_t *row, int x, uint16_t bpp, int rgb565,
-                               const uint8_t *pal, uint32_t pal_n)
-{
-    if (bpp == 24) {
-        const uint8_t *p = row + x * 3;
-        return ((uint32_t)p[2] << 16) | ((uint32_t)p[1] << 8) | (uint32_t)p[0];
-    }
-    if (bpp == 32) {
-        const uint8_t *p = row + x * 4;
-        return ((uint32_t)p[2] << 16) | ((uint32_t)p[1] << 8) | (uint32_t)p[0];
-    }
-    if (bpp == 16) {
-        uint32_t v = bmp_u16(row + x * 2), r, g, b;
-        if (rgb565) {
-            r = (v >> 11) & 0x1F; g = (v >> 5) & 0x3F; b = v & 0x1F;
-            r = (r << 3) | (r >> 2); g = (g << 2) | (g >> 4); b = (b << 3) | (b >> 2);
-        } else {
-            r = (v >> 10) & 0x1F; g = (v >> 5) & 0x1F; b = v & 0x1F;
-            r = (r << 3) | (r >> 2); g = (g << 3) | (g >> 2); b = (b << 3) | (b >> 2);
-        }
-        return (r << 16) | (g << 8) | b;
-    }
-    {
-        uint32_t idx = row[x];                  /* 8 bpp */
-        if (idx < pal_n) {
-            const uint8_t *p = pal + idx * 4;
-            return ((uint32_t)p[2] << 16) | ((uint32_t)p[1] << 8) | (uint32_t)p[0];
-        }
-    }
-    return 0x00FFFFFF;
-}
-
-/* Dekoduje BMP i skaluje go w dol (z zachowaniem proporcji) do max_w x max_h. */
-static int parse_bmp_data(const uint8_t *f, uint32_t size, uint32_t *out,
-                          int *out_w, int *out_h, int max_w, int max_h)
-{
-    if (size < 54 || f[0] != 'B' || f[1] != 'M') return 0;
-
-    uint32_t data_off = bmp_u32(f + 10);
-    uint32_t dib_size = bmp_u32(f + 14);
-    if (dib_size < 40) return 0;
-
-    int32_t width = (int32_t)bmp_u32(f + 18);
-    int32_t height = (int32_t)bmp_u32(f + 22);
-    uint16_t planes = bmp_u16(f + 26);
-    uint16_t bpp = bmp_u16(f + 28);
-    uint32_t compression = bmp_u32(f + 30);
-    uint32_t colors_used = bmp_u32(f + 46);
-
-    if (width <= 0 || height == 0 || planes != 1) return 0;
-    int top_down = height < 0;
-    int abs_h = top_down ? -height : height;
-    if (width > 4096 || abs_h > 4096) return 0;
-
-    if (bpp != 8 && bpp != 16 && bpp != 24 && bpp != 32) return 0;
-    if (compression != 0 && !(compression == 3 && (bpp == 16 || bpp == 32))) return 0;
-
-    uint32_t row_stride = (((uint32_t)width * bpp + 31u) / 32u) * 4u;
-    uint32_t data_bytes = row_stride * (uint32_t)abs_h;
-    if (data_off >= size || data_bytes > size - data_off) return 0;   /* plik niepelny */
-
-    const uint8_t *pal = 0;
-    uint32_t pal_n = 0;
-    if (bpp == 8) {
-        pal_n = colors_used ? colors_used : 256;
-        if (pal_n > 256) return 0;
-        uint32_t pal_off = 14u + dib_size;
-        if (pal_off + pal_n * 4u > size) return 0;
-        pal = f + pal_off;
-    }
-    int rgb565 = (bpp == 16 && compression == 3);
-
-    int tw = width, th = abs_h;
-    if (tw > max_w) { th = (int)((uint32_t)th * (uint32_t)max_w / (uint32_t)tw); tw = max_w; }
-    if (th > max_h) { tw = (int)((uint32_t)tw * (uint32_t)max_h / (uint32_t)th); th = max_h; }
-    if (tw < 1) tw = 1;
-    if (th < 1) th = 1;
-    *out_w = tw;
-    *out_h = th;
-
-    for (int y = 0; y < th; y++) {
-        int sy0 = (int)((uint32_t)y * (uint32_t)abs_h / (uint32_t)th);
-        int sy1 = (int)((uint32_t)(y + 1) * (uint32_t)abs_h / (uint32_t)th);
-        if (sy1 <= sy0) sy1 = sy0 + 1;
-        if (sy1 > abs_h) sy1 = abs_h;
-
-        for (int x = 0; x < tw; x++) {
-            int sx0 = (int)((uint32_t)x * (uint32_t)width / (uint32_t)tw);
-            int sx1 = (int)((uint32_t)(x + 1) * (uint32_t)width / (uint32_t)tw);
-            if (sx1 <= sx0) sx1 = sx0 + 1;
-            if (sx1 > width) sx1 = width;
-
-            uint32_t r = 0, g = 0, b = 0;
-            for (int sy = sy0; sy < sy1; sy++) {
-                int file_row = top_down ? sy : abs_h - 1 - sy;
-                const uint8_t *row = f + data_off + (uint32_t)file_row * row_stride;
-                for (int sx = sx0; sx < sx1; sx++) {
-                    uint32_t c = bmp_read_pixel(row, sx, bpp, rgb565, pal, pal_n);
-                    r += (c >> 16) & 0xFF;
-                    g += (c >> 8) & 0xFF;
-                    b += c & 0xFF;
-                }
-            }
-            uint32_t n = (uint32_t)(sx1 - sx0) * (uint32_t)(sy1 - sy0);
-            out[(uint32_t)y * (uint32_t)tw + (uint32_t)x] =
-                ((r / n) << 16) | ((g / n) << 8) | (b / n);
-        }
-    }
-    return 1;
-}
-
-/* ------------------------------------------------------------------ */
-/*  GIF (pierwsza klatka, GIF87a/GIF89a, przeplot, przezroczystosc)   */
-/* ------------------------------------------------------------------ */
-
-struct gif_reader {
-    const uint8_t *p;
-    const uint8_t *end;
-    uint32_t block_left;
-    uint32_t bitbuf;
-    int bitcnt;
-    int done;
-};
-
-static uint16_t gif_prefix[4096];
-static uint8_t  gif_suffix[4096];
-static uint8_t  gif_stack[4097];
-
-static int gif_next_byte(struct gif_reader *r)
-{
-    if (r->done) return -1;
-    while (r->block_left == 0) {
-        if (r->p >= r->end) { r->done = 1; return -1; }
-        r->block_left = *r->p++;
-        if (r->block_left == 0) { r->done = 1; return -1; }
-    }
-    if (r->p >= r->end) { r->done = 1; return -1; }
-    r->block_left--;
-    return *r->p++;
-}
-
-static const uint8_t *gif_skip_blocks(const uint8_t *p, const uint8_t *end)
-{
-    while (p < end) {
-        uint32_t n = *p++;
-        if (n == 0) return p;
-        if ((uint32_t)(end - p) < n) return 0;
-        p += n;
-    }
+    if (n >= 5 && path[n - 5] == '.' && lower_char(path[n - 4]) == 'j' && lower_char(path[n - 3]) == 'p' &&
+        lower_char(path[n - 2]) == 'e' && lower_char(path[n - 1]) == 'g') return 1;
     return 0;
 }
 
-static uint32_t gif_lzw_decode(struct gif_reader *r, int min_code, uint8_t *out, uint32_t out_n)
+/* Dekoduje odpowiedz HTTP z obrazem do browser_img_pixels. Zwraca 1 przy sukcesie.
+ * Ustawia img_body_off/img_body_len (tresc bez naglowkow) i img_ext. */
+static int browser_show_image(const uint8_t *buf, int length)
 {
-    if (min_code < 2 || min_code > 8) return 0;
-    uint32_t clear = 1u << min_code;
-    uint32_t eoi = clear + 1;
-    uint32_t next = clear + 2;
-    int code_size = min_code + 1;
-    int prev = -1;
-    uint8_t first = 0;
-    uint32_t pos = 0;
-
-    while (pos < out_n) {
-        while (r->bitcnt < code_size) {
-            int b = gif_next_byte(r);
-            if (b < 0) return pos;
-            r->bitbuf |= (uint32_t)b << r->bitcnt;
-            r->bitcnt += 8;
+    int body = 0, found = 0;
+    while (body + 3 < length) {
+        if (buf[body] == '\r' && buf[body + 1] == '\n' &&
+            buf[body + 2] == '\r' && buf[body + 3] == '\n') {
+            body += 4;
+            found = 1;
+            break;
         }
-        uint32_t code = r->bitbuf & ((1u << code_size) - 1u);
-        r->bitbuf >>= code_size;
-        r->bitcnt -= code_size;
-
-        if (code == clear) {
-            code_size = min_code + 1;
-            next = clear + 2;
-            prev = -1;
-            continue;
-        }
-        if (code == eoi) break;
-
-        if (prev < 0) {
-            if (code >= clear) return pos;
-            out[pos++] = (uint8_t)code;
-            first = (uint8_t)code;
-            prev = (int)code;
-            continue;
-        }
-
-        int sp = 0;
-        uint32_t cur = code;
-        if (code >= next) {
-            if (code > next) return pos;
-            gif_stack[sp++] = first;
-            cur = (uint32_t)prev;
-        }
-        while (cur >= clear) {
-            if (sp >= 4096 || cur >= 4096) return pos;
-            gif_stack[sp++] = gif_suffix[cur];
-            cur = gif_prefix[cur];
-        }
-        first = (uint8_t)cur;
-        gif_stack[sp++] = first;
-        while (sp > 0 && pos < out_n) out[pos++] = gif_stack[--sp];
-
-        if (next < 4096) {
-            gif_prefix[next] = (uint16_t)prev;
-            gif_suffix[next] = first;
-            next++;
-            if (next == (1u << code_size) && code_size < 12) code_size++;
-        }
-        prev = (int)code;
+        body++;
     }
-    return pos;
+    if (!found) body = 0;
+
+    tab_clear_page();
+    if (body >= length) return 0;
+
+    const uint8_t *data = buf + body;
+    uint32_t data_len = (uint32_t)(length - body);
+    enum img_format fmt = img_detect(data, data_len);
+
+    int ok = img_decode(data, data_len, &img_bufs, browser_img_pixels,
+                        BROWSER_IMG_OUT_W, BROWSER_IMG_OUT_H,
+                        &browser_img_width, &browser_img_height);
+    if (!ok) return 0;
+
+    img_body_off = (uint32_t)body;
+    img_body_len = data_len;
+    switch (fmt) {
+        case IMG_FMT_GIF:  copy_text(img_ext, sizeof(img_ext), "gif"); break;
+        case IMG_FMT_PNG:  copy_text(img_ext, sizeof(img_ext), "png"); break;
+        case IMG_FMT_JPEG: copy_text(img_ext, sizeof(img_ext), "jpg"); break;
+        default:           copy_text(img_ext, sizeof(img_ext), "bmp"); break;
+    }
+    is_image_page = 1;
+    return 1;
 }
 
-static int gif_linear_row(int y, int h)
+/* Zapisuje wyswietlany obraz na dysku jako N.ext (N = 1, 2, ...) w biezacym katalogu. */
+static void browser_save_image(void)
 {
-    int c1 = (h + 7) / 8;
-    int c2 = (h + 3) / 8;
-    int c3 = (h + 1) / 4;
-    if ((y & 7) == 0) return y / 8;
-    if ((y & 7) == 4) return c1 + y / 8;
-    if ((y & 3) == 2) return c1 + c2 + y / 4;
-    return c1 + c2 + c3 + y / 2;
+    char name[13];
+    if (!is_image_page || img_body_len == 0) {
+        set_status("Brak obrazu do zapisania");
+        return;
+    }
+    if (fs_wolna_nazwa_numerowana(img_ext, name) < 0) {
+        set_status("Brak miejsca na dysku lub zbyt wiele plikow");
+        return;
+    }
+    if (fs_zapisz_nowy_plik(name, (const char *)(img_raw + img_body_off), img_body_len) != 0) {
+        set_status("Blad zapisu pliku na dysku");
+        return;
+    }
+    char msg[64] = "Zapisano jako ";
+    uint32_t p = 14;
+    for (uint32_t i = 0; name[i] && p + 1 < sizeof(msg); i++) msg[p++] = name[i];
+    msg[p] = 0;
+    set_status(msg);
 }
 
-static int parse_gif_data(const uint8_t *f, uint32_t size, uint32_t *out,
-                          int *out_w, int *out_h, int max_w, int max_h)
+/* Sekundy od polnocy z zegara systemowego; 0 gdy zegar niedostepny. */
+static uint32_t browser_now_seconds(void)
 {
-    if (size < 13) return 0;
-    if (!(f[0] == 'G' && f[1] == 'I' && f[2] == 'F' && f[3] == '8' &&
-          (f[4] == '7' || f[4] == '9') && f[5] == 'a')) return 0;
+    char czas[9];
+    if (!zegar_pobierz(czas)) return 0;
+    uint32_t g = (uint32_t)((czas[0] - '0') * 10 + (czas[1] - '0'));
+    uint32_t m = (uint32_t)((czas[3] - '0') * 10 + (czas[4] - '0'));
+    uint32_t s = (uint32_t)((czas[6] - '0') * 10 + (czas[7] - '0'));
+    return g * 3600u + m * 60u + s;
+}
 
-    int screen_w = (int)bmp_u16(f + 6);
-    int screen_h = (int)bmp_u16(f + 8);
-    uint8_t packed = f[10];
-    const uint8_t *p = f + 13;
-    const uint8_t *end = f + size;
-    uint32_t pal[256];
-    for (int i = 0; i < 256; i++) pal[i] = 0;
-
-    if (packed & 0x80) {
-        uint32_t n = 2u << (packed & 7);
-        if ((uint32_t)(end - p) < n * 3u) return 0;
-        for (uint32_t i = 0; i < n; i++)
-            pal[i] = ((uint32_t)p[i * 3] << 16) | ((uint32_t)p[i * 3 + 1] << 8) | (uint32_t)p[i * 3 + 2];
-        p += n * 3u;
-    }
-
-    int transparent = -1;
-    while (p < end) {
-        uint8_t block = *p++;
-        if (block == 0x3B) return 0;
-        if (block == 0x21) {
-            if (p >= end) return 0;
-            uint8_t label = *p++;
-            if (label == 0xF9 && (uint32_t)(end - p) >= 5 && p[0] == 4)
-                transparent = (p[1] & 1) ? (int)p[4] : -1;
-            p = gif_skip_blocks(p, end);
-            if (!p) return 0;
-            continue;
-        }
-        if (block != 0x2C) return 0;
-
-        if ((uint32_t)(end - p) < 9) return 0;
-        int left = (int)bmp_u16(p);
-        int top = (int)bmp_u16(p + 2);
-        int iw = (int)bmp_u16(p + 4);
-        int ih = (int)bmp_u16(p + 6);
-        uint8_t ipacked = p[8];
-        p += 9;
-        if (iw <= 0 || ih <= 0 || iw > 4096 || ih > 4096) return 0;
-        if ((uint32_t)iw * (uint32_t)ih > BROWSER_GIF_INDEX_MAX) return 0;
-
-        if (ipacked & 0x80) {
-            uint32_t n = 2u << (ipacked & 7);
-            if ((uint32_t)(end - p) < n * 3u) return 0;
-            for (uint32_t i = 0; i < n; i++)
-                pal[i] = ((uint32_t)p[i * 3] << 16) | ((uint32_t)p[i * 3 + 1] << 8) | (uint32_t)p[i * 3 + 2];
-            p += n * 3u;
-        }
-        int interlaced = (ipacked & 0x40) != 0;
-
-        if (p >= end) return 0;
-        int min_code = *p++;
-        struct gif_reader r;
-        r.p = p; r.end = end; r.block_left = 0; r.bitbuf = 0; r.bitcnt = 0; r.done = 0;
-
-        uint32_t total = (uint32_t)iw * (uint32_t)ih;
-        uint32_t got = gif_lzw_decode(&r, min_code, gif_index, total);
-        if (got == 0) return 0;
-        for (uint32_t i = got; i < total; i++) gif_index[i] = 0;
-
-        int cw = screen_w, ch = screen_h;
-        if (cw < left + iw) cw = left + iw;
-        if (ch < top + ih) ch = top + ih;
-        if (cw <= 0 || ch <= 0 || cw > 4096 || ch > 4096) return 0;
-
-        int tw = cw, th = ch;
-        if (tw > max_w) { th = (int)((uint32_t)th * (uint32_t)max_w / (uint32_t)tw); tw = max_w; }
-        if (th > max_h) { tw = (int)((uint32_t)tw * (uint32_t)max_h / (uint32_t)th); th = max_h; }
-        if (tw < 1) tw = 1;
-        if (th < 1) th = 1;
-        *out_w = tw;
-        *out_h = th;
-
-        for (int y = 0; y < th; y++) {
-            int sy0 = (int)((uint32_t)y * (uint32_t)ch / (uint32_t)th);
-            int sy1 = (int)((uint32_t)(y + 1) * (uint32_t)ch / (uint32_t)th);
-            if (sy1 <= sy0) sy1 = sy0 + 1;
-            if (sy1 > ch) sy1 = ch;
-
-            for (int x = 0; x < tw; x++) {
-                int sx0 = (int)((uint32_t)x * (uint32_t)cw / (uint32_t)tw);
-                int sx1 = (int)((uint32_t)(x + 1) * (uint32_t)cw / (uint32_t)tw);
-                if (sx1 <= sx0) sx1 = sx0 + 1;
-                if (sx1 > cw) sx1 = cw;
-
-                uint32_t r_sum = 0, g_sum = 0, b_sum = 0;
-                for (int sy = sy0; sy < sy1; sy++) {
-                    int fy = sy - top;
-                    int in_row = fy >= 0 && fy < ih;
-                    uint32_t row_off = 0;
-                    if (in_row) {
-                        int lin = interlaced ? gif_linear_row(fy, ih) : fy;
-                        row_off = (uint32_t)lin * (uint32_t)iw;
-                    }
-                    for (int sx = sx0; sx < sx1; sx++) {
-                        uint32_t c = 0x00FFFFFF;
-                        int fx = sx - left;
-                        if (in_row && fx >= 0 && fx < iw) {
-                            uint32_t idx = gif_index[row_off + (uint32_t)fx];
-                            if ((int)idx != transparent) c = pal[idx];
-                        }
-                        r_sum += (c >> 16) & 0xFF;
-                        g_sum += (c >> 8) & 0xFF;
-                        b_sum += c & 0xFF;
-                    }
-                }
-                uint32_t n = (uint32_t)(sx1 - sx0) * (uint32_t)(sy1 - sy0);
-                out[(uint32_t)y * (uint32_t)tw + (uint32_t)x] =
-                    ((r_sum / n) << 16) | ((g_sum / n) << 8) | (b_sum / n);
-            }
-        }
+/* Wykrywa dwuklik w obszarze obrazu. Zwraca 1 gdy to byl dwuklik. */
+static int browser_image_double_click(void)
+{
+    uint32_t now = browser_now_seconds();
+    if (img_click_pending && now >= img_click_seconds &&
+        now - img_click_seconds <= BROWSER_DBLCLICK_S) {
+        img_click_pending = 0;
         return 1;
     }
+    img_click_pending = 1;
+    img_click_seconds = now;
     return 0;
 }
 
 /* ------------------------------------------------------------------ */
-/*  PNG: pelny dekoder (inflate z Huffmanem dynamicznym, filtry 0-4,  */
-/*  Adam7, typy kolorow 0/2/3/4/6, glebie 1-16, tRNS, paleta)         */
-/* ------------------------------------------------------------------ */
-
-struct png_info {
-    uint32_t w, h;
-    uint8_t depth, ctype, interlace;
-    uint32_t pal[256];
-    uint8_t pal_alpha[256];
-    int pal_n;
-    int has_trns;
-    uint32_t trns[3];
-    int trns_n;
-};
-
-static struct png_info png_inf;
-
-/* Strumien zlib: dane sa rozrzucone po chunkach IDAT. */
-struct zin {
-    const uint8_t *file;
-    uint32_t file_size;
-    uint32_t pos;
-    const uint8_t *cur;
-    uint32_t cur_left;
-    uint32_t bitbuf;
-    int bitcnt;
-    uint8_t *out;
-    uint32_t out_cap;
-    uint32_t out_pos;
-    int err;
-    int eof;
-};
-
-static struct zin zs;
-
-struct zhuff {
-    uint16_t count[16];
-    uint16_t sym[320];
-};
-
-static struct zhuff zh_lit, zh_dist, zh_len, zh_flit, zh_fdist;
-static uint8_t zlens[320];
-
-static const uint16_t zl_base[29] = {
-    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
-    35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258
-};
-static const uint8_t zl_ext[29] = {
-    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
-    3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0
-};
-static const uint16_t zd_base[30] = {
-    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
-    257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577
-};
-static const uint8_t zd_ext[30] = {
-    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
-    7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
-};
-static const uint8_t zcl_order[19] = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
-
-static int img_tag_is(const uint8_t *t, const char *s)
-{
-    return t[0] == (uint8_t)s[0] && t[1] == (uint8_t)s[1] &&
-           t[2] == (uint8_t)s[2] && t[3] == (uint8_t)s[3];
-}
-
-static int zin_byte(struct zin *z)
-{
-    while (z->cur_left == 0) {
-        if (z->pos + 8 > z->file_size) { z->eof = 1; return -1; }
-        uint32_t len = img_be32(z->file + z->pos);
-        const uint8_t *type = z->file + z->pos + 4;
-        if (len > z->file_size - z->pos - 12) { z->eof = 1; return -1; }
-        if (img_tag_is(type, "IDAT")) {
-            z->cur = z->file + z->pos + 8;
-            z->cur_left = len;
-        } else if (img_tag_is(type, "IEND")) {
-            z->eof = 1;
-            return -1;
-        }
-        z->pos += 12 + len;
-    }
-    z->cur_left--;
-    return *z->cur++;
-}
-
-static uint32_t zin_bits(struct zin *z, int n)
-{
-    while (z->bitcnt < n) {
-        int c = zin_byte(z);
-        if (c < 0) { z->err = 1; c = 0; }
-        z->bitbuf |= (uint32_t)c << z->bitcnt;
-        z->bitcnt += 8;
-    }
-    uint32_t v = z->bitbuf & ((1u << n) - 1u);
-    z->bitbuf >>= n;
-    z->bitcnt -= n;
-    return v;
-}
-
-/* Budowa kodu Huffmana (kanoniczny, jak w deflate). Zwraca <0 gdy nadmiarowy. */
-static int zhuff_build(struct zhuff *h, const uint8_t *len, int n)
-{
-    for (int l = 0; l < 16; l++) h->count[l] = 0;
-    for (int s = 0; s < n; s++) h->count[len[s]]++;
-    int left = 1;
-    for (int l = 1; l < 16; l++) {
-        left <<= 1;
-        left -= h->count[l];
-        if (left < 0) return -1;
-    }
-    uint16_t offs[16];
-    offs[1] = 0;
-    for (int l = 1; l < 15; l++) offs[l + 1] = (uint16_t)(offs[l] + h->count[l]);
-    for (int s = 0; s < n; s++)
-        if (len[s]) h->sym[offs[len[s]]++] = (uint16_t)s;
-    return left;
-}
-
-static int zhuff_decode(struct zin *z, const struct zhuff *h)
-{
-    int code = 0, first = 0, index = 0;
-    for (int len = 1; len <= 15; len++) {
-        code |= (int)zin_bits(z, 1);
-        int count = h->count[len];
-        if (code - count < first) return h->sym[index + (code - first)];
-        index += count;
-        first += count;
-        first <<= 1;
-        code <<= 1;
-    }
-    return -1;
-}
-
-static int zin_codes(struct zin *z, const struct zhuff *lit, const struct zhuff *dist)
-{
-    for (;;) {
-        int sym = zhuff_decode(z, lit);
-        if (sym < 0 || z->err) return 0;
-        if (sym < 256) {
-            if (z->out_pos >= z->out_cap) return 0;
-            z->out[z->out_pos++] = (uint8_t)sym;
-        } else if (sym == 256) {
-            return 1;
-        } else {
-            sym -= 257;
-            if (sym >= 29) return 0;
-            uint32_t len = zl_base[sym] + zin_bits(z, zl_ext[sym]);
-            int ds = zhuff_decode(z, dist);
-            if (ds < 0 || ds >= 30) return 0;
-            uint32_t d = zd_base[ds] + zin_bits(z, zd_ext[ds]);
-            if (d > z->out_pos || len > z->out_cap - z->out_pos) return 0;
-            for (uint32_t i = 0; i < len; i++) {
-                z->out[z->out_pos] = z->out[z->out_pos - d];
-                z->out_pos++;
-            }
-        }
-    }
-}
-
-static int zin_dynamic(struct zin *z)
-{
-    int nlen = (int)zin_bits(z, 5) + 257;
-    int ndist = (int)zin_bits(z, 5) + 1;
-    int ncode = (int)zin_bits(z, 4) + 4;
-    if (nlen > 286 || ndist > 30) return 0;
-
-    uint8_t cl[19];
-    for (int i = 0; i < 19; i++) cl[i] = 0;
-    for (int i = 0; i < ncode; i++) cl[zcl_order[i]] = (uint8_t)zin_bits(z, 3);
-    if (zhuff_build(&zh_len, cl, 19) < 0) return 0;
-
-    int total = nlen + ndist;
-    int idx = 0;
-    while (idx < total) {
-        int sym = zhuff_decode(z, &zh_len);
-        if (sym < 0 || z->err) return 0;
-        if (sym < 16) {
-            zlens[idx++] = (uint8_t)sym;
-        } else {
-            uint8_t val = 0;
-            int rep;
-            if (sym == 16) {
-                if (idx == 0) return 0;
-                val = zlens[idx - 1];
-                rep = 3 + (int)zin_bits(z, 2);
-            } else if (sym == 17) {
-                rep = 3 + (int)zin_bits(z, 3);
-            } else {
-                rep = 11 + (int)zin_bits(z, 7);
-            }
-            if (idx + rep > total) return 0;
-            while (rep--) zlens[idx++] = val;
-        }
-    }
-    if (zlens[256] == 0) return 0;
-    if (zhuff_build(&zh_lit, zlens, nlen) < 0) return 0;
-    if (zhuff_build(&zh_dist, zlens + nlen, ndist) < 0) return 0;
-    return zin_codes(z, &zh_lit, &zh_dist);
-}
-
-static void zin_fixed_tables(void)
-{
-    uint8_t l[320];
-    int i = 0;
-    for (; i < 144; i++) l[i] = 8;
-    for (; i < 256; i++) l[i] = 9;
-    for (; i < 280; i++) l[i] = 7;
-    for (; i < 288; i++) l[i] = 8;
-    zhuff_build(&zh_flit, l, 288);
-    for (i = 0; i < 30; i++) l[i] = 5;
-    zhuff_build(&zh_fdist, l, 30);
-}
-
-static int zin_stored(struct zin *z)
-{
-    z->bitbuf = 0;
-    z->bitcnt = 0;
-    int l0 = zin_byte(z), l1 = zin_byte(z), n0 = zin_byte(z), n1 = zin_byte(z);
-    if (l0 < 0 || l1 < 0 || n0 < 0 || n1 < 0) return 0;
-    uint32_t len = (uint32_t)l0 | ((uint32_t)l1 << 8);
-    uint32_t nlen = (uint32_t)n0 | ((uint32_t)n1 << 8);
-    if ((len ^ 0xFFFFu) != nlen) return 0;
-    if (len > z->out_cap - z->out_pos) return 0;
-    for (uint32_t i = 0; i < len; i++) {
-        int c = zin_byte(z);
-        if (c < 0) return 0;
-        z->out[z->out_pos++] = (uint8_t)c;
-    }
-    return 1;
-}
-
-static int zin_inflate(struct zin *z)
-{
-    int last;
-    zin_fixed_tables();
-    do {
-        last = (int)zin_bits(z, 1);
-        int type = (int)zin_bits(z, 2);
-        int ok;
-        if (type == 0) ok = zin_stored(z);
-        else if (type == 1) ok = zin_codes(z, &zh_flit, &zh_fdist);
-        else if (type == 2) ok = zin_dynamic(z);
-        else ok = 0;
-        if (!ok || z->err) return 0;
-    } while (!last);
-    return 1;
-}
-
-static int png_paeth(int a, int b, int c)
-{
-    int p = a + b - c;
-    int pa = p > a ? p - a : a - p;
-    int pb = p > b ? p - b : b - p;
-    int pc = p > c ? p - c : c - p;
-    if (pa <= pb && pa <= pc) return a;
-    if (pb <= pc) return b;
-    return c;
-}
-
-/* Odfiltrowanie jednego wiersza. dst i src moga nachodzic (dst <= src):
- * zapis dst[x] nigdy nie nadpisuje jeszcze nieprzeczytanego src. */
-static void png_unfilter_row(uint8_t *dst, const uint8_t *src, const uint8_t *prev,
-                             uint32_t rb, uint32_t fbpp, uint8_t type)
-{
-    for (uint32_t x = 0; x < rb; x++) {
-        int a = x >= fbpp ? dst[x - fbpp] : 0;
-        int b = prev ? prev[x] : 0;
-        int c = (prev && x >= fbpp) ? prev[x - fbpp] : 0;
-        int v;
-        switch (type) {
-            case 1: v = a; break;
-            case 2: v = b; break;
-            case 3: v = (a + b) >> 1; break;
-            case 4: v = png_paeth(a, b, c); break;
-            default: v = 0; break;
-        }
-        dst[x] = (uint8_t)(src[x] + v);
-    }
-}
-
-/* Probka o indeksie idx (liczonym w probkach, nie w pikselach) z wiersza. */
-static uint32_t png_sample(const uint8_t *row, uint32_t idx, int depth)
-{
-    if (depth == 8) return row[idx];
-    if (depth == 16) return ((uint32_t)row[idx * 2] << 8) | (uint32_t)row[idx * 2 + 1];
-    uint32_t bit = idx * (uint32_t)depth;
-    return ((uint32_t)row[bit >> 3] >> (8 - depth - (bit & 7))) & ((1u << depth) - 1u);
-}
-
-static uint32_t png_to8(uint32_t v, int depth)
-{
-    switch (depth) {
-        case 1: return v ? 255u : 0u;
-        case 2: return v * 85u;
-        case 4: return v * 17u;
-        case 16: return v >> 8;
-        default: return v;
-    }
-}
-
-/* Piksel i z wiersza przebiegu; wynik 0x00RRGGBB, przezroczystosc na bieli. */
-static uint32_t png_pixel(const struct png_info *pi, const uint8_t *row, uint32_t i)
-{
-    uint32_t r = 0, g = 0, b = 0, a = 255;
-    int d = pi->depth;
-    switch (pi->ctype) {
-    case 0: {
-        uint32_t v = png_sample(row, i, d);
-        r = g = b = png_to8(v, d);
-        if (pi->has_trns && v == pi->trns[0]) a = 0;
-        break; }
-    case 2: {
-        uint32_t vr = png_sample(row, i * 3, d);
-        uint32_t vg = png_sample(row, i * 3 + 1, d);
-        uint32_t vb = png_sample(row, i * 3 + 2, d);
-        r = png_to8(vr, d); g = png_to8(vg, d); b = png_to8(vb, d);
-        if (pi->has_trns && vr == pi->trns[0] && vg == pi->trns[1] && vb == pi->trns[2]) a = 0;
-        break; }
-    case 3: {
-        uint32_t idx = png_sample(row, i, d);
-        if (idx < (uint32_t)pi->pal_n) {
-            uint32_t c = pi->pal[idx];
-            r = (c >> 16) & 0xFF; g = (c >> 8) & 0xFF; b = c & 0xFF;
-        }
-        a = (pi->has_trns && idx < (uint32_t)pi->trns_n) ? pi->pal_alpha[idx] : 255u;
-        break; }
-    case 4: {
-        uint32_t v = png_sample(row, i * 2, d);
-        r = g = b = png_to8(v, d);
-        a = png_to8(png_sample(row, i * 2 + 1, d), d);
-        break; }
-    default: {
-        r = png_to8(png_sample(row, i * 4, d), d);
-        g = png_to8(png_sample(row, i * 4 + 1, d), d);
-        b = png_to8(png_sample(row, i * 4 + 2, d), d);
-        a = png_to8(png_sample(row, i * 4 + 3, d), d);
-        break; }
-    }
-    if (a < 255) {
-        r = (r * a + 255u * (255u - a)) / 255u;
-        g = (g * a + 255u * (255u - a)) / 255u;
-        b = (b * a + 255u * (255u - a)) / 255u;
-    }
-    return (r << 16) | (g << 8) | b;
-}
-
-struct png_pass { uint32_t x0, y0, dx, dy, pw, ph; };
-
-static void png_get_pass(uint32_t w, uint32_t h, int interlace, int ps, struct png_pass *q)
-{
-    static const uint8_t X0[7] = {0, 4, 0, 2, 0, 1, 0};
-    static const uint8_t Y0[7] = {0, 0, 4, 0, 2, 0, 1};
-    static const uint8_t DX[7] = {8, 8, 4, 4, 2, 2, 1};
-    static const uint8_t DY[7] = {8, 8, 8, 4, 4, 2, 2};
-    if (interlace) {
-        q->x0 = X0[ps]; q->y0 = Y0[ps]; q->dx = DX[ps]; q->dy = DY[ps];
-    } else {
-        q->x0 = 0; q->y0 = 0; q->dx = 1; q->dy = 1;
-    }
-    q->pw = w > q->x0 ? (w - q->x0 + q->dx - 1) / q->dx : 0;
-    q->ph = h > q->y0 ? (h - q->y0 + q->dy - 1) / q->dy : 0;
-}
-
-static int png_depth_ok(int ctype, int d)
-{
-    switch (ctype) {
-        case 0: return d == 1 || d == 2 || d == 4 || d == 8 || d == 16;
-        case 2: case 4: case 6: return d == 8 || d == 16;
-        case 3: return d == 1 || d == 2 || d == 4 || d == 8;
-        default: return 0;
-    }
-}
-
-static int png_channels(int ctype)
-{
-    static const int ch[7] = {1, 0, 3, 1, 2, 0, 4};
-    return (ctype >= 0 && ctype <= 6) ? ch[ctype] : 0;
-}
-
-static int img_decode_png(const uint8_t *f, uint32_t size)
-{
-    struct png_info *pi = &png_inf;
-    int have_ihdr = 0;
-    uint32_t p = 8;
-
-    if (size < 33 || f[0] != 0x89 || f[1] != 'P' || f[2] != 'N' || f[3] != 'G') return 0;
-    pi->has_trns = 0;
-    pi->pal_n = 0;
-    pi->trns_n = 0;
-
-    while (p + 12 <= size) {
-        uint32_t len = img_be32(f + p);
-        const uint8_t *t = f + p + 4;
-        const uint8_t *d = f + p + 8;
-        if (len > size - p - 12) break;
-        if (img_tag_is(t, "IDAT") || img_tag_is(t, "IEND")) break;
-        if (img_tag_is(t, "IHDR") && len >= 13) {
-            pi->w = img_be32(d);
-            pi->h = img_be32(d + 4);
-            pi->depth = d[8];
-            pi->ctype = d[9];
-            pi->interlace = d[12];
-            have_ihdr = 1;
-        } else if (img_tag_is(t, "PLTE")) {
-            uint32_t n = len / 3;
-            if (n > 256) n = 256;
-            for (uint32_t i = 0; i < n; i++)
-                pi->pal[i] = ((uint32_t)d[i * 3] << 16) | ((uint32_t)d[i * 3 + 1] << 8) | (uint32_t)d[i * 3 + 2];
-            pi->pal_n = (int)n;
-        } else if (img_tag_is(t, "tRNS")) {
-            if (pi->ctype == 3) {
-                uint32_t n = len > 256 ? 256 : len;
-                for (uint32_t i = 0; i < n; i++) pi->pal_alpha[i] = d[i];
-                pi->trns_n = (int)n;
-                pi->has_trns = 1;
-            } else if (pi->ctype == 0 && len >= 2) {
-                pi->trns[0] = img_be16(d);
-                pi->has_trns = 1;
-            } else if (pi->ctype == 2 && len >= 6) {
-                pi->trns[0] = img_be16(d);
-                pi->trns[1] = img_be16(d + 2);
-                pi->trns[2] = img_be16(d + 4);
-                pi->has_trns = 1;
-            }
-        }
-        p += 12 + len;
-    }
-    if (!have_ihdr) return 0;
-
-    uint32_t w = pi->w, h = pi->h;
-    if (w == 0 || h == 0 || w > 4096 || h > 4096) return 0;
-    if (w * h > BROWSER_IMG_PIXELS_LIMIT) return 0;
-    if (pi->interlace > 1) return 0;
-    if (!png_depth_ok(pi->ctype, pi->depth)) return 0;
-    if (pi->ctype == 3 && pi->pal_n == 0) return 0;
-
-    int ch = png_channels(pi->ctype);
-    int depth = pi->depth;
-    uint32_t bpp_bits = (uint32_t)(ch * depth);
-    uint32_t fbpp = bpp_bits / 8;
-    if (fbpp < 1) fbpp = 1;
-
-    int passes = pi->interlace ? 7 : 1;
-    struct png_pass pass;
-    uint32_t total = 0;
-    for (int ps = 0; ps < passes; ps++) {
-        png_get_pass(w, h, pi->interlace, ps, &pass);
-        if (pass.pw && pass.ph) total += pass.ph * (((pass.pw * bpp_bits) + 7) / 8 + 1);
-    }
-    if (total == 0 || total > BROWSER_WORK_A_MAX) return 0;
-
-    zs.file = f;
-    zs.file_size = size;
-    zs.pos = 8;
-    zs.cur = 0;
-    zs.cur_left = 0;
-    zs.bitbuf = 0;
-    zs.bitcnt = 0;
-    zs.out = work_a;
-    zs.out_cap = total;
-    zs.out_pos = 0;
-    zs.err = 0;
-    zs.eof = 0;
-
-    int c1 = zin_byte(&zs), c2 = zin_byte(&zs);
-    if (c1 < 0 || c2 < 0 || (c1 & 15) != 8) return 0;
-
-    zin_inflate(&zs);   /* przy obcieciu zostaje czesc danych - reszta czarna */
-    for (uint32_t i = zs.out_pos; i < total; i++) work_a[i] = 0;
-
-    uint32_t in_off = 0, out_off = 0;
-    for (int ps = 0; ps < passes; ps++) {
-        png_get_pass(w, h, pi->interlace, ps, &pass);
-        if (!pass.pw || !pass.ph) continue;
-        uint32_t rb = (pass.pw * bpp_bits + 7) / 8;
-
-        for (uint32_t j = 0; j < pass.ph; j++) {
-            const uint8_t *src = work_a + in_off + j * (rb + 1);
-            uint8_t ftype = src[0];
-            src++;
-            uint8_t *dst = work_a + out_off + j * rb;
-            const uint8_t *prev = j ? dst - rb : 0;
-            png_unfilter_row(dst, src, prev, rb, fbpp, ftype);
-        }
-
-        for (uint32_t j = 0; j < pass.ph; j++) {
-            const uint8_t *row = work_a + out_off + j * rb;
-            uint32_t y = pass.y0 + j * pass.dy;
-            for (uint32_t i = 0; i < pass.pw; i++) {
-                uint32_t x = pass.x0 + i * pass.dx;
-                work_rgb[y * w + x] = png_pixel(pi, row, i);
-            }
-        }
-
-        in_off += pass.ph * (rb + 1);
-        out_off += pass.ph * rb;
-    }
-
-    img_downscale_rgb(work_rgb, (int)w, (int)h);
-    return 1;
-}
-
-/* ------------------------------------------------------------------ */
-/*  JPEG: baseline (SOF0/SOF1) i progresywny (SOF2), Huffman,         */
-/*  restart markery, probkowanie dowolne, YCbCr / szarosc / RGB       */
-/* ------------------------------------------------------------------ */
-
-struct jpg_huff {
-    int32_t maxcode[18];
-    int32_t mincode[18];
-    int32_t valptr[18];
-    uint8_t vals[256];
-};
-
-struct jpg_comp {
-    uint8_t id, h, v, tq, td, ta;
-    int bpl, bpc;          /* bloki w poziomie / pionie (wyrownane do MCU) */
-    int16_t *coef;         /* wspolczynniki DCT, kolejnosc naturalna */
-    uint8_t *plane;        /* probki po IDCT */
-    int plane_w;
-    int pred;              /* predyktor DC */
-};
-
-struct jpg_bits {
-    const uint8_t *p;
-    const uint8_t *end;
-    uint32_t buf;
-    int cnt;
-    int marker;
-    int err;
-};
-
-static struct jpg_huff jpg_dc[4], jpg_ac[4];
-static uint16_t jpg_qt[4][64];
-static struct jpg_comp jpg_c[3];
-static struct jpg_bits jb;
-static int jpg_w, jpg_h, jpg_ncomp, jpg_hmax, jpg_vmax, jpg_mcux, jpg_mcuy;
-static int jpg_progressive, jpg_restart, jpg_have_frame;
-static int jpg_adobe;
-static int jpg_eobrun;
-static int32_t jpg_K[8][8];
-
-static const uint8_t jpg_zz[64] = {
-     0,  1,  8, 16,  9,  2,  3, 10, 17, 24, 32, 25, 18, 11,  4,  5,
-    12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13,  6,  7, 14, 21, 28,
-    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
-    58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63
-};
-
-/* cos(k*pi/16) * 4096 dla k = 0..8 */
-static const int32_t jpg_ctab[9] = {4096, 4017, 3784, 3406, 2896, 2276, 1567, 799, 0};
-
-static int32_t jpg_cos4096(int m)
-{
-    m &= 31;
-    if (m > 16) m = 32 - m;
-    if (m <= 8) return jpg_ctab[m];
-    return -jpg_ctab[16 - m];
-}
-
-static int clamp255(int v)
-{
-    return v < 0 ? 0 : (v > 255 ? 255 : v);
-}
-
-static void jpg_init(void)
-{
-    for (int i = 0; i < 4; i++) {
-        for (int l = 0; l < 18; l++) {
-            jpg_dc[i].maxcode[l] = -1;
-            jpg_ac[i].maxcode[l] = -1;
-        }
-        for (int k = 0; k < 64; k++) jpg_qt[i][k] = 1;
-    }
-    jpg_restart = 0;
-    jpg_adobe = -1;
-    jpg_have_frame = 0;
-    jpg_progressive = 0;
-    jpg_eobrun = 0;
-    jpg_ncomp = 0;
-    for (int u = 0; u < 8; u++)
-        for (int x = 0; x < 8; x++)
-            jpg_K[u][x] = (((u == 0) ? 2896 : 4096) * jpg_cos4096((2 * x + 1) * u)) >> 13;
-}
-
-static void jpg_build_huff(struct jpg_huff *t, const uint8_t *bits, const uint8_t *vals, int nvals)
-{
-    int32_t code = 0;
-    int k = 0;
-    for (int l = 1; l <= 16; l++) {
-        t->valptr[l] = k;
-        t->mincode[l] = code;
-        code += bits[l - 1];
-        k += bits[l - 1];
-        t->maxcode[l] = bits[l - 1] ? code - 1 : -1;
-        code <<= 1;
-    }
-    t->maxcode[17] = 0x7fffffff;
-    for (int i = 0; i < nvals && i < 256; i++) t->vals[i] = vals[i];
-}
-
-static void jb_reset(const uint8_t *p, const uint8_t *end)
-{
-    jb.p = p;
-    jb.end = end;
-    jb.buf = 0;
-    jb.cnt = 0;
-    jb.marker = 0;
-    jb.err = 0;
-}
-
-/* Jeden bit danych entropijnych: pomija wypelnienie FF00, na znaczniku zwraca zera. */
-static int jb_bit(void)
-{
-    if (jb.cnt == 0) {
-        uint32_t c = 0;
-        if (!jb.marker) {
-            if (jb.p >= jb.end) {
-                jb.marker = 1;
-            } else {
-                c = *jb.p++;
-                if (c == 0xFF) {
-                    uint32_t n = jb.p < jb.end ? *jb.p : 0;
-                    if (n == 0) {
-                        jb.p++;
-                    } else {
-                        jb.p--;
-                        jb.marker = 1;
-                        c = 0;
-                    }
-                }
-            }
-        }
-        jb.buf = c;
-        jb.cnt = 8;
-    }
-    jb.cnt--;
-    return (int)((jb.buf >> jb.cnt) & 1);
-}
-
-static int jb_bits(int n)
-{
-    int v = 0;
-    for (int i = 0; i < n; i++) v = (v << 1) | jb_bit();
-    return v;
-}
-
-static int jb_extend(int v, int s)
-{
-    if (s == 0) return 0;
-    if (v < (1 << (s - 1))) v -= (1 << s) - 1;
-    return v;
-}
-
-/* Po RSTn: zeruje bufor bitowy i przeskakuje do znacznika restartu. */
-static void jb_restart_marker(void)
-{
-    jb.cnt = 0;
-    jb.marker = 0;
-    const uint8_t *p = jb.p;
-    while (p + 1 < jb.end) {
-        if (p[0] == 0xFF && p[1] >= 0xD0 && p[1] <= 0xD7) { jb.p = p + 2; return; }
-        if (p[0] == 0xFF && p[1] != 0 && p[1] != 0xFF) break;
-        p++;
-    }
-    jb.p = p;
-}
-
-static void jpg_restart_now(void)
-{
-    jb_restart_marker();
-    for (int i = 0; i < jpg_ncomp; i++) jpg_c[i].pred = 0;
-    jpg_eobrun = 0;
-}
-
-static int jpg_hdec(const struct jpg_huff *t)
-{
-    int32_t code = jb_bit();
-    int l = 1;
-    while (l <= 16 && code > t->maxcode[l]) {
-        code = (code << 1) | jb_bit();
-        l++;
-    }
-    if (l > 16) { jb.err = 1; return 0; }
-    int32_t idx = t->valptr[l] + code - t->mincode[l];
-    if (idx < 0 || idx > 255) { jb.err = 1; return 0; }
-    return t->vals[idx];
-}
-
-/* Baseline: pelny blok. */
-static void jpg_block_seq(struct jpg_comp *c, int16_t *blk)
-{
-    int t = jpg_hdec(&jpg_dc[c->td]);
-    if (t > 15) { jb.err = 1; return; }
-    int diff = t ? jb_extend(jb_bits(t), t) : 0;
-    c->pred += diff;
-    blk[0] = (int16_t)c->pred;
-    for (int k = 1; k < 64;) {
-        int rs = jpg_hdec(&jpg_ac[c->ta]);
-        int s = rs & 15, r = rs >> 4;
-        if (s == 0) {
-            if (r != 15) break;
-            k += 16;
-            continue;
-        }
-        k += r;
-        if (k > 63) break;
-        blk[jpg_zz[k]] = (int16_t)jb_extend(jb_bits(s), s);
-        k++;
-    }
-}
-
-/* Progresywny: pierwszy przebieg DC. */
-static void jpg_dc_first(struct jpg_comp *c, int16_t *blk, int Al)
-{
-    int t = jpg_hdec(&jpg_dc[c->td]);
-    if (t > 15) { jb.err = 1; return; }
-    int diff = t ? jb_extend(jb_bits(t), t) : 0;
-    c->pred += diff;
-    blk[0] = (int16_t)(c->pred * (1 << Al));
-}
-
-static void jpg_dc_refine(int16_t *blk, int Al)
-{
-    if (jb_bit()) blk[0] |= (int16_t)(1 << Al);
-}
-
-static void jpg_ac_first(struct jpg_comp *c, int16_t *blk, int Ss, int Se, int Al)
-{
-    if (jpg_eobrun > 0) { jpg_eobrun--; return; }
-    for (int k = Ss; k <= Se;) {
-        int rs = jpg_hdec(&jpg_ac[c->ta]);
-        int s = rs & 15, r = rs >> 4;
-        if (s == 0) {
-            if (r < 15) {
-                jpg_eobrun = (1 << r) - 1;
-                if (r) jpg_eobrun += jb_bits(r);
-                break;
-            }
-            k += 16;
-            continue;
-        }
-        k += r;
-        if (k > 63) break;
-        blk[jpg_zz[k]] = (int16_t)(jb_extend(jb_bits(s), s) * (1 << Al));
-        k++;
-    }
-}
-
-static void jpg_refine_coef(int16_t *q, int p1, int m1)
-{
-    if (*q != 0) {
-        if (jb_bit()) {
-            if ((*q & p1) == 0) {
-                if (*q >= 0) *q = (int16_t)(*q + p1);
-                else *q = (int16_t)(*q + m1);
-            }
-        }
-    }
-}
-
-/* Progresywny: poprawki AC (libjpeg-style). */
-static void jpg_ac_refine(struct jpg_comp *c, int16_t *blk, int Ss, int Se, int Al)
-{
-    int p1 = 1 << Al;
-    int m1 = -p1;
-    int k = Ss;
-    if (jpg_eobrun == 0) {
-        for (; k <= Se; k++) {
-            int rs = jpg_hdec(&jpg_ac[c->ta]);
-            int s = rs & 15, r = rs >> 4;
-            if (s) {
-                s = jb_bit() ? p1 : m1;
-            } else if (r != 15) {
-                jpg_eobrun = 1 << r;
-                if (r) jpg_eobrun += jb_bits(r);
-                break;
-            }
-            do {
-                int16_t *q = &blk[jpg_zz[k]];
-                if (*q != 0) {
-                    jpg_refine_coef(q, p1, m1);
-                } else {
-                    if (--r < 0) break;
-                }
-                k++;
-            } while (k <= Se);
-            if (s && k <= Se) blk[jpg_zz[k]] = (int16_t)s;
-        }
-    }
-    if (jpg_eobrun > 0) {
-        for (; k <= Se; k++) jpg_refine_coef(&blk[jpg_zz[k]], p1, m1);
-        jpg_eobrun--;
-    }
-}
-
-static void jpg_block(struct jpg_comp *c, int16_t *blk, int Ss, int Se, int Ah, int Al)
-{
-    if (!jpg_progressive) {
-        jpg_block_seq(c, blk);
-    } else if (Ss == 0) {
-        if (Ah == 0) jpg_dc_first(c, blk, Al);
-        else jpg_dc_refine(blk, Al);
-    } else {
-        if (Ah == 0) jpg_ac_first(c, blk, Ss, Se, Al);
-        else jpg_ac_refine(c, blk, Ss, Se, Al);
-    }
-}
-
-static void jpg_scan(const int *sc, int ns, int Ss, int Se, int Ah, int Al)
-{
-    for (int i = 0; i < jpg_ncomp; i++) jpg_c[i].pred = 0;
-    jpg_eobrun = 0;
-
-    if (ns == 1) {
-        /* skan nieprzeplatany: bloki w obrebie wlasnych wymiarow skladowej */
-        struct jpg_comp *c = &jpg_c[sc[0]];
-        int cw = (jpg_w * c->h + jpg_hmax - 1) / jpg_hmax;
-        int ch = (jpg_h * c->v + jpg_vmax - 1) / jpg_vmax;
-        int bw = (cw + 7) / 8, bh = (ch + 7) / 8;
-        int total = bw * bh;
-        for (int n = 0; n < total && !jb.err; n++) {
-            if (jpg_restart && n > 0 && n % jpg_restart == 0) jpg_restart_now();
-            int by = n / bw;
-            int bx = n - by * bw;
-            jpg_block(c, c->coef + (by * c->bpl + bx) * 64, Ss, Se, Ah, Al);
-        }
-    } else {
-        int total = jpg_mcux * jpg_mcuy;
-        for (int n = 0; n < total && !jb.err; n++) {
-            if (jpg_restart && n > 0 && n % jpg_restart == 0) jpg_restart_now();
-            int my = n / jpg_mcux;
-            int mx = n - my * jpg_mcux;
-            for (int i = 0; i < ns; i++) {
-                struct jpg_comp *c = &jpg_c[sc[i]];
-                for (int v = 0; v < c->v; v++)
-                    for (int h = 0; h < c->h; h++)
-                        jpg_block(c, c->coef + ((my * c->v + v) * c->bpl + (mx * c->h + h)) * 64,
-                                  Ss, Se, Ah, Al);
-            }
-        }
-    }
-}
-
-static void jpg_dqt(const uint8_t *d, const uint8_t *e)
-{
-    while (d < e) {
-        int pq = d[0] >> 4, tq = d[0] & 3;
-        d++;
-        for (int k = 0; k < 64; k++) {
-            uint16_t v;
-            if (pq) {
-                if (d + 2 > e) return;
-                v = (uint16_t)img_be16(d);
-                d += 2;
-            } else {
-                if (d >= e) return;
-                v = *d++;
-            }
-            jpg_qt[tq][jpg_zz[k]] = v;
-        }
-    }
-}
-
-static void jpg_dht(const uint8_t *d, const uint8_t *e)
-{
-    while (e - d >= 17) {
-        int tc = d[0] >> 4, th = d[0] & 3;
-        const uint8_t *bits = d + 1;
-        int total = 0;
-        for (int i = 0; i < 16; i++) total += bits[i];
-        if (total > 256 || e - d < 17 + total) return;
-        struct jpg_huff *t = tc ? &jpg_ac[th] : &jpg_dc[th];
-        jpg_build_huff(t, bits, d + 17, total);
-        d += 17 + total;
-    }
-}
-
-static int jpg_sof(const uint8_t *d, const uint8_t *e, int progressive)
-{
-    if (e - d < 6) return 0;
-    if (d[0] != 8) return 0;
-    int h = (int)img_be16(d + 1);
-    int w = (int)img_be16(d + 3);
-    int n = d[5];
-    if (w <= 0 || h <= 0 || w > 4096 || h > 4096) return 0;
-    if ((uint32_t)w * (uint32_t)h > BROWSER_IMG_PIXELS_LIMIT) return 0;
-    if ((n != 1 && n != 3) || e - d < 6 + 3 * n) return 0;
-
-    jpg_w = w;
-    jpg_h = h;
-    jpg_ncomp = n;
-    jpg_progressive = progressive;
-    jpg_hmax = 1;
-    jpg_vmax = 1;
-    for (int i = 0; i < n; i++) {
-        struct jpg_comp *c = &jpg_c[i];
-        c->id = d[6 + 3 * i];
-        c->h = d[7 + 3 * i] >> 4;
-        c->v = d[7 + 3 * i] & 15;
-        c->tq = d[8 + 3 * i] & 3;
-        if (c->h < 1 || c->h > 4 || c->v < 1 || c->v > 4) return 0;
-        if (c->h > jpg_hmax) jpg_hmax = c->h;
-        if (c->v > jpg_vmax) jpg_vmax = c->v;
-    }
-    jpg_mcux = (w + 8 * jpg_hmax - 1) / (8 * jpg_hmax);
-    jpg_mcuy = (h + 8 * jpg_vmax - 1) / (8 * jpg_vmax);
-
-    uint32_t cused = 0, pused = 0;
-    for (int i = 0; i < n; i++) {
-        struct jpg_comp *c = &jpg_c[i];
-        c->bpl = jpg_mcux * c->h;
-        c->bpc = jpg_mcuy * c->v;
-        uint32_t cb = (uint32_t)c->bpl * (uint32_t)c->bpc * 64u * 2u;
-        if (cused + cb > BROWSER_WORK_A_MAX) return 0;
-        c->coef = (int16_t *)(work_a + cused);
-        cused += cb;
-        uint32_t pb = (uint32_t)(c->bpl * 8) * (uint32_t)(c->bpc * 8);
-        if (pused + pb > BROWSER_WORK_B_MAX) return 0;
-        c->plane = work_b + pused;
-        c->plane_w = c->bpl * 8;
-        pused += pb;
-    }
-    int16_t *z = (int16_t *)work_a;
-    for (uint32_t i = 0; i < cused / 2; i++) z[i] = 0;
-
-    jpg_have_frame = 1;
-    return 1;
-}
-
-/* IDCT 8x8 (dwuprzebiegowy, stalopozycyjny): in = wspolczynniki po dekwantyzacji. */
-static void jpg_idct(const int32_t *in, uint8_t *out, int stride)
-{
-    int32_t tmp[64];
-    for (int v = 0; v < 8; v++) {
-        for (int x = 0; x < 8; x++) {
-            int64_t s = 0;
-            for (int u = 0; u < 8; u++) s += (int64_t)in[v * 8 + u] * jpg_K[u][x];
-            tmp[v * 8 + x] = (int32_t)(s >> 12);
-        }
-    }
-    for (int y = 0; y < 8; y++) {
-        for (int x = 0; x < 8; x++) {
-            int64_t s = 0;
-            for (int v = 0; v < 8; v++) s += (int64_t)tmp[v * 8 + x] * jpg_K[v][y];
-            int32_t val = (int32_t)(s >> 12) + 128;
-            out[y * stride + x] = (uint8_t)clamp255(val);
-        }
-    }
-}
-
-static int jpg_sample(const struct jpg_comp *c, int x, int y)
-{
-    int cx = (x * c->h) / jpg_hmax;
-    int cy = (y * c->v) / jpg_vmax;
-    return c->plane[cy * c->plane_w + cx];
-}
-
-static void jpg_output(void)
-{
-    for (int i = 0; i < jpg_ncomp; i++) {
-        struct jpg_comp *c = &jpg_c[i];
-        int32_t in[64];
-        for (int by = 0; by < c->bpc; by++) {
-            for (int bx = 0; bx < c->bpl; bx++) {
-                const int16_t *blk = c->coef + (by * c->bpl + bx) * 64;
-                for (int k = 0; k < 64; k++) in[k] = (int32_t)blk[k] * (int32_t)jpg_qt[c->tq][k];
-                jpg_idct(in, c->plane + by * 8 * c->plane_w + bx * 8, c->plane_w);
-            }
-        }
-    }
-
-    int W = jpg_w, H = jpg_h;
-    for (int y = 0; y < H; y++) {
-        for (int x = 0; x < W; x++) {
-            int Y = jpg_sample(&jpg_c[0], x, y);
-            int R, G, B;
-            if (jpg_ncomp == 1) {
-                R = G = B = Y;
-            } else {
-                int Cb = jpg_sample(&jpg_c[1], x, y);
-                int Cr = jpg_sample(&jpg_c[2], x, y);
-                if (jpg_adobe == 0) {
-                    R = Y; G = Cb; B = Cr;
-                } else {
-                    int cb = Cb - 128, cr = Cr - 128;
-                    R = Y + ((91881 * cr + 32768) >> 16);
-                    G = Y - ((22554 * cb + 46802 * cr + 32768) >> 16);
-                    B = Y + ((116130 * cb + 32768) >> 16);
-                    R = clamp255(R); G = clamp255(G); B = clamp255(B);
-                }
-            }
-            work_rgb[(uint32_t)y * (uint32_t)W + (uint32_t)x] =
-                ((uint32_t)clamp255(R) << 16) | ((uint32_t)clamp255(G) << 8) | (uint32_t)clamp255(B);
-        }
-    }
-    img_downscale_rgb(work_rgb, W, H);
-}
-
-static int img_decode_jpeg(const uint8_t *f, uint32_t size)
-{
-    if (size < 4 || f[0] != 0xFF || f[1] != 0xD8) return 0;
-    jpg_init();
-
-    uint32_t p = 2;
-    while (p + 1 < size) {
-        if (f[p] != 0xFF) { p++; continue; }
-        while (p < size && f[p] == 0xFF) p++;
-        if (p >= size) break;
-        uint8_t m = f[p++];
-        if (m == 0x00 || m == 0x01 || m == 0xD8 || (m >= 0xD0 && m <= 0xD7)) continue;
-        if (m == 0xD9) break;
-        if (p + 2 > size) break;
-        uint32_t len = img_be16(f + p);
-        if (len < 2 || p + len > size) break;
-        const uint8_t *d = f + p + 2;
-        const uint8_t *e = f + p + len;
-        uint32_t next = p + len;
-
-        switch (m) {
-        case 0xC4:
-            jpg_dht(d, e);
-            break;
-        case 0xC0:
-        case 0xC1:
-            if (!jpg_sof(d, e, 0)) return 0;
-            break;
-        case 0xC2:
-            if (!jpg_sof(d, e, 1)) return 0;
-            break;
-        case 0xC3: case 0xC5: case 0xC6: case 0xC7:
-        case 0xC9: case 0xCA: case 0xCB: case 0xCD: case 0xCE: case 0xCF:
-            return 0;                   /* lossless / hierarchiczny / arytmetyczny - nieobslugiwane */
-        case 0xDB:
-            jpg_dqt(d, e);
-            break;
-        case 0xDD:
-            jpg_restart = (int)img_be16(d);
-            break;
-        case 0xEE:
-            if (len >= 14 && d[0] == 'A' && d[1] == 'd' && d[2] == 'o' && d[3] == 'b' && d[4] == 'e')
-                jpg_adobe = d[11];
-            break;
-        case 0xDA: {
-            if (!jpg_have_frame || e - d < 1) return 0;
-            int ns = d[0];
-            if (ns < 1 || ns > 3 || e - d < 1 + 2 * ns + 3) return 0;
-            int sc[3];
-            for (int i = 0; i < ns; i++) {
-                int cs = d[1 + 2 * i];
-                int found = -1;
-                for (int j = 0; j < jpg_ncomp; j++)
-                    if (jpg_c[j].id == cs) found = j;
-                if (found < 0) return 0;
-                sc[i] = found;
-                jpg_c[found].td = (uint8_t)((d[2 + 2 * i] >> 4) & 3);
-                jpg_c[found].ta = (uint8_t)(d[2 + 2 * i] & 3);
-            }
-            const uint8_t *q = d + 1 + 2 * ns;
-            int Ss = q[0], Se = q[1];
-            int Ah = q[2] >> 4, Al = q[2] & 15;
-            if (Se > 63) Se = 63;
-            jb_reset(e, f + size);
-            jpg_scan(sc, ns, Ss, Se, Ah, Al);
-            next = (uint32_t)(jb.p - f);
-            break; }
-        default:
-            break;                      /* APPn, COM, DNL itd. - pomijane */
-        }
-        p = next;
-    }
-    if (!jpg_have_frame) return 0;
-    jpg_output();
-    return 1;
-}
-
-/* ------------------------------------------------------------------ */
-/*  Rozpoznawanie formatu i odtwarzanie strony                        */
+/*  Odtwarzanie strony HTML                                           */
 /* ------------------------------------------------------------------ */
 
 static void page_from_response(int response_length)
@@ -2344,6 +1001,10 @@ static void page_from_response(int response_length)
     page[output] = 0;
 }
 
+/* ------------------------------------------------------------------ */
+/*  Adresy i polaczenia                                               */
+/* ------------------------------------------------------------------ */
+
 static int copy_resolved_link(const char *link_url)
 {
     const char *base;
@@ -2463,7 +1124,7 @@ static int response_location_is_https(void)
 }
 
 /* ------------------------------------------------------------------ */
-/*  Rysowanie zaokraglonych prostokatow (promien 4 px)                */
+/*  Rysowanie pomocnicze i karty                                      */
 /* ------------------------------------------------------------------ */
 
 static void draw_round_rect(int x, int y, int w, int h, uint32_t color, int round_bottom)
@@ -2477,10 +1138,6 @@ static void draw_round_rect(int x, int y, int w, int h, uint32_t color, int roun
     }
     rysuj_prostokat(x, y + 4, w, h - 8, color);
 }
-
-/* ------------------------------------------------------------------ */
-/*  Karty                                                             */
-/* ------------------------------------------------------------------ */
 
 static int browser_tab_width(void)
 {
@@ -2635,72 +1292,6 @@ static void browser_tab_click(int x)
 /*  Pobieranie stron i obrazow                                        */
 /* ------------------------------------------------------------------ */
 
-/* Czy sciezka konczy sie na obslugiwane rozszerzenie obrazu (ignorujac ?query i #fragment).
- * Sluzy tylko do wyboru duzego bufora; format rozpoznawany jest po naglowku pliku. */
-static int path_is_image(const char *path)
-{
-    int n = 0;
-    while (path[n] && path[n] != '?' && path[n] != '#') n++;
-    if (n >= 4 && path[n - 4] == '.') {
-        char a = (char)lower_char(path[n - 3]);
-        char b = (char)lower_char(path[n - 2]);
-        char c = (char)lower_char(path[n - 1]);
-        if ((a == 'b' && b == 'm' && c == 'p') || (a == 'g' && b == 'i' && c == 'f') ||
-            (a == 'p' && b == 'n' && c == 'g') || (a == 'j' && b == 'p' && c == 'g')) return 1;
-    }
-    if (n >= 5 && path[n - 5] == '.' && lower_char(path[n - 4]) == 'j' && lower_char(path[n - 3]) == 'p' &&
-        lower_char(path[n - 2]) == 'e' && lower_char(path[n - 1]) == 'g') return 1;
-    return 0;
-}
-
-/* Dekoduje odpowiedz HTTP z obrazem do browser_img_pixels i czysci stan strony.
- * Zwraca: 0 blad, 1 BMP, 2 GIF, 3 PNG, 4 JPEG. */
-static int browser_show_image(const uint8_t *buf, int length)
-{
-    int body = 0, found = 0;
-    while (body + 3 < length) {
-        if (buf[body] == '\r' && buf[body + 1] == '\n' &&
-            buf[body + 2] == '\r' && buf[body + 3] == '\n') {
-            body += 4;
-            found = 1;
-            break;
-        }
-        body++;
-    }
-    if (!found) body = 0;
-
-    tab_clear_page();
-    if (body >= length) return 0;
-
-    const uint8_t *data = buf + body;
-    uint32_t data_len = (uint32_t)(length - body);
-
-    if (data_len >= 6 && data[0] == 'G' && data[1] == 'I' && data[2] == 'F') {
-        if (!parse_gif_data(data, data_len, browser_img_pixels,
-                            &browser_img_width, &browser_img_height,
-                            BROWSER_IMG_OUT_W, BROWSER_IMG_OUT_H))
-            return 0;
-        is_image_page = 1;
-        return 2;
-    }
-    if (data_len >= 8 && data[0] == 0x89 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G') {
-        if (!img_decode_png(data, data_len)) return 0;
-        is_image_page = 1;
-        return 3;
-    }
-    if (data_len >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF) {
-        if (!img_decode_jpeg(data, data_len)) return 0;
-        is_image_page = 1;
-        return 4;
-    }
-    if (!parse_bmp_data(data, data_len, browser_img_pixels,
-                        &browser_img_width, &browser_img_height,
-                        BROWSER_IMG_OUT_W, BROWSER_IMG_OUT_H))
-        return 0;
-    is_image_page = 1;
-    return 1;
-}
-
 static void browser_fetch(void)
 {
     char host[96];
@@ -2748,16 +1339,16 @@ static void browser_fetch(void)
         page_title[0] = 0;
         is_image_page = 0;
     } else if (want_img) {
-        int kind = 0;
         if (starts_with(buf, "HTTP/1.1 30") || starts_with(buf, "HTTP/1.0 30")) {
             set_status("Przekierowanie; otworz nowy adres recznie");
             tab_clear_page();
-        } else if ((kind = browser_show_image((const uint8_t *)buf, length)) != 0) {
-            set_status(kind == 2 ? "Obraz GIF (pierwsza klatka)" :
-                       kind == 3 ? "Obraz PNG" :
-                       kind == 4 ? "Obraz JPEG" : "Obraz BMP");
+        } else if (browser_show_image((const uint8_t *)buf, length)) {
+            set_status(img_ext[0] == 'g' ? "Obraz GIF (pierwsza klatka) - dwuklik zapisuje" :
+                       img_ext[0] == 'p' ? "Obraz PNG - dwuklik zapisuje" :
+                       img_ext[0] == 'j' ? "Obraz JPEG - dwuklik zapisuje" :
+                                           "Obraz BMP - dwuklik zapisuje");
         } else {
-            /* ludzie uzywajacy gif w 2026 to dinozaury*/
+            /* nie obraz (np. strona bledu) - pokazujemy poczatek jako tekst */
             int n = length < (int)sizeof(response) ? length : (int)sizeof(response);
             copy_bytes(response, img_raw, (uint32_t)n);
             if (n < (int)sizeof(response)) response[n] = 0;
@@ -2781,6 +1372,10 @@ static void browser_fetch(void)
     tab_save_current();
     okno_narysuj(&browser_window);
 }
+
+/* ------------------------------------------------------------------ */
+/*  Formularze, rysowanie, zdarzenia                                  */
+/* ------------------------------------------------------------------ */
 
 static void browser_submit_form(struct browser_field *f)
 {
@@ -3150,6 +1745,15 @@ void browser_scroll_wheel(int delta)
 
 static void browser_click(int x, int y)
 {
+    /* obraz: pojedynczy klik nic nie robi, dwuklik zapisuje plik */
+    if (is_image_page && y >= BROWSER_IMG_AREA_Y) {
+        if (browser_image_double_click()) {
+            browser_save_image();
+        }
+        okno_narysuj(&browser_window);
+        return;
+    }
+
     if (y >= 30 && y < 30 + BROWSER_TAB_BAR_H) {
         browser_tab_click(x);
         return;
@@ -3212,6 +1816,7 @@ void browser_open(void)
     }
     css_init();
     js_init();
+    img_buffers_setup();
     browser_opened = 1;
     address_focused = 1;
     focused_field = -1;
