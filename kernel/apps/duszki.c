@@ -368,6 +368,7 @@ void duszki(void)
         }
 
         mouse_poll();
+        if (!okno_duszki.otwarte) break;
 
         if (!duszki_koniec) {
             if (klatka % gracz_ruch_co == 0) {
