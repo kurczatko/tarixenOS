@@ -265,6 +265,50 @@ static int text_equal_nocase(const char *left, const char *right)
     return !*left && !*right;
 }
 
+static int browser_str_eq(const char *a, const char *b)
+{
+    while (*a && *a == *b) { a++; b++; }
+    return *a == *b;
+}
+
+int js_host_get_field_value(const char *id, char *out, int cap)
+{
+    int page_idx = -1;
+    for (int i = 0; i < js_elem_count; i++) {
+        if (text_equal_nocase(js_elem_id[i], id) || browser_str_eq(js_elem_id[i], id)) {
+            page_idx = js_elem_page[i];
+            break;
+        }
+    }
+    if (page_idx < 0) return 0;
+    for (uint32_t fi = 0; fi < field_count; fi++) {
+        if (fields[fi].page_start == (uint32_t)page_idx) {
+            copy_text(out, (uint32_t)cap, fields[fi].value);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int js_host_set_field_value(const char *id, const char *value)
+{
+    int page_idx = -1;
+    for (int i = 0; i < js_elem_count; i++) {
+        if (text_equal_nocase(js_elem_id[i], id) || browser_str_eq(js_elem_id[i], id)) {
+            page_idx = js_elem_page[i];
+            break;
+        }
+    }
+    if (page_idx < 0) return 0;
+    for (uint32_t fi = 0; fi < field_count; fi++) {
+        if (fields[fi].page_start == (uint32_t)page_idx) {
+            copy_text(fields[fi].value, sizeof(fields[fi].value), value);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int slice_equal_nocase(const char *text, int start, int length, const char *word)
 {
     int i = 0;
