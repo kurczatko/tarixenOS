@@ -15,6 +15,9 @@
 #include <kernel/core/proces.h>
 
 extern uint32_t *obraz;
+extern void driver_manager_poll_all(void);
+extern void usb_poll(void);
+extern void hid_poll(void);
 
 #define DUSZKI_MAP_W 20
 #define DUSZKI_MAP_H 18
@@ -367,7 +370,10 @@ void duszki(void)
             if (znak == 'd' || znak == 'D' || znak == KEYBOARD_RIGHT) duszki_gracz_next_dir = 0;
         }
 
+        driver_manager_poll_all();
         mouse_poll();
+        usb_poll();
+        hid_poll();
         if (!okno_duszki.otwarte) break;
 
         if (!duszki_koniec) {
