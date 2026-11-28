@@ -66,7 +66,7 @@ struct browser_field {
 
 /* Karta przegladarki: zapamietuje ostatnia odpowiedz HTTP, z ktorej strona
  * jest odtwarzana przy przelaczeniu (bez ponownego pobierania z sieci).
- * Wyjatek: karta z obrazem BMP (is_bmp) - surowy plik jest zbyt duzy,
+ * Wyjatek: karta z obrazem BMP/GIF (is_image) - surowy plik jest zbyt duzy,
  * wiec przy powrocie do takiej karty obraz jest pobierany ponownie. */
 struct browser_tab {
     char address[128];
@@ -75,7 +75,7 @@ struct browser_tab {
     int response_length;
     int scroll_y;
     char status[64];
-    uint8_t is_bmp;
+    uint8_t is_image;
 };
 
 struct okno browser_window;
@@ -413,24 +413,31 @@ static void create_field(uint8_t type, const char *value, int width, const char 
 }
 
 /* ------------------------------------------------------------------ */
-/*  Obrazy BMP (do Full HD)                                           */
+/*  Obrazy BMP i GIF (do Full HD)                                     */
 /* ------------------------------------------------------------------ */
 
-/* Surowy plik BMP: 1920x1080x32bpp = 8,3 MB + naglowki.
+/* Surowy plik obrazu: 1920x1080x32bpp BMP = 8,3 MB + naglowki.
  * Bufory umieszczone poza .bss (powyzej obszaru tapety 0x02000000-0x03200000),
- * zeby .bss nie przekraczalo 0x02000000 i nie kolidowalo ze stosem ani tapeta. */
-#define BROWSER_BMP_RAW_MAX      (9u * 1024u * 1024u)
+ * zeby .bss nie przekraczalo 0x02000000 i nie kolidowalo ze stosem ani tapeta.
+ *
+ * Uklad pamieci (od 0x03400000):
+ *   [raw 9 MB][pixels 740x460x4 = 1,3 MB][indeksy GIF 1920x1080 = 2 MB]
+ * Koniec: ok. 0x04047000 (~64 MB) - ta pamiec musi byc dostepna. */
+#define BROWSER_IMG_RAW_MAX      (9u * 1024u * 1024u)
 /* Maksymalny rozmiar obrazu po przeskalowaniu (miesci sie w oknie). */
-#define BROWSER_BMP_OUT_W        740
-#define BROWSER_BMP_OUT_H        460
-#define BROWSER_BMP_RAW_ADRES    0x03400000u
-#define BROWSER_BMP_PIXELS_ADRES (BROWSER_BMP_RAW_ADRES + BROWSER_BMP_RAW_MAX)
+#define BROWSER_IMG_OUT_W        740
+#define BROWSER_IMG_OUT_H        460
+#define BROWSER_IMG_RAW_ADRES    0x03400000u
+#define BROWSER_IMG_PIXELS_ADRES (BROWSER_IMG_RAW_ADRES + BROWSER_IMG_RAW_MAX)
+#define BROWSER_GIF_INDEX_ADRES  (BROWSER_IMG_PIXELS_ADRES + (uint32_t)BROWSER_IMG_OUT_W * BROWSER_IMG_OUT_H * 4u)
+#define BROWSER_GIF_INDEX_MAX    (1920u * 1080u)
 
-static uint8_t  *const bmp_raw = (uint8_t *)BROWSER_BMP_RAW_ADRES;
-static uint32_t *const browser_bmp_pixels = (uint32_t *)BROWSER_BMP_PIXELS_ADRES;
-static int browser_bmp_width = 0;
-static int browser_bmp_height = 0;
-static int is_bmp_page = 0;
+static uint8_t  *const img_raw = (uint8_t *)BROWSER_IMG_RAW_ADRES;
+static uint32_t *const browser_img_pixels = (uint32_t *)BROWSER_IMG_PIXELS_ADRES;
+static uint8_t  *const gif_index = (uint8_t *)BROWSER_GIF_INDEX_ADRES;
+static int browser_img_width = 0;
+static int browser_img_height = 0;
+static int is_image_page = 0;
 
 static uint16_t bmp_u16(const uint8_t *p)
 {
@@ -557,9 +564,256 @@ static int parse_bmp_data(const uint8_t *f, uint32_t size, uint32_t *out,
     return 1;
 }
 
+/* ------------------------------------------------------------------ */
+/*  GIF (pierwsza klatka, GIF87a/GIF89a, przeplot, przezroczystosc)   */
+/* ------------------------------------------------------------------ */
+
+struct gif_reader {
+    const uint8_t *p;
+    const uint8_t *end;
+    uint32_t block_left;
+    uint32_t bitbuf;
+    int bitcnt;
+    int done;
+};
+
+static uint16_t gif_prefix[4096];
+static uint8_t  gif_suffix[4096];
+static uint8_t  gif_stack[4097];
+
+/* Kolejny bajt danych LZW z ciagu pod-blokow; -1 po terminatorze lub koncu pliku. */
+static int gif_next_byte(struct gif_reader *r)
+{
+    if (r->done) return -1;
+    while (r->block_left == 0) {
+        if (r->p >= r->end) { r->done = 1; return -1; }
+        r->block_left = *r->p++;
+        if (r->block_left == 0) { r->done = 1; return -1; }
+    }
+    if (r->p >= r->end) { r->done = 1; return -1; }
+    r->block_left--;
+    return *r->p++;
+}
+
+/* Pomija ciag pod-blokow; zwraca wskaznik za terminatorem lub 0 przy bledzie. */
+static const uint8_t *gif_skip_blocks(const uint8_t *p, const uint8_t *end)
+{
+    while (p < end) {
+        uint32_t n = *p++;
+        if (n == 0) return p;
+        if ((uint32_t)(end - p) < n) return 0;
+        p += n;
+    }
+    return 0;
+}
+
+/* Dekompresja LZW do out[0..out_n). Zwraca liczbe zdekodowanych pikseli. */
+static uint32_t gif_lzw_decode(struct gif_reader *r, int min_code, uint8_t *out, uint32_t out_n)
+{
+    if (min_code < 2 || min_code > 8) return 0;
+    uint32_t clear = 1u << min_code;
+    uint32_t eoi = clear + 1;
+    uint32_t next = clear + 2;
+    int code_size = min_code + 1;
+    int prev = -1;
+    uint8_t first = 0;
+    uint32_t pos = 0;
+
+    while (pos < out_n) {
+        while (r->bitcnt < code_size) {
+            int b = gif_next_byte(r);
+            if (b < 0) return pos;
+            r->bitbuf |= (uint32_t)b << r->bitcnt;
+            r->bitcnt += 8;
+        }
+        uint32_t code = r->bitbuf & ((1u << code_size) - 1u);
+        r->bitbuf >>= code_size;
+        r->bitcnt -= code_size;
+
+        if (code == clear) {
+            code_size = min_code + 1;
+            next = clear + 2;
+            prev = -1;
+            continue;
+        }
+        if (code == eoi) break;
+
+        if (prev < 0) {
+            if (code >= clear) return pos;      /* uszkodzony strumien */
+            out[pos++] = (uint8_t)code;
+            first = (uint8_t)code;
+            prev = (int)code;
+            continue;
+        }
+
+        int sp = 0;
+        uint32_t cur = code;
+        if (code >= next) {
+            if (code > next) return pos;        /* uszkodzony strumien */
+            gif_stack[sp++] = first;            /* przypadek KwKwK */
+            cur = (uint32_t)prev;
+        }
+        while (cur >= clear) {
+            if (sp >= 4096 || cur >= 4096) return pos;
+            gif_stack[sp++] = gif_suffix[cur];
+            cur = gif_prefix[cur];
+        }
+        first = (uint8_t)cur;
+        gif_stack[sp++] = first;
+        while (sp > 0 && pos < out_n) out[pos++] = gif_stack[--sp];
+
+        if (next < 4096) {
+            gif_prefix[next] = (uint16_t)prev;
+            gif_suffix[next] = first;
+            next++;
+            if (next == (1u << code_size) && code_size < 12) code_size++;
+        }
+        prev = (int)code;
+    }
+    return pos;
+}
+
+/* Wiersz zapisany liniowo w strumieniu dla wiersza y obrazu przeplatanego. */
+static int gif_linear_row(int y, int h)
+{
+    int c1 = (h + 7) / 8;
+    int c2 = (h + 3) / 8;
+    int c3 = (h + 1) / 4;
+    if ((y & 7) == 0) return y / 8;
+    if ((y & 7) == 4) return c1 + y / 8;
+    if ((y & 3) == 2) return c1 + c2 + y / 4;
+    return c1 + c2 + c3 + y / 2;
+}
+
+/* Dekoduje pierwsza klatke GIF i skaluje ja (usrednianie) do max_w x max_h. */
+static int parse_gif_data(const uint8_t *f, uint32_t size, uint32_t *out,
+                          int *out_w, int *out_h, int max_w, int max_h)
+{
+    if (size < 13) return 0;
+    if (!(f[0] == 'G' && f[1] == 'I' && f[2] == 'F' && f[3] == '8' &&
+          (f[4] == '7' || f[4] == '9') && f[5] == 'a')) return 0;
+
+    int screen_w = (int)bmp_u16(f + 6);
+    int screen_h = (int)bmp_u16(f + 8);
+    uint8_t packed = f[10];
+    const uint8_t *p = f + 13;
+    const uint8_t *end = f + size;
+    uint32_t pal[256];
+    for (int i = 0; i < 256; i++) pal[i] = 0;
+
+    if (packed & 0x80) {
+        uint32_t n = 2u << (packed & 7);
+        if ((uint32_t)(end - p) < n * 3u) return 0;
+        for (uint32_t i = 0; i < n; i++)
+            pal[i] = ((uint32_t)p[i * 3] << 16) | ((uint32_t)p[i * 3 + 1] << 8) | (uint32_t)p[i * 3 + 2];
+        p += n * 3u;
+    }
+
+    int transparent = -1;
+    while (p < end) {
+        uint8_t block = *p++;
+        if (block == 0x3B) return 0;            /* koniec pliku bez obrazu */
+        if (block == 0x21) {                    /* rozszerzenie */
+            if (p >= end) return 0;
+            uint8_t label = *p++;
+            if (label == 0xF9 && (uint32_t)(end - p) >= 5 && p[0] == 4)
+                transparent = (p[1] & 1) ? (int)p[4] : -1;
+            p = gif_skip_blocks(p, end);
+            if (!p) return 0;
+            continue;
+        }
+        if (block != 0x2C) return 0;
+
+        /* deskryptor obrazu */
+        if ((uint32_t)(end - p) < 9) return 0;
+        int left = (int)bmp_u16(p);
+        int top = (int)bmp_u16(p + 2);
+        int iw = (int)bmp_u16(p + 4);
+        int ih = (int)bmp_u16(p + 6);
+        uint8_t ipacked = p[8];
+        p += 9;
+        if (iw <= 0 || ih <= 0 || iw > 4096 || ih > 4096) return 0;
+        if ((uint32_t)iw * (uint32_t)ih > BROWSER_GIF_INDEX_MAX) return 0;
+
+        if (ipacked & 0x80) {
+            uint32_t n = 2u << (ipacked & 7);
+            if ((uint32_t)(end - p) < n * 3u) return 0;
+            for (uint32_t i = 0; i < n; i++)
+                pal[i] = ((uint32_t)p[i * 3] << 16) | ((uint32_t)p[i * 3 + 1] << 8) | (uint32_t)p[i * 3 + 2];
+            p += n * 3u;
+        }
+        int interlaced = (ipacked & 0x40) != 0;
+
+        if (p >= end) return 0;
+        int min_code = *p++;
+        struct gif_reader r;
+        r.p = p; r.end = end; r.block_left = 0; r.bitbuf = 0; r.bitcnt = 0; r.done = 0;
+
+        uint32_t total = (uint32_t)iw * (uint32_t)ih;
+        uint32_t got = gif_lzw_decode(&r, min_code, gif_index, total);
+        if (got == 0) return 0;
+        for (uint32_t i = got; i < total; i++) gif_index[i] = 0;   /* obciety plik */
+
+        /* plotno = ekran logiczny (rozszerzony, gdy klatka wystaje) */
+        int cw = screen_w, ch = screen_h;
+        if (cw < left + iw) cw = left + iw;
+        if (ch < top + ih) ch = top + ih;
+        if (cw <= 0 || ch <= 0 || cw > 4096 || ch > 4096) return 0;
+
+        int tw = cw, th = ch;
+        if (tw > max_w) { th = (int)((uint32_t)th * (uint32_t)max_w / (uint32_t)tw); tw = max_w; }
+        if (th > max_h) { tw = (int)((uint32_t)tw * (uint32_t)max_h / (uint32_t)th); th = max_h; }
+        if (tw < 1) tw = 1;
+        if (th < 1) th = 1;
+        *out_w = tw;
+        *out_h = th;
+
+        for (int y = 0; y < th; y++) {
+            int sy0 = (int)((uint32_t)y * (uint32_t)ch / (uint32_t)th);
+            int sy1 = (int)((uint32_t)(y + 1) * (uint32_t)ch / (uint32_t)th);
+            if (sy1 <= sy0) sy1 = sy0 + 1;
+            if (sy1 > ch) sy1 = ch;
+
+            for (int x = 0; x < tw; x++) {
+                int sx0 = (int)((uint32_t)x * (uint32_t)cw / (uint32_t)tw);
+                int sx1 = (int)((uint32_t)(x + 1) * (uint32_t)cw / (uint32_t)tw);
+                if (sx1 <= sx0) sx1 = sx0 + 1;
+                if (sx1 > cw) sx1 = cw;
+
+                uint32_t r_sum = 0, g_sum = 0, b_sum = 0;
+                for (int sy = sy0; sy < sy1; sy++) {
+                    int fy = sy - top;
+                    int in_row = fy >= 0 && fy < ih;
+                    uint32_t row_off = 0;
+                    if (in_row) {
+                        int lin = interlaced ? gif_linear_row(fy, ih) : fy;
+                        row_off = (uint32_t)lin * (uint32_t)iw;
+                    }
+                    for (int sx = sx0; sx < sx1; sx++) {
+                        uint32_t c = 0x00FFFFFF;          /* tlo / przezroczystosc = biel */
+                        int fx = sx - left;
+                        if (in_row && fx >= 0 && fx < iw) {
+                            uint32_t idx = gif_index[row_off + (uint32_t)fx];
+                            if ((int)idx != transparent) c = pal[idx];
+                        }
+                        r_sum += (c >> 16) & 0xFF;
+                        g_sum += (c >> 8) & 0xFF;
+                        b_sum += c & 0xFF;
+                    }
+                }
+                uint32_t n = (uint32_t)(sx1 - sx0) * (uint32_t)(sy1 - sy0);
+                out[(uint32_t)y * (uint32_t)tw + (uint32_t)x] =
+                    ((r_sum / n) << 16) | ((g_sum / n) << 8) | (b_sum / n);
+            }
+        }
+        return 1;                                 /* tylko pierwsza klatka */
+    }
+    return 0;
+}
+
 static void page_from_response(int response_length)
 {
-    is_bmp_page = 0;
+    is_image_page = 0;
     int output = 0;
     int in_script = 0;
     int in_style = 0;
@@ -1142,7 +1396,7 @@ static void tab_save_current(void)
     copy_bytes(t->response, response, BROWSER_RESPONSE_MAX);
     t->response_length = browser_response_length;
     t->scroll_y = page_scroll_y;
-    t->is_bmp = is_bmp_page ? 1 : 0;
+    t->is_image = is_image_page ? 1 : 0;
     copy_text(t->status, sizeof(t->status), status);
 }
 
@@ -1159,7 +1413,7 @@ static void tab_clear_page(void)
     focused_field = -1;
     page_background = 0x00FFFFFF;
     page_scroll_y = 0;
-    is_bmp_page = 0;
+    is_image_page = 0;
 }
 
 static void tab_load(int index)
@@ -1168,8 +1422,8 @@ static void tab_load(int index)
     copy_text(address, sizeof(address), t->address);
     address_cursor = 0;
 
-    if (t->is_bmp) {
-        /* surowego BMP nie trzymamy w kartach - pobierz obraz ponownie */
+    if (t->is_image) {
+        /* surowego obrazu nie trzymamy w kartach - pobierz go ponownie */
         browser_response_length = 0;
         tab_clear_page();
         address_focused = 0;
@@ -1212,7 +1466,7 @@ static void tab_new(void)
     t->response[0] = 0;
     t->response_length = 0;
     t->scroll_y = 0;
-    t->is_bmp = 0;
+    t->is_image = 0;
     copy_text(t->status, sizeof(t->status), "Wpisz adres i nacisnij IDZ");
     tab_load(active_tab);
 }
@@ -1252,17 +1506,22 @@ static void browser_tab_click(int x)
 /*  Pobieranie stron i obrazow                                        */
 /* ------------------------------------------------------------------ */
 
-/* Czy sciezka z adresu konczy sie na .bmp (ignorujac ?query i #fragment). */
-static int path_is_bmp(const char *path)
+/* Czy sciezka z adresu konczy sie na .bmp lub .gif (ignorujac ?query i #fragment).
+ * Sluzy tylko do wyboru duzego bufora; format jest potem rozpoznawany po naglowku pliku. */
+static int path_is_image(const char *path)
 {
     int n = 0;
     while (path[n] && path[n] != '?' && path[n] != '#') n++;
-    return n >= 4 && path[n - 4] == '.' && lower_char(path[n - 3]) == 'b' &&
-           lower_char(path[n - 2]) == 'm' && lower_char(path[n - 1]) == 'p';
+    if (n < 4 || path[n - 4] != '.') return 0;
+    char a = (char)lower_char(path[n - 3]);
+    char b = (char)lower_char(path[n - 2]);
+    char c = (char)lower_char(path[n - 1]);
+    return (a == 'b' && b == 'm' && c == 'p') || (a == 'g' && b == 'i' && c == 'f');
 }
 
-/* Dekoduje odpowiedz HTTP z BMP do browser_bmp_pixels i czyści stan strony. */
-static int browser_show_bmp(const uint8_t *buf, int length)
+/* Dekoduje odpowiedz HTTP z BMP lub GIF do browser_img_pixels i czyści stan strony.
+ * Zwraca 0 (blad), 1 (BMP) albo 2 (GIF). */
+static int browser_show_image(const uint8_t *buf, int length)
 {
     int body = 0, found = 0;
     while (body + 3 < length) {
@@ -1276,13 +1535,25 @@ static int browser_show_bmp(const uint8_t *buf, int length)
     }
     if (!found) body = 0;
 
-    tab_clear_page();      /* zeruje linki, pola, JS, tytul, scroll i is_bmp_page */
+    tab_clear_page();      /* zeruje linki, pola, JS, tytul, scroll i is_image_page */
     if (body >= length) return 0;
-    if (!parse_bmp_data(buf + body, (uint32_t)(length - body), browser_bmp_pixels,
-                        &browser_bmp_width, &browser_bmp_height,
-                        BROWSER_BMP_OUT_W, BROWSER_BMP_OUT_H))
+
+    const uint8_t *data = buf + body;
+    uint32_t data_len = (uint32_t)(length - body);
+
+    if (data_len >= 6 && data[0] == 'G' && data[1] == 'I' && data[2] == 'F') {
+        if (!parse_gif_data(data, data_len, browser_img_pixels,
+                            &browser_img_width, &browser_img_height,
+                            BROWSER_IMG_OUT_W, BROWSER_IMG_OUT_H))
+            return 0;
+        is_image_page = 1;
+        return 2;
+    }
+    if (!parse_bmp_data(data, data_len, browser_img_pixels,
+                        &browser_img_width, &browser_img_height,
+                        BROWSER_IMG_OUT_W, BROWSER_IMG_OUT_H))
         return 0;
-    is_bmp_page = 1;
+    is_image_page = 1;
     return 1;
 }
 
@@ -1297,11 +1568,11 @@ static void browser_fetch(void)
     if (parsed == 0) { set_status("Nieprawidlowy adres"); okno_narysuj(&browser_window); return; }
     if (!net_ready()) { net_init(); if (!net_ready()) { set_status("Brak sieci: sterownik/DHCP niedostepne"); okno_narysuj(&browser_window); return; } }
 
-    int want_bmp = path_is_bmp(path);
-    char *buf = want_bmp ? (char *)bmp_raw : response;
-    uint32_t cap = want_bmp ? (uint32_t)BROWSER_BMP_RAW_MAX : (uint32_t)sizeof(response);
+    int want_img = path_is_image(path);
+    char *buf = want_img ? (char *)img_raw : response;
+    uint32_t cap = want_img ? (uint32_t)BROWSER_IMG_RAW_MAX : (uint32_t)sizeof(response);
 
-    set_status(want_bmp ? "Pobieranie obrazu... czekaj" : "Laczenie... czekaj");
+    set_status(want_img ? "Pobieranie obrazu... czekaj" : "Laczenie... czekaj");
     okno_narysuj(&browser_window);
 
     if (browser_use_https) {
@@ -1331,21 +1602,22 @@ static void browser_fetch(void)
         }
         page[0] = 0;
         page_title[0] = 0;
-        is_bmp_page = 0;
-    } else if (want_bmp) {
+        is_image_page = 0;
+    } else if (want_img) {
+        int kind = 0;
         if (starts_with(buf, "HTTP/1.1 30") || starts_with(buf, "HTTP/1.0 30")) {
             set_status("Przekierowanie; otworz nowy adres recznie");
             tab_clear_page();
-        } else if (browser_show_bmp((const uint8_t *)buf, length)) {
-            set_status("Obraz BMP");
+        } else if ((kind = browser_show_image((const uint8_t *)buf, length)) != 0) {
+            set_status(kind == 2 ? "Obraz GIF (pierwsza klatka)" : "Obraz BMP");
         } else {
-            /* to nie BMP (np. strona bledu 404) - pokaz poczatek odpowiedzi jako HTML */
+            /* ludzie uzywajacy gif w 2026 to dinozaury*/
             int n = length < (int)sizeof(response) ? length : (int)sizeof(response);
-            copy_bytes(response, bmp_raw, (uint32_t)n);
+            copy_bytes(response, img_raw, (uint32_t)n);
             if (n < (int)sizeof(response)) response[n] = 0;
             page_from_response(n);
             stored = n;
-            set_status("BMP nieprawidlowy, niepelny lub nieobslugiwany");
+            set_status("Obraz nieprawidlowy, niepelny lub nieobslugiwany");
         }
     } else if (response_location_is_https() && !browser_use_https) {
         set_status("Strona przekierowuje do HTTPS");
@@ -1358,7 +1630,7 @@ static void browser_fetch(void)
         set_status("Pobrano odpowiedz");
         page_from_response(length);
     }
-    if (!want_bmp && length > 0) stored = length;
+    if (!want_img && length > 0) stored = length;
     browser_response_length = stored;
     tab_save_current();
     okno_narysuj(&browser_window);
@@ -1508,18 +1780,18 @@ static void browser_draw(int x, int y, int width, int height)
     rysuj_tekst_chicago(x, y + 30, status, 0x00000000);
     rysuj_prostokat(x, y + 48, width, height - 48, page_background);
 
-    if (is_bmp_page) {
-        int img_x = x + (width - browser_bmp_width) / 2;
-        int img_y = y + 48 + (height - 48 - browser_bmp_height) / 2;
+    if (is_image_page) {
+        int img_x = x + (width - browser_img_width) / 2;
+        int img_y = y + 48 + (height - 48 - browser_img_height) / 2;
         if (img_x < x + 4) img_x = x + 4;
         if (img_y < y + 48) img_y = y + 48;
-        for (int iy = 0; iy < browser_bmp_height; iy++) {
+        for (int iy = 0; iy < browser_img_height; iy++) {
             int py = img_y + iy;
             if (py >= y + height - 4) break;
-            for (int ix = 0; ix < browser_bmp_width; ix++) {
+            for (int ix = 0; ix < browser_img_width; ix++) {
                 int px = img_x + ix;
                 if (px >= x + width - 4) break;
-                uint32_t col = browser_bmp_pixels[iy * browser_bmp_width + ix];
+                uint32_t col = browser_img_pixels[iy * browser_img_width + ix];
                 rysuj_piksel(px, py, col);
             }
         }
