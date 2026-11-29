@@ -6,7 +6,7 @@
 */
 
 #include <kernel/apps/browser_js.h>
-#include <stdint.h>
+#include <include/printf/types.h>
 
 namespace {
 

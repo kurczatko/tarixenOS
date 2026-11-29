@@ -7,6 +7,7 @@
 
 #include <kernel/apps/browser.h>
 #include <kernel/apps/img_decode.h>
+#include <kernel/apps/browser_js.h>
 #include <kernel/security/tls_client.h>
 #include <net/net.h>
 #include <drivers/input/keyboard.h>
@@ -14,7 +15,6 @@
 #include <graphics/rysowanie.h>
 #include <graphics/czcionka.h>
 #include <kernel/apps/browser_css.h>
-#include <kernel/apps/browser_js.h>
 #include <kernel/core/proces.h>
 #include <kernel/sys/zegar.h>
 #include <fs/system_plikow.h>
@@ -27,6 +27,8 @@
 #define BROWSER_CSS_RULES 48
 #define BROWSER_STYLE_DEPTH 32
 #define BROWSER_FIELDS_MAX 16
+#define BROWSER_ONCLICK_MAX 200
+#define BROWSER_BUTTON_LABEL_MAX 30
 
 #define BROWSER_TABS_MAX      8
 #define BROWSER_TAB_BAR_H     34
@@ -61,8 +63,9 @@ struct browser_field {
     int y;
     int width;
     int height;
-    uint8_t type;
+    uint8_t type;          /* 0 = pole tekstowe, 1 = przycisk wysylajacy formularz, 2 = zwykly przycisk */
     uint8_t focused;
+    uint8_t in_form;       /* pole lezy wewnatrz <form> */
     char value[128];
     int cursor;
     char action[256];
@@ -72,9 +75,7 @@ struct browser_field {
 };
 
 /* Karta przegladarki: zapamietuje ostatnia odpowiedz HTTP, z ktorej strona
- * jest odtwarzana przy przelaczeniu (bez ponownego pobierania z sieci).
- * Wyjatek: karta z obrazem (is_image) - surowy plik jest zbyt duzy,
- * wiec przy powrocie do takiej karty obraz jest pobierany ponownie. */
+ * jest odtwarzana przy przelaczeniu. Karta z obrazem (is_image) pobiera obraz ponownie. */
 struct browser_tab {
     char address[128];
     char title[BROWSER_TITLE_MAX];
@@ -112,6 +113,8 @@ static int page_scroll_y;
 static uint8_t browser_use_https;
 static char current_form_action[256];
 static uint8_t current_form_method_get;
+/* Czy parser jest aktualnie wewnatrz <form>. */
+static uint8_t page_in_form;
 
 static char page_title[BROWSER_TITLE_MAX];
 static struct browser_tab tabs[BROWSER_TABS_MAX];
@@ -263,50 +266,6 @@ static int text_equal_nocase(const char *left, const char *right)
         if (lower_char(*left++) != lower_char(*right++)) return 0;
     }
     return !*left && !*right;
-}
-
-static int browser_str_eq(const char *a, const char *b)
-{
-    while (*a && *a == *b) { a++; b++; }
-    return *a == *b;
-}
-
-int js_host_get_field_value(const char *id, char *out, int cap)
-{
-    int page_idx = -1;
-    for (int i = 0; i < js_elem_count; i++) {
-        if (text_equal_nocase(js_elem_id[i], id) || browser_str_eq(js_elem_id[i], id)) {
-            page_idx = js_elem_page[i];
-            break;
-        }
-    }
-    if (page_idx < 0) return 0;
-    for (uint32_t fi = 0; fi < field_count; fi++) {
-        if (fields[fi].page_start == (uint32_t)page_idx) {
-            copy_text(out, (uint32_t)cap, fields[fi].value);
-            return 1;
-        }
-    }
-    return 0;
-}
-
-int js_host_set_field_value(const char *id, const char *value)
-{
-    int page_idx = -1;
-    for (int i = 0; i < js_elem_count; i++) {
-        if (text_equal_nocase(js_elem_id[i], id) || browser_str_eq(js_elem_id[i], id)) {
-            page_idx = js_elem_page[i];
-            break;
-        }
-    }
-    if (page_idx < 0) return 0;
-    for (uint32_t fi = 0; fi < field_count; fi++) {
-        if (fields[fi].page_start == (uint32_t)page_idx) {
-            copy_text(fields[fi].value, sizeof(fields[fi].value), value);
-            return 1;
-        }
-    }
-    return 0;
 }
 
 static int slice_equal_nocase(const char *text, int start, int length, const char *word)
@@ -519,8 +478,14 @@ static void create_field(uint8_t type, const char *value, int width, const char 
 {
     if (field_count >= BROWSER_FIELDS_MAX) return;
     struct browser_field *f = &fields[field_count++];
-    f->x = 0; f->y = 0; f->width = width; f->height = 8;
-    f->type = type; f->focused = 0; f->cursor = 0;
+    f->x = 0;
+    f->y = 0;
+    f->width = width;
+    f->height = 8;
+    f->type = type;
+    f->focused = 0;
+    f->in_form = page_in_form;
+    f->cursor = 0;
     f->page_start = (uint32_t)page_start;
     f->page_width = page_width;
     copy_text(f->action, sizeof(f->action), action ? action : current_form_action);
@@ -534,8 +499,7 @@ static void create_field(uint8_t type, const char *value, int width, const char 
 /*  Obrazy: rozpoznanie, dekodowanie, zapis, dwuklik                  */
 /* ------------------------------------------------------------------ */
 
-/* Czy sciezka konczy sie na obslugiwane rozszerzenie obrazu (bez ?query i #fragment).
- * Sluzy tylko do wyboru duzego bufora; format rozpoznawany jest po naglowku pliku. */
+/* Czy sciezka konczy sie na obslugiwane rozszerzenie obrazu (bez ?query i #fragment). */
 static int path_is_image(const char *path)
 {
     int n = 0;
@@ -552,8 +516,7 @@ static int path_is_image(const char *path)
     return 0;
 }
 
-/* Dekoduje odpowiedz HTTP z obrazem do browser_img_pixels. Zwraca 1 przy sukcesie.
- * Ustawia img_body_off/img_body_len (tresc bez naglowkow) i img_ext. */
+/* Dekoduje odpowiedz HTTP z obrazem do browser_img_pixels. Zwraca 1 przy sukcesie. */
 static int browser_show_image(const uint8_t *buf, int length)
 {
     int body = 0, found = 0;
@@ -592,7 +555,7 @@ static int browser_show_image(const uint8_t *buf, int length)
     return 1;
 }
 
-/* Zapisuje wyswietlany obraz na dysku jako N.ext (N = 1, 2, ...) w biezacym katalogu. */
+/* Zapisuje wyswietlany obraz na dysku jako N.ext (N = 1, 2, ...). */
 static void browser_save_image(void)
 {
     char name[13];
@@ -613,6 +576,36 @@ static void browser_save_image(void)
     for (uint32_t i = 0; name[i] && p + 1 < sizeof(msg); i++) msg[p++] = name[i];
     msg[p] = 0;
     set_status(msg);
+}
+
+/* Hooki dla silnika JS: odczyt i zapis wartosci pola tekstowego o podanym id. */
+int js_host_get_field_value(const char *id, char *out, int cap)
+{
+    int page = -1;
+    if (js_find_element_by_id(id, 0, 0, &page) < 0) return 0;
+    for (uint32_t fi = 0; fi < field_count; fi++) {
+        if (fields[fi].page_start == (uint32_t)page && fields[fi].type == 0) {
+            copy_text(out, (uint32_t)cap, fields[fi].value);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int js_host_set_field_value(const char *id, const char *value)
+{
+    int page = -1;
+    if (js_find_element_by_id(id, 0, 0, &page) < 0) return 0;
+    for (uint32_t fi = 0; fi < field_count; fi++) {
+        if (fields[fi].page_start == (uint32_t)page && fields[fi].type == 0) {
+            copy_text(fields[fi].value, sizeof(fields[fi].value), value);
+            fields[fi].cursor = 0;
+            while (fields[fi].value[fields[fi].cursor]) fields[fi].cursor++;
+            if (browser_opened && browser_window.otwarte) okno_narysuj(&browser_window);
+            return 1;
+        }
+    }
+    return 0;
 }
 
 /* Sekundy od polnocy z zegara systemowego; 0 gdy zegar niedostepny. */
@@ -647,12 +640,14 @@ static int browser_image_double_click(void)
 static void page_from_response(int response_length)
 {
     is_image_page = 0;
+    page_in_form = 0;
     int output = 0;
     int in_script = 0;
     int in_style = 0;
     int anchor_active = 0;
     int anchor_start = 0;
     int style_depth = 0;
+    int auto_id = 0;
     struct browser_style current_style = {0};
     current_style.color = 0x001E293B;
     current_style.background = 0x00FFFFFF;
@@ -768,6 +763,8 @@ static void page_from_response(int response_length)
                 continue;
             }
 
+            /* Skrypt: tylko kolejkowany. Uruchomi sie po sparsowaniu calej strony,
+             * wiec getElementById widzi takze elementy ponizej skryptu. */
             if (text_equal_nocase(tag, "script")) {
                 if (closing) { in_script = 0; i = tag_end; continue; }
                 int s_start = tag_end + 1;
@@ -785,7 +782,7 @@ static void page_from_response(int response_length)
                     int jn = 0;
                     while (s_start < s_end && jn < 2047) js_buf[jn++] = response[s_start++];
                     js_buf[jn] = 0;
-                    js_run(js_buf, jn);
+                    js_queue_script(js_buf, jn);
                 }
                 int close_end = s_end;
                 while (close_end < response_length && response[close_end] != '>') close_end++;
@@ -794,6 +791,7 @@ static void page_from_response(int response_length)
                 continue;
             }
 
+            int skip_to = -1;
             if (closing) {
                 if (text_equal_nocase(tag, "a") && anchor_active) {
                     if (link_count < BROWSER_LINKS_MAX && output > anchor_start) {
@@ -807,6 +805,7 @@ static void page_from_response(int response_length)
                 if (text_equal_nocase(tag, "form")) {
                     current_form_action[0] = 0;
                     current_form_method_get = 1;
+                    page_in_form = 0;
                 }
                 for (int depth = style_depth - 1; depth >= 0; depth--) {
                     if (text_equal_nocase(tag_stack[depth], tag)) {
@@ -869,6 +868,7 @@ static void page_from_response(int response_length)
                 char val_value[128] = {0}; int val_length = 0;
                 char action_value[256] = {0}; int action_length = 0;
                 char method_value[16] = {0}; int method_length = 0;
+                char onclick_value[BROWSER_ONCLICK_MAX]; int onclick_len = 0;
                 int attribute = name_end;
                 while (attribute < tag_end) {
                     while (attribute < tag_end && (response[attribute] == ' ' || response[attribute] == '\t' || response[attribute] == '/')) attribute++;
@@ -901,6 +901,12 @@ static void page_from_response(int response_length)
                         class_start = vs; class_length = val_len;
                     } else if (slice_match_nocase(response, attribute_start, attribute_length, "id")) {
                         id_start = vs; id_length = val_len;
+                    } else if (slice_match_nocase(response, attribute_start, attribute_length, "onclick")) {
+                        if (val_len > 0 && val_len < (int)sizeof(onclick_value)) {
+                            for (int k = 0; k < val_len; k++) onclick_value[k] = response[vs + k];
+                            onclick_value[val_len] = 0;
+                            onclick_len = val_len;
+                        }
                     } else if (slice_match_nocase(response, attribute_start, attribute_length, "color") ||
                                slice_match_nocase(response, attribute_start, attribute_length, "bgcolor")) {
                         uint32_t color_value;
@@ -920,13 +926,15 @@ static void page_from_response(int response_length)
                                text_equal_nocase(tag, "form")) {
                         if (val_len > 0 && val_len < (int)sizeof(action_value)) {
                             for (int k = 0; k < val_len; k++) action_value[k] = response[vs + k];
-                            action_value[val_len] = 0; action_length = val_len;
+                            action_value[val_len] = 0;
+                            action_length = val_len;
                         }
                     } else if (slice_match_nocase(response, attribute_start, attribute_length, "method") &&
                                text_equal_nocase(tag, "form")) {
                         if (val_len > 0 && val_len < (int)sizeof(method_value)) {
                             for (int k = 0; k < val_len; k++) method_value[k] = (char)lower_char(response[vs + k]);
-                            method_value[val_len] = 0; method_length = val_len;
+                            method_value[val_len] = 0;
+                            method_length = val_len;
                         }
                     } else if (slice_match_nocase(response, attribute_start, attribute_length, "type") &&
                                (text_equal_nocase(tag, "input") || text_equal_nocase(tag, "button"))) {
@@ -938,28 +946,91 @@ static void page_from_response(int response_length)
                                (text_equal_nocase(tag, "input") || text_equal_nocase(tag, "button"))) {
                         if (val_len > 0 && val_len < (int)sizeof(val_value)) {
                             for (int k = 0; k < val_len; k++) val_value[k] = response[vs + k];
-                            val_value[val_len] = 0; val_length = val_len;
+                            val_value[val_len] = 0;
+                            val_length = val_len;
                         }
                     }
                 }
-                if (id_start >= 0 && id_length > 0 && id_length < 64) {
+
+                /* Element z id albo z onclick: rejestrujemy go w silniku JS.
+                 * Bez id nadajemy automatyczny identyfikator _a0, _a1, ... */
+                if ((id_start >= 0 && id_length > 0 && id_length < 64) || onclick_len > 0) {
                     char id_buf[64];
-                    for (int k = 0; k < id_length; k++) id_buf[k] = response[id_start + k];
-                    id_buf[id_length] = 0;
+                    if (id_start >= 0 && id_length > 0 && id_length < 64) {
+                        for (int k = 0; k < id_length; k++) id_buf[k] = response[id_start + k];
+                        id_buf[id_length] = 0;
+                    } else {
+                        int an = auto_id++;
+                        char dg[12];
+                        int dn = 0;
+                        do {
+                            dg[dn++] = (char)('0' + an % 10);
+                            an /= 10;
+                        } while (an > 0 && dn < 10);
+                        id_buf[0] = '_';
+                        id_buf[1] = 'a';
+                        int p = 2;
+                        while (dn > 0) id_buf[p++] = dg[--dn];
+                        id_buf[p] = 0;
+                    }
                     js_note_element(tag, id_buf, output);
+                    if (onclick_len > 0)
+                        js_register_inline_handler(tag, id_buf, output, onclick_value, onclick_len);
                 }
+
                 if (text_equal_nocase(tag, "form") && !closing) {
                     if (action_length > 0) copy_text(current_form_action, sizeof(current_form_action), action_value);
                     else current_form_action[0] = 0;
                     current_form_method_get = (method_length > 0 && text_equal_nocase(method_value, "post")) ? 0 : 1;
+                    page_in_form = 1;
                 }
+
                 if (text_equal_nocase(tag, "input") || text_equal_nocase(tag, "button")) {
-                    uint8_t is_submit = text_equal_nocase(type_value, "submit") || text_equal_nocase(type_value, "button") ||
-                                        text_equal_nocase(tag, "button");
-                    if (is_submit) {
+                    int is_button_tag = text_equal_nocase(tag, "button");
+                    int button_like = is_button_tag || text_equal_nocase(type_value, "button") ||
+                                      text_equal_nocase(type_value, "submit") || text_equal_nocase(type_value, "reset");
+
+                    if (button_like) {
+                        /* Etykieta <button>...</button>: tekst miedzy znacznikami (bez tagow). */
+                        if (is_button_tag && val_length == 0) {
+                            int end_at = -1;
+                            for (int k = tag_end + 1; k + 8 < response_length; k++) {
+                                if (response[k] == '<' && response[k + 1] == '/' &&
+                                    slice_equal_nocase(response, k + 2, 6, "button")) { end_at = k; break; }
+                            }
+                            int limit = end_at >= 0 ? end_at : response_length;
+                            int ln = 0;
+                            int in_tag = 0;
+                            int last_sp = 1;
+                            for (int m = tag_end + 1; m < limit && ln < BROWSER_BUTTON_LABEL_MAX; m++) {
+                                char ch = response[m];
+                                if (ch == '<') { in_tag = 1; continue; }
+                                if (ch == '>') { in_tag = 0; continue; }
+                                if (in_tag) continue;
+                                if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r') {
+                                    if (!last_sp) { val_value[ln++] = ' '; last_sp = 1; }
+                                    continue;
+                                }
+                                val_value[ln++] = ch;
+                                last_sp = 0;
+                            }
+                            while (ln > 0 && val_value[ln - 1] == ' ') ln--;
+                            val_value[ln] = 0;
+                            val_length = ln;
+                            if (end_at >= 0) {
+                                int e = end_at;
+                                while (e < response_length && response[e] != '>') e++;
+                                skip_to = e;
+                            }
+                        }
+
+                        int wants_submit = (is_button_tag && !text_equal_nocase(type_value, "button") &&
+                                            !text_equal_nocase(type_value, "reset")) ||
+                                           text_equal_nocase(type_value, "submit");
+                        uint8_t ftype = (wants_submit && page_in_form) ? 1 : 2;
                         int btn_width = val_length > 0 ? val_length + 4 : 10;
                         if (btn_width > 30) btn_width = 30;
-                        create_field(1, val_value, btn_width, action_value, current_form_method_get, output, (uint32_t)btn_width);
+                        create_field(ftype, val_value, btn_width, action_value, current_form_method_get, output, (uint32_t)btn_width);
                         append_page_character(FIELD_MARKER, &output, current_style.color, current_style.background, current_style.bold, current_style.rozmiar, current_style.text_align, current_line_y, current_line_height);
                         for (int w = 1; w < btn_width; w++) {
                             if (output + 1 < BROWSER_PAGE_MAX) { page[output] = ' '; page_colors[output] = current_style.color; page_backgrounds[output] = current_style.background; page_bold[output] = current_style.bold; page_rozmiar[output] = current_style.rozmiar; page_line_y[output] = current_line_y; page_line_height[output] = current_line_height; output++; }
@@ -973,6 +1044,7 @@ static void page_from_response(int response_length)
                         }
                     }
                 }
+
                 for (uint32_t rule_index = 0; rule_index < css_rule_count; rule_index++) {
                     struct browser_css_rule *rule = &css_rules[rule_index];
                     int matches = (rule->selector_kind == 1 && class_start >= 0 &&
@@ -1011,7 +1083,7 @@ static void page_from_response(int response_length)
                 if (text_equal_nocase(tag, "body") && current_style.has_background)
                     page_background = current_style.background;
             }
-            i = tag_end;
+            i = (skip_to > tag_end) ? skip_to : tag_end;
             continue;
         }
         if (in_script || in_style) continue;
@@ -1043,6 +1115,9 @@ static void page_from_response(int response_length)
     }
     while (output > 0 && page[output - 1] == '\n') output--;
     page[output] = 0;
+
+    /* Dopiero teraz, gdy caly dokument jest znany, uruchamiamy skrypty. */
+    js_run_pending();
 }
 
 /* ------------------------------------------------------------------ */
@@ -1392,7 +1467,6 @@ static void browser_fetch(void)
                        img_ext[0] == 'j' ? "Obraz JPEG - dwuklik zapisuje" :
                                            "Obraz BMP - dwuklik zapisuje");
         } else {
-            /* nie obraz (np. strona bledu) - pokazujemy poczatek jako tekst */
             int n = length < (int)sizeof(response) ? length : (int)sizeof(response);
             copy_bytes(response, img_raw, (uint32_t)n);
             if (n < (int)sizeof(response)) response[n] = 0;
@@ -1477,7 +1551,7 @@ static void browser_submit_form(struct browser_field *f)
         if (rlen + 1 < sizeof(url)) { url[rlen++] = '?'; url[rlen] = 0; }
         for (uint32_t fi = 0; fi < field_count; fi++) {
             struct browser_field *ff = &fields[fi];
-            if (ff->type != 0) continue;
+            if (ff->type != 0 || !ff->in_form) continue;
             char encoded[256];
             uint32_t e = 0;
             for (uint32_t k = 0; ff->value[k] && e + 1 < sizeof(encoded); k++) {
@@ -1680,14 +1754,22 @@ static void browser_draw(int x, int y, int width, int height)
                 int box_y = character_y - 2;
                 int box_w = fw * 8 + 4;
                 int box_h = 10;
-                rysuj_prostokat(box_x, box_y, box_w, box_h, f->focused ? 0x003B82F6 : 0x00FFFFFF);
-                rysuj_prostokat(box_x + 1, box_y + 1, box_w - 2, box_h - 2, 0x00000000);
-                rysuj_prostokat(box_x + 2, box_y + 2, box_w - 4, box_h - 4, 0x00FFFFFF);
-                rysuj_tekst_chicago(box_x + 4, box_y + 2, f->value, 0x00000000);
-                if (f->focused) {
-                    int cx = box_x + 4 + f->cursor * 8;
-                    if (cx > box_x + box_w - 8) cx = box_x + box_w - 8;
-                    rysuj_prostokat(cx, box_y + 3, 2, 6, 0x00000000);
+                if (f->type == 0) {
+                    rysuj_prostokat(box_x, box_y, box_w, box_h, f->focused ? 0x003B82F6 : 0x00FFFFFF);
+                    rysuj_prostokat(box_x + 1, box_y + 1, box_w - 2, box_h - 2, 0x00000000);
+                    rysuj_prostokat(box_x + 2, box_y + 2, box_w - 4, box_h - 4, 0x00FFFFFF);
+                    rysuj_tekst_chicago(box_x + 4, box_y + 2, f->value, 0x00000000);
+                    if (f->focused) {
+                        int cx = box_x + 4 + f->cursor * 8;
+                        if (cx > box_x + box_w - 8) cx = box_x + box_w - 8;
+                        rysuj_prostokat(cx, box_y + 3, 2, 6, 0x00000000);
+                    }
+                } else {
+                    uint32_t bg = f->type == 1 ? 0x003B82F6 : 0x00E2E8F0;
+                    uint32_t fg = f->type == 1 ? 0x00FFFFFF : 0x00000000;
+                    rysuj_prostokat(box_x, box_y, box_w, box_h, 0x00334155);
+                    rysuj_prostokat(box_x + 1, box_y + 1, box_w - 2, box_h - 2, bg);
+                    rysuj_tekst_chicago(box_x + 4, box_y + 2, f->value, fg);
                 }
                 f->x = box_x; f->y = box_y; f->width = box_w; f->height = box_h;
                 char_x += fw * 8;
@@ -1791,9 +1873,7 @@ static void browser_click(int x, int y)
 {
     /* obraz: pojedynczy klik nic nie robi, dwuklik zapisuje plik */
     if (is_image_page && y >= BROWSER_IMG_AREA_Y) {
-        if (browser_image_double_click()) {
-            browser_save_image();
-        }
+        if (browser_image_double_click()) browser_save_image();
         okno_narysuj(&browser_window);
         return;
     }
@@ -1820,18 +1900,23 @@ static void browser_click(int x, int y)
 
     int field = browser_field_at(x, y);
     if (field >= 0) {
+        struct browser_field *f = &fields[field];
         address_focused = 0;
         for (uint32_t fi = 0; fi < field_count; fi++) fields[fi].focused = 0;
-        focused_field = field;
-        fields[field].focused = 1;
+        /* do wpisywania nadaje sie tylko pole tekstowe; przycisk dostaje tylko klik */
+        if (f->type == 0) {
+            focused_field = field;
+            f->focused = 1;
+        } else {
+            focused_field = -1;
+        }
         okno_narysuj(&browser_window);
-        {
-            const char *jid = js_find_id_by_page(fields[field].page_start);
-            if (jid) js_dispatch_click(jid);
-        }
-        if (fields[field].type == 1) {
-            browser_submit_form(&fields[field]);
-        }
+
+        const char *jid = js_find_id_by_page(f->page_start);
+        if (jid) js_dispatch_click(jid);
+
+        if (f->type == 1) browser_submit_form(f);
+        else okno_narysuj(&browser_window);
         return;
     }
 
@@ -1892,7 +1977,9 @@ void browser_handle_keyboard_znak(char character)
                 f->value[f->cursor] = 0;
             }
         } else if (character == '\n' || character == '\r') {
-            browser_submit_form(f);
+            /* Enter w polu wysyla formularz tylko gdy pole lezy w <form> */
+            if (f->in_form) browser_submit_form(f);
+            okno_narysuj(&browser_window);
             return;
         } else if (character >= 32 && character <= 126 && f->cursor + 1 < (int)sizeof(f->value)) {
             f->value[f->cursor++] = character;
