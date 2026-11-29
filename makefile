@@ -131,7 +131,7 @@ $(BUILD_DIR)/%.o: %.cpp | $(BUILD_DIR)
 
 $(BUILD_DIR)/rust_%.o: %.rs | $(BUILD_DIR)
 	mkdir -p $(dir $@)
-	rustc --target i686-unknown-linux-gnu -C symbol-mangling-version=legacy -C opt-level=2 -C panic=abort -C link-arg=-ffreestanding -C link-arg=-nostdlib -C link-arg=-nostdinc -C link-arg=-nodefaultlibs -C link-arg=-fno-exceptions -C link-arg=-fno-rtti -C link-arg=-fno-stack-protector -C link-arg=-m32 -C link-arg=-nostdinc -C linker-flavor=ld -C link-arg=-melf_i386 --crate-type lib $< -o $@
+	rustc -Z unstable-options -C symbol-mangling-version=legacy --target i686-unknown-linux-gnu -C opt-level=2 -C panic=abort -C link-arg=-ffreestanding -C link-arg=-nostdlib -C link-arg=-nostdinc -C link-arg=-nodefaultlibs -C link-arg=-fno-exceptions -C link-arg=-fno-rtti -C link-arg=-fno-stack-protector -C link-arg=-m32 -C link-arg=-nostdinc -C linker-flavor=ld -C link-arg=-melf_i386 --crate-type lib $< -o $@
 
 $(BUILD_DIR)/%.o: %.S | $(BUILD_DIR)
 	mkdir -p $(dir $@)
