@@ -7,7 +7,6 @@
 
 #include <kernel/apps/img_decode.h>
 
-/* Limity wymiarow; pamiec nie jest tu alokowana - wszystko idzie przez img_buffers. */
 #define IMG_DIM_MAX          4096
 #define IMG_PIXELS_LIMIT     (1920u * 1088u)
 #define IMG_GIF_INDEX_PIXELS (1920u * 1080u)
@@ -16,7 +15,7 @@
 static struct img_buffers *B;
 static uint32_t *OUT;
 static int OUT_MAX_W, OUT_MAX_H;
-static int OUT_W_TMP, OUT_H_TMP;   /* wymiary wyniku po dekodowaniu */
+static int OUT_W_TMP, OUT_H_TMP;
 
 /* ------------------------------------------------------------------ */
 /*  Pomocnicze odczyty                                                */
@@ -45,19 +44,24 @@ static int tag_is(const uint8_t *t, const char *s)
 static int clamp255(int v) { return v < 0 ? 0 : (v > 255 ? 255 : v); }
 
 /* ------------------------------------------------------------------ */
-/*  Skalowanie: pelny obraz RGB -> OUT (usrednianie prostokatow)      */
+/*  Skalowanie                                                        */
 /* ------------------------------------------------------------------ */
 
-static void downscale_rgb(const uint32_t *src, int sw, int sh, int *ow, int *oh)
+/* Wymiary po dopasowaniu proporcji do max_w x max_h. */
+static void fit_dims(int sw, int sh, int max_w, int max_h, int *ow, int *oh)
 {
     int tw = sw, th = sh;
-    if (tw > OUT_MAX_W) { th = (int)((uint32_t)th * (uint32_t)OUT_MAX_W / (uint32_t)tw); tw = OUT_MAX_W; }
-    if (th > OUT_MAX_H) { tw = (int)((uint32_t)tw * (uint32_t)OUT_MAX_H / (uint32_t)th); th = OUT_MAX_H; }
+    if (tw > max_w) { th = (int)((uint32_t)th * (uint32_t)max_w / (uint32_t)tw); tw = max_w; }
+    if (th > max_h) { tw = (int)((uint32_t)tw * (uint32_t)max_h / (uint32_t)th); th = max_h; }
     if (tw < 1) tw = 1;
     if (th < 1) th = 1;
     *ow = tw;
     *oh = th;
+}
 
+/* Skalowanie uzrednianiem (dla obrazow nieruchomych). */
+static void scale_box(const uint32_t *src, int sw, int sh, uint32_t *dst, int tw, int th)
+{
     for (int y = 0; y < th; y++) {
         int sy0 = (int)((uint32_t)y * (uint32_t)sh / (uint32_t)th);
         int sy1 = (int)((uint32_t)(y + 1) * (uint32_t)sh / (uint32_t)th);
@@ -78,13 +82,33 @@ static void downscale_rgb(const uint32_t *src, int sw, int sh, int *ow, int *oh)
                 }
             }
             uint32_t n = (uint32_t)(sx1 - sx0) * (uint32_t)(sy1 - sy0);
-            OUT[(uint32_t)y * (uint32_t)tw + (uint32_t)x] = ((r / n) << 16) | ((g / n) << 8) | (b / n);
+            dst[(uint32_t)y * (uint32_t)tw + (uint32_t)x] = ((r / n) << 16) | ((g / n) << 8) | (b / n);
         }
     }
 }
 
+/* Skalowanie najblizszym sasiadem (dla klatek animacji: szybkie). */
+static void scale_nearest(const uint32_t *src, int sw, int sh, uint32_t *dst, int tw, int th)
+{
+    for (int y = 0; y < th; y++) {
+        uint32_t sy = ((uint32_t)(2 * y + 1) * (uint32_t)sh) / (uint32_t)(2 * th);
+        if (sy >= (uint32_t)sh) sy = (uint32_t)sh - 1;
+        for (int x = 0; x < tw; x++) {
+            uint32_t sx = ((uint32_t)(2 * x + 1) * (uint32_t)sw) / (uint32_t)(2 * tw);
+            if (sx >= (uint32_t)sw) sx = (uint32_t)sw - 1;
+            dst[(uint32_t)y * (uint32_t)tw + (uint32_t)x] = src[sy * (uint32_t)sw + sx];
+        }
+    }
+}
+
+static void downscale_rgb(const uint32_t *src, int sw, int sh, int *ow, int *oh)
+{
+    fit_dims(sw, sh, OUT_MAX_W, OUT_MAX_H, ow, oh);
+    scale_box(src, sw, sh, OUT, *ow, *oh);
+}
+
 /* ------------------------------------------------------------------ */
-/*  BMP (1/8/16/24/32 bpp, BI_RGB i BI_BITFIELDS 565 dla 16 bpp)      */
+/*  BMP                                                               */
 /* ------------------------------------------------------------------ */
 
 static uint32_t bmp_pixel(const uint8_t *row, int x, uint16_t bpp, int rgb565,
@@ -153,7 +177,6 @@ static int decode_bmp(const uint8_t *f, uint32_t size)
     }
     int rgb565 = (bpp == 16 && compression == 3);
 
-    /* BMP idzie prosto do OUT, bez posredniego bufora RGB */
     int tw = width, th = abs_h;
     if (tw > OUT_MAX_W) { th = (int)((uint32_t)th * (uint32_t)OUT_MAX_W / (uint32_t)tw); tw = OUT_MAX_W; }
     if (th > OUT_MAX_H) { tw = (int)((uint32_t)tw * (uint32_t)OUT_MAX_H / (uint32_t)th); th = OUT_MAX_H; }
@@ -191,7 +214,7 @@ static int decode_bmp(const uint8_t *f, uint32_t size)
 }
 
 /* ------------------------------------------------------------------ */
-/*  GIF (pierwsza klatka, przeplot, przezroczystosc -> biel)          */
+/*  GIF: LZW wspolne dla klatki nieruchomej i animacji                */
 /* ------------------------------------------------------------------ */
 
 struct gif_reader {
@@ -293,6 +316,7 @@ static int gif_linear_row(int y, int h)
     return c1 + c2 + c3 + y / 2;
 }
 
+/* Pierwsza klatka GIF (obraz nieruchomy), skalowana uzrednianiem. */
 static int decode_gif(const uint8_t *f, uint32_t size)
 {
     if (size < 13 || f[0] != 'G' || f[1] != 'I' || f[2] != 'F' || f[3] != '8' ||
@@ -357,11 +381,8 @@ static int decode_gif(const uint8_t *f, uint32_t size)
         if (ch < top + ih) ch = top + ih;
         if (cw <= 0 || ch <= 0 || cw > IMG_DIM_MAX || ch > IMG_DIM_MAX) return 0;
 
-        int tw = cw, th = ch;
-        if (tw > OUT_MAX_W) { th = (int)((uint32_t)th * (uint32_t)OUT_MAX_W / (uint32_t)tw); tw = OUT_MAX_W; }
-        if (th > OUT_MAX_H) { tw = (int)((uint32_t)tw * (uint32_t)OUT_MAX_H / (uint32_t)th); th = OUT_MAX_H; }
-        if (tw < 1) tw = 1;
-        if (th < 1) th = 1;
+        int tw, th;
+        fit_dims(cw, ch, OUT_MAX_W, OUT_MAX_H, &tw, &th);
 
         for (int y = 0; y < th; y++) {
             int sy0 = (int)((uint32_t)y * (uint32_t)ch / (uint32_t)th);
@@ -405,8 +426,132 @@ static int decode_gif(const uint8_t *f, uint32_t size)
     return 0;
 }
 
+/* Animacja GIF: kazda klatka skladana na plotnie (B->work_rgb), z obsluga
+ * disposal (2/3 = wyczysc prostokat klatki na bialo) i przezroczystosci.
+ * Kazda klatka trafia do out jako skalowany do frame_w x frame_h obraz plotna. */
+static int decode_gif_frames(const uint8_t *f, uint32_t size, uint32_t *out, uint32_t out_max_px,
+                             int max_w, int max_h, int max_frames, uint16_t *delay_ms,
+                             int *fw_out, int *fh_out, int *count_out)
+{
+    if (size < 13 || f[0] != 'G' || f[1] != 'I' || f[2] != 'F' || f[3] != '8' ||
+        (f[4] != '7' && f[4] != '9') || f[5] != 'a') return 0;
+
+    int cw = (int)le16(f + 6), ch = (int)le16(f + 8);
+    if (cw <= 0 || ch <= 0 || cw > IMG_DIM_MAX || ch > IMG_DIM_MAX) return 0;
+    if ((uint32_t)cw * (uint32_t)ch > B->work_rgb_max) return 0;
+
+    int fw, fh;
+    fit_dims(cw, ch, max_w, max_h, &fw, &fh);
+    uint32_t frame_px = (uint32_t)fw * (uint32_t)fh;
+    if (frame_px == 0) return 0;
+    if (max_frames > (int)(out_max_px / frame_px)) max_frames = (int)(out_max_px / frame_px);
+    if (max_frames > IMG_ANIM_MAX_FRAMES) max_frames = IMG_ANIM_MAX_FRAMES;
+    if (max_frames < 1) return 0;
+
+    uint32_t *canvas = B->work_rgb;
+    for (uint32_t i = 0; i < (uint32_t)cw * (uint32_t)ch; i++) canvas[i] = 0x00FFFFFF;
+
+    static uint32_t pal[256];
+    for (int i = 0; i < 256; i++) pal[i] = 0;
+
+    const uint8_t *p = f + 13, *end = f + size;
+    uint8_t packed = f[10];
+    if (packed & 0x80) {
+        uint32_t n = 2u << (packed & 7);
+        if ((uint32_t)(end - p) < n * 3u) return 0;
+        for (uint32_t i = 0; i < n; i++)
+            pal[i] = ((uint32_t)p[i*3] << 16) | ((uint32_t)p[i*3+1] << 8) | p[i*3+2];
+        p += n * 3u;
+    }
+
+    int gce_disposal = 0, gce_transparent = -1, gce_delay = 0;
+    int count = 0;
+    while (p < end && count < max_frames) {
+        uint8_t block = *p++;
+        if (block == 0x3B) break;
+        if (block == 0x21) {
+            if (p >= end) break;
+            uint8_t label = *p++;
+            if (label == 0xF9 && (uint32_t)(end - p) >= 5 && p[0] == 4) {
+                gce_disposal = (p[1] >> 2) & 7;
+                gce_transparent = (p[1] & 1) ? (int)p[4] : -1;
+                gce_delay = (int)le16(p + 2);
+            }
+            p = gif_skip_blocks(p, end);
+            if (!p) break;
+            continue;
+        }
+        if (block != 0x2C) break;
+        if ((uint32_t)(end - p) < 9) break;
+
+        int left = (int)le16(p), top = (int)le16(p + 2);
+        int iw = (int)le16(p + 4), ih = (int)le16(p + 6);
+        uint8_t ipacked = p[8];
+        p += 9;
+        if (iw <= 0 || ih <= 0 || iw > IMG_DIM_MAX || ih > IMG_DIM_MAX) break;
+        if ((uint32_t)iw * (uint32_t)ih > B->gif_index_max) break;
+
+        if (ipacked & 0x80) {
+            uint32_t n = 2u << (ipacked & 7);
+            if ((uint32_t)(end - p) < n * 3u) break;
+            for (uint32_t i = 0; i < n; i++)
+                pal[i] = ((uint32_t)p[i*3] << 16) | ((uint32_t)p[i*3+1] << 8) | p[i*3+2];
+            p += n * 3u;
+        }
+        int interlaced = (ipacked & 0x40) != 0;
+        if (p >= end) break;
+        int min_code = *p++;
+
+        struct gif_reader r = { p, end, 0, 0, 0, 0 };
+        uint32_t total = (uint32_t)iw * (uint32_t)ih;
+        uint32_t got = gif_lzw(&r, min_code, B->gif_index, total);
+        for (uint32_t i = got; i < total; i++) B->gif_index[i] = 0;
+
+        /* Zlozenie klatki na plotnie */
+        for (int y = 0; y < ih; y++) {
+            int cy = top + y;
+            if (cy < 0 || cy >= ch) continue;
+            int lin = interlaced ? gif_linear_row(y, ih) : y;
+            for (int x = 0; x < iw; x++) {
+                int cx = left + x;
+                if (cx < 0 || cx >= cw) continue;
+                uint32_t idx = B->gif_index[(uint32_t)lin * (uint32_t)iw + (uint32_t)x];
+                if ((int)idx == gce_transparent) continue;
+                canvas[(uint32_t)cy * (uint32_t)cw + (uint32_t)cx] = pal[idx];
+            }
+        }
+
+        /* Wynik klatki: skalowanie plotna do stalego rozmiaru */
+        scale_nearest(canvas, cw, ch, out + (uint32_t)count * frame_px, fw, fh);
+        delay_ms[count] = (uint16_t)(gce_delay >= 2 ? gce_delay * 10 : 100);
+        count++;
+
+        /* Disposal 2/3: wyczysc prostokat klatki na bialo przed nastepna klatka */
+        if (gce_disposal == 2 || gce_disposal == 3) {
+            for (int y = 0; y < ih; y++) {
+                int cy = top + y;
+                if (cy < 0 || cy >= ch) continue;
+                for (int x = 0; x < iw; x++) {
+                    int cx = left + x;
+                    if (cx < 0 || cx >= cw) continue;
+                    canvas[(uint32_t)cy * (uint32_t)cw + (uint32_t)cx] = 0x00FFFFFF;
+                }
+            }
+        }
+        gce_disposal = 0;
+        gce_transparent = -1;
+        gce_delay = 0;
+    }
+
+    if (count < 1) return 0;
+    *fw_out = fw;
+    *fh_out = fh;
+    *count_out = count;
+    return 1;
+}
+
 /* ------------------------------------------------------------------ */
-/*  PNG: inflate (dynamiczny Huffman), filtry 0-4, Adam7, tRNS        */
+/*  PNG                                                               */
 /* ------------------------------------------------------------------ */
 
 struct png_info {
@@ -635,7 +780,6 @@ static int paeth(int a, int b, int c)
     return c;
 }
 
-/* dst <= src: zapis dst[x] nie nadpisuje nieprzeczytanych bajtow src. */
 static void png_unfilter_row(uint8_t *dst, const uint8_t *src, const uint8_t *prev,
                              uint32_t rb, uint32_t fbpp, uint8_t type)
 {
@@ -815,7 +959,7 @@ static int decode_png(const uint8_t *f, uint32_t size)
     int c1 = zin_byte(&zs), c2 = zin_byte(&zs);
     if (c1 < 0 || c2 < 0 || (c1 & 15) != 8) return 0;
 
-    zin_inflate(&zs);   /* przy obcieciu zostaje czesc danych, reszta czarna */
+    zin_inflate(&zs);
     for (uint32_t i = zs.out_pos; i < total; i++) B->work_a[i] = 0;
 
     uint32_t in_off = 0, out_off = 0;
@@ -845,7 +989,7 @@ static int decode_png(const uint8_t *f, uint32_t size)
 }
 
 /* ------------------------------------------------------------------ */
-/*  JPEG: baseline + progresywny, Huffman, restart, dowolne probkowanie */
+/*  JPEG                                                              */
 /* ------------------------------------------------------------------ */
 
 struct jpg_huff {
@@ -1353,4 +1497,18 @@ int img_decode(const uint8_t *data, uint32_t size, struct img_buffers *buf,
         *out_h = OUT_H_TMP;
     }
     return ok;
+}
+
+int img_decode_gif_frames(const uint8_t *data, uint32_t size, struct img_buffers *buf,
+                          uint32_t *out, uint32_t out_max_px, int max_w, int max_h,
+                          int max_frames, uint16_t *delay_ms,
+                          int *frame_w, int *frame_h, int *frames)
+{
+    if (!data || !buf || !out || !delay_ms || !frame_w || !frame_h || !frames) return 0;
+    if (img_detect(data, size) != IMG_FMT_GIF) return 0;
+    if (max_w < 1 || max_h < 1) return 0;
+    B = buf;
+    OUT = out;
+    return decode_gif_frames(data, size, out, out_max_px, max_w, max_h, max_frames,
+                             delay_ms, frame_w, frame_h, frames);
 }

@@ -39,11 +39,48 @@
 
 #define FIELD_MARKER '\x02'
 #define BULLET_MARKER '\x03'
+#define IMG_MARKER '\x04'
 
 /* Obszar obrazu w oknie: pod paskiem kart i paskiem adresu. */
 #define BROWSER_IMG_AREA_Y    (30 + BROWSER_TAB_BAR_H + 48)
 /* Dwa klikniecia w obszarze obrazu w odstepie <= 1 s = zapis obrazu. */
 #define BROWSER_DBLCLICK_S    1
+
+/* Obrazy w tekscie strony. */
+#define BROWSER_IMG_SLOTS     12
+#define BROWSER_IMG_SLOT_W    320
+#define BROWSER_IMG_SLOT_H    240
+/* Okres wywolania browser_anim_tick() w milisekundach (ustaw zgodnie z timerem). */
+#define BROWSER_ANIM_TICK_MS  10
+
+/* Uklad pamieci:
+ *   0x03400000 [surowy plik glownego obrazu 9 MB][piksele 740x460x4][indeksy GIF 2 MB]
+ *   0x04100000 [bufory dekodera: A 17 MB][B 7 MB][C 8,4 MB]
+ *   0x06200000 [pobieranie obrazow w tekscie 4 MB]
+ *   0x06600000 [obrazy nieruchome w tekscie 4 MB]
+ *   0x06A00000 [klatki animacji GIF 8 MB]
+ * Koniec ok. 0x07200000 (~114 MB): QEMU potrzebuje co najmniej -m 128, zalecane -m 192. */
+#define BROWSER_IMG_RAW_MAX      (9u * 1024u * 1024u)
+#define BROWSER_IMG_OUT_W        740
+#define BROWSER_IMG_OUT_H        460
+#define BROWSER_IMG_RAW_ADRES    0x03400000u
+#define BROWSER_IMG_PIXELS_ADRES (BROWSER_IMG_RAW_ADRES + BROWSER_IMG_RAW_MAX)
+#define BROWSER_GIF_INDEX_ADRES  (BROWSER_IMG_PIXELS_ADRES + (uint32_t)BROWSER_IMG_OUT_W * BROWSER_IMG_OUT_H * 4u)
+#define BROWSER_GIF_INDEX_BYTES  (1920u * 1080u)
+
+#define BROWSER_WORK_ADRES       0x04100000u
+#define BROWSER_WORK_A_BYTES     (17u * 1024u * 1024u)
+#define BROWSER_WORK_B_BYTES     (7u * 1024u * 1024u)
+#define BROWSER_WORK_B_ADRES     (BROWSER_WORK_ADRES + BROWSER_WORK_A_BYTES)
+#define BROWSER_WORK_C_ADRES     (BROWSER_WORK_B_ADRES + BROWSER_WORK_B_BYTES)
+#define BROWSER_WORK_C_PIXELS    (1920u * 1088u)
+
+#define BROWSER_SUB_RAW_ADRES    0x06200000u
+#define BROWSER_SUB_RAW_MAX      (4u * 1024u * 1024u)
+#define BROWSER_IMG_CACHE_ADRES  0x06600000u
+#define BROWSER_IMG_CACHE_BYTES  (4u * 1024u * 1024u)
+#define BROWSER_ANIM_ADRES       0x06A00000u
+#define BROWSER_ANIM_BYTES       (8u * 1024u * 1024u)
 
 struct browser_link {
     uint16_t start;
@@ -74,6 +111,16 @@ struct browser_field {
     uint32_t page_width;
 };
 
+/* Obraz osadzony w tekscie: jedna klatka (frames == 1) albo animacja GIF. */
+struct img_slot {
+    uint32_t *pixels;
+    int w, h;
+    int frames;
+    int cur;
+    uint32_t elapsed;
+    uint16_t delay[IMG_ANIM_MAX_FRAMES];
+};
+
 /* Karta przegladarki: zapamietuje ostatnia odpowiedz HTTP, z ktorej strona
  * jest odtwarzana przy przelaczeniu. Karta z obrazem (is_image) pobiera obraz ponownie. */
 struct browser_tab {
@@ -87,7 +134,7 @@ struct browser_tab {
 };
 
 struct okno browser_window;
-static char address[128] = "http://motherfuckingwebsite.com";
+static char address[128] = "http://contemporary-home-computing.org/";
 static char response[BROWSER_RESPONSE_MAX];
 static char page[BROWSER_PAGE_MAX];
 static uint32_t page_colors[BROWSER_PAGE_MAX];
@@ -97,6 +144,7 @@ static uint8_t page_rozmiar[BROWSER_PAGE_MAX];
 static uint32_t page_line_y[BROWSER_PAGE_MAX];
 static uint32_t page_line_height[BROWSER_PAGE_MAX];
 static uint8_t page_align[BROWSER_PAGE_MAX];
+static uint8_t page_img_slot[BROWSER_PAGE_MAX];
 static struct browser_link links[BROWSER_LINKS_MAX];
 static uint8_t link_count;
 static struct browser_css_rule css_rules[BROWSER_CSS_RULES];
@@ -126,31 +174,22 @@ static char js_elem_id[32][64];
 static int js_elem_page[32];
 static int js_elem_count;
 
+/* Obrazy w tekscie strony. */
+static struct img_slot img_slots[BROWSER_IMG_SLOTS];
+static int img_slot_count;
+static uint32_t img_cache_used;
+static uint32_t img_anim_used;
+static uint8_t browser_anim_dirty;
+static uint8_t *const img_sub_raw = (uint8_t *)BROWSER_SUB_RAW_ADRES;
+static uint32_t *const img_cache_base = (uint32_t *)BROWSER_IMG_CACHE_ADRES;
+static uint32_t *const img_anim_base = (uint32_t *)BROWSER_ANIM_ADRES;
+static char img_url[256];
+static char img_host[96];
+static char img_path[256];
+
 /* ------------------------------------------------------------------ */
 /*  Bufory obrazow                                                    */
 /* ------------------------------------------------------------------ */
-
-/* Uklad pamieci (od 0x03400000):
- *   [surowy plik obrazu 9 MB][piksele wyniku 740x460x4][indeksy GIF 1920x1080]
- * Bufory robocze dekodera (od 0x04100000):
- *   A: 17 MB - PNG inflate / JPEG wspolczynniki
- *   B:  7 MB - JPEG plany probek
- *   C:  8,4 MB - pelny RGB przed skalowaniem
- * Koniec ok. 0x06100000 (~97 MB): QEMU potrzebuje co najmniej -m 128. */
-#define BROWSER_IMG_RAW_MAX      (9u * 1024u * 1024u)
-#define BROWSER_IMG_OUT_W        740
-#define BROWSER_IMG_OUT_H        460
-#define BROWSER_IMG_RAW_ADRES    0x03400000u
-#define BROWSER_IMG_PIXELS_ADRES (BROWSER_IMG_RAW_ADRES + BROWSER_IMG_RAW_MAX)
-#define BROWSER_GIF_INDEX_ADRES  (BROWSER_IMG_PIXELS_ADRES + (uint32_t)BROWSER_IMG_OUT_W * BROWSER_IMG_OUT_H * 4u)
-#define BROWSER_GIF_INDEX_BYTES  (1920u * 1080u)
-
-#define BROWSER_WORK_ADRES       0x04100000u
-#define BROWSER_WORK_A_BYTES     (17u * 1024u * 1024u)
-#define BROWSER_WORK_B_BYTES     (7u * 1024u * 1024u)
-#define BROWSER_WORK_B_ADRES     (BROWSER_WORK_ADRES + BROWSER_WORK_A_BYTES)
-#define BROWSER_WORK_C_ADRES     (BROWSER_WORK_B_ADRES + BROWSER_WORK_B_BYTES)
-#define BROWSER_WORK_C_PIXELS    (1920u * 1088u)
 
 static uint8_t  *const img_raw = (uint8_t *)BROWSER_IMG_RAW_ADRES;
 static uint32_t *const browser_img_pixels = (uint32_t *)BROWSER_IMG_PIXELS_ADRES;
@@ -474,6 +513,53 @@ static uint32_t wysokosc_linii_dla_rozmiaru(uint8_t rozmiar)
     return 16;
 }
 
+/* Szuka wartosci atrybutu "name" w zakresie [start, end) znacznika. Zwraca dlugosc
+ * wartosci (skopiowanej do out) albo -1, gdy atrybutu nie ma. */
+static int find_attr(const char *s, int start, int end, const char *name, char *out, int cap)
+{
+    int p = start;
+    while (p < end) {
+        int guard = p;
+        while (p < end && (s[p] == ' ' || s[p] == '\t' || s[p] == '\n' || s[p] == '\r' || s[p] == '/')) p++;
+        int ns = p;
+        while (p < end && s[p] != '=' && s[p] != ' ' && s[p] != '\t' && s[p] != '/') p++;
+        int nl = p - ns;
+        while (p < end && (s[p] == ' ' || s[p] == '\t')) p++;
+        int eq = 0;
+        if (p < end && s[p] == '=') {
+            eq = 1;
+            p++;
+            while (p < end && (s[p] == ' ' || s[p] == '\t')) p++;
+        }
+        int vs = p, ve = p;
+        if (eq && p < end) {
+            if (s[p] == '"' || s[p] == '\'') {
+                char q = s[p];
+                p++;
+                vs = p;
+                while (p < end && s[p] != q) p++;
+                ve = p;
+                if (p < end) p++;
+            } else {
+                vs = p;
+                while (p < end && s[p] != ' ' && s[p] != '\t' && s[p] != '/') p++;
+                ve = p;
+            }
+        }
+        if (nl > 0 && slice_equal_nocase(s, ns, nl, name)) {
+            int n = ve - vs;
+            if (n >= cap) n = cap - 1;
+            if (n < 0) n = 0;
+            for (int k = 0; k < n; k++) out[k] = s[vs + k];
+            out[n] = 0;
+            return n;
+        }
+        if (p == guard) p++;
+    }
+    out[0] = 0;
+    return -1;
+}
+
 static void create_field(uint8_t type, const char *value, int width, const char *action, uint8_t method_get, int page_start, uint32_t page_width)
 {
     if (field_count >= BROWSER_FIELDS_MAX) return;
@@ -493,6 +579,175 @@ static void create_field(uint8_t type, const char *value, int width, const char 
     copy_text(f->value, sizeof(f->value), value ? value : "");
     f->cursor = 0;
     while (f->value[f->cursor]) f->cursor++;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Adresy URL dla obrazow w tekscie (bez zmieniania globalnego adresu)*/
+/* ------------------------------------------------------------------ */
+
+/* Rozwiazuje adres zasobu wzgledem biezacej strony. */
+static int url_resolve(const char *link, char *out, int cap)
+{
+    const char *base = address;
+    if (starts_with(link, "http://") || starts_with(link, "https://")) {
+        copy_text(out, (uint32_t)cap, link);
+        return 1;
+    }
+    int scheme_len = starts_with(base, "https://") ? 8 : (starts_with(base, "http://") ? 7 : 0);
+    if (!scheme_len) return 0;
+    int host_end = scheme_len;
+    while (base[host_end] && base[host_end] != '/') host_end++;
+
+    char tmp[256];
+    int t = 0;
+    if (link[0] == '/' && link[1] == '/') {
+        for (int k = 0; k < scheme_len && t < 250; k++) tmp[t++] = base[k];
+        for (int k = 2; link[k] && t < 250; k++) tmp[t++] = link[k];
+    } else if (link[0] == '/') {
+        for (int k = 0; k < host_end && t < 250; k++) tmp[t++] = base[k];
+        for (int k = 0; link[k] && t < 250; k++) tmp[t++] = link[k];
+    } else {
+        int last = host_end;
+        for (int k = host_end; base[k] && base[k] != '?' && base[k] != '#'; k++)
+            if (base[k] == '/') last = k + 1;
+        for (int k = 0; k < last && t < 250; k++) tmp[t++] = base[k];
+        if (last == host_end && t < 250) tmp[t++] = '/';
+        for (int k = 0; link[k] && t < 250; k++) tmp[t++] = link[k];
+    }
+    tmp[t] = 0;
+    copy_text(out, (uint32_t)cap, tmp);
+    return 1;
+}
+
+/* Dzieli bezwzgledny adres na host, sciezke, port i schemat (bez zmian globali). */
+static int url_split(const char *url, char *host, int hcap, char *path, int pcap, uint16_t *port, int *https)
+{
+    int p = 0;
+    if (starts_with(url, "https://")) { *https = 1; p = 8; }
+    else if (starts_with(url, "http://")) { *https = 0; p = 7; }
+    else return 0;
+
+    int h = 0;
+    while (url[p] && url[p] != '/' && url[p] != ':' && h < hcap - 1) host[h++] = url[p++];
+    host[h] = 0;
+    if (!h) return 0;
+
+    *port = *https ? 443 : 80;
+    if (url[p] == ':') {
+        p++;
+        uint32_t pv = 0;
+        while (url[p] >= '0' && url[p] <= '9') { pv = pv * 10 + (uint32_t)(url[p] - '0'); p++; }
+        if (pv > 0 && pv <= 65535) *port = (uint16_t)pv;
+    }
+    if (url[p] != '/') {
+        path[0] = '/';
+        path[1] = 0;
+    } else {
+        int k = 0;
+        while (url[p] && k < pcap - 1) path[k++] = url[p++];
+        path[k] = 0;
+    }
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Obrazy w tekscie: pobieranie, dekodowanie, animacja                */
+/* ------------------------------------------------------------------ */
+
+/* Pobiera obraz z <img src>, dekoduje go i zwraca indeks slotu (albo -1). */
+static int browser_load_inline_image(const char *src)
+{
+    if (img_slot_count >= BROWSER_IMG_SLOTS) return -1;
+    if (!net_ready()) return -1;
+    if (!url_resolve(src, img_url, (int)sizeof(img_url))) return -1;
+
+    uint16_t port = 0;
+    int https = 0;
+    if (!url_split(img_url, img_host, (int)sizeof(img_host), img_path, (int)sizeof(img_path), &port, &https)) return -1;
+
+    int len;
+    if (https) len = tls13_https_get(img_host, port, img_path, (char *)img_sub_raw, BROWSER_SUB_RAW_MAX);
+    else       len = net_http_get(img_host, port, img_path, (char *)img_sub_raw, BROWSER_SUB_RAW_MAX);
+    if (len <= 0) return -1;
+
+    const char *r = (const char *)img_sub_raw;
+    if (!(starts_with(r, "HTTP/1.1 200") || starts_with(r, "HTTP/1.0 200"))) return -1;
+
+    int body = 0;
+    while (body + 3 < len && !(r[body] == '\r' && r[body + 1] == '\n' && r[body + 2] == '\r' && r[body + 3] == '\n')) body++;
+    if (body + 4 > len) return -1;
+    body += 4;
+
+    const uint8_t *data = img_sub_raw + body;
+    uint32_t dl = (uint32_t)(len - body);
+    struct img_slot *s = &img_slots[img_slot_count];
+    s->frames = 1;
+    s->cur = 0;
+    s->elapsed = 0;
+
+    if (img_detect(data, dl) == IMG_FMT_GIF) {
+        uint32_t room_px = (BROWSER_ANIM_BYTES - img_anim_used) / 4u;
+        uint32_t *dst = img_anim_base + img_anim_used / 4u;
+        int fw = 0, fh = 0, frames = 0;
+        if (room_px == 0 ||
+            !img_decode_gif_frames(data, dl, &img_bufs, dst, room_px,
+                                   BROWSER_IMG_SLOT_W, BROWSER_IMG_SLOT_H,
+                                   IMG_ANIM_MAX_FRAMES, s->delay, &fw, &fh, &frames))
+            return -1;
+        s->pixels = dst;
+        s->w = fw;
+        s->h = fh;
+        s->frames = frames;
+        img_anim_used += (uint32_t)frames * (uint32_t)fw * (uint32_t)fh * 4u;
+    } else {
+        uint32_t room_px = (BROWSER_IMG_CACHE_BYTES - img_cache_used) / 4u;
+        if (room_px < (uint32_t)BROWSER_IMG_SLOT_W * (uint32_t)BROWSER_IMG_SLOT_H) return -1;
+        uint32_t *dst = img_cache_base + img_cache_used / 4u;
+        int w = 0, h = 0;
+        if (!img_decode(data, dl, &img_bufs, dst, BROWSER_IMG_SLOT_W, BROWSER_IMG_SLOT_H, &w, &h))
+            return -1;
+        s->pixels = dst;
+        s->w = w;
+        s->h = h;
+        s->frames = 1;
+        img_cache_used += (uint32_t)w * (uint32_t)h * 4u;
+    }
+    return img_slot_count++;
+}
+
+static struct img_slot *img_at(int index_in_page)
+{
+    int k = page_img_slot[index_in_page];
+    return k < img_slot_count ? &img_slots[k] : 0;
+}
+
+/* Przesuwa klatki animacji wg uplywu czasu. Wywolywac z timera co BROWSER_ANIM_TICK_MS. */
+void browser_anim_tick(void)
+{
+    if (!browser_opened || !browser_window.otwarte) return;
+    for (int k = 0; k < img_slot_count; k++) {
+        struct img_slot *s = &img_slots[k];
+        if (s->frames <= 1) continue;
+        s->elapsed += BROWSER_ANIM_TICK_MS;
+        int moved = 0;
+        for (;;) {
+            uint32_t d = s->delay[s->cur];
+            if (d < 20) d = 100;
+            if (s->elapsed < d) break;
+            s->elapsed -= d;
+            s->cur = (s->cur + 1) % s->frames;
+            moved = 1;
+        }
+        if (moved) browser_anim_dirty = 1;
+    }
+}
+
+/* Przerysowuje okno, jesli ktoras animacja zmienila klatke. Wywolywac z petli glownej. */
+void browser_anim_redraw_if_dirty(void)
+{
+    if (!browser_anim_dirty) return;
+    browser_anim_dirty = 0;
+    if (browser_opened && browser_window.otwarte) okno_narysuj(&browser_window);
 }
 
 /* ------------------------------------------------------------------ */
@@ -608,11 +863,12 @@ int js_host_set_field_value(const char *id, const char *value)
     return 0;
 }
 
-/* Sekundy od polnocy z zegara systemowego; 0 gdy zegar niedostepny. */
+/* Sekundy od polnocy z zegara systemowego. zegar_pobierz zwraca 1 tylko przy zmianie
+ * sekundy, ale zawsze wypelnia bufor czasem - wiec jego wartosc zwracana ignorujemy. */
 static uint32_t browser_now_seconds(void)
 {
     char czas[9];
-    if (!zegar_pobierz(czas)) return 0;
+    zegar_pobierz(czas);
     uint32_t g = (uint32_t)((czas[0] - '0') * 10 + (czas[1] - '0'));
     uint32_t m = (uint32_t)((czas[3] - '0') * 10 + (czas[4] - '0'));
     uint32_t s = (uint32_t)((czas[6] - '0') * 10 + (czas[7] - '0'));
@@ -641,6 +897,11 @@ static void page_from_response(int response_length)
 {
     is_image_page = 0;
     page_in_form = 0;
+    img_slot_count = 0;
+    img_cache_used = 0;
+    img_anim_used = 0;
+    browser_anim_dirty = 0;
+
     int output = 0;
     int in_script = 0;
     int in_style = 0;
@@ -763,8 +1024,7 @@ static void page_from_response(int response_length)
                 continue;
             }
 
-            /* Skrypt: tylko kolejkowany. Uruchomi sie po sparsowaniu calej strony,
-             * wiec getElementById widzi takze elementy ponizej skryptu. */
+            /* Skrypt: tylko kolejkowany. Uruchomi sie po sparsowaniu calej strony. */
             if (text_equal_nocase(tag, "script")) {
                 if (closing) { in_script = 0; i = tag_end; continue; }
                 int s_start = tag_end + 1;
@@ -815,6 +1075,32 @@ static void page_from_response(int response_length)
                     }
                 }
             } else {
+                /* Obraz osadzony: wstawiany jako blok o rozmiarze obrazu. */
+                if (text_equal_nocase(tag, "img")) {
+                    char src_value[256];
+                    if (find_attr(response, name_end, tag_end, "src", src_value, (int)sizeof(src_value)) > 0) {
+                        int slot = browser_load_inline_image(src_value);
+                        if (slot >= 0) {
+                            int iw = img_slots[slot].w;
+                            int ih = img_slots[slot].h;
+                            if (char_x + iw > 84 * 8) {
+                                if (output > 0 && page[output - 1] != '\n')
+                                    append_page_character('\n', &output, current_style.color, current_style.background, current_style.bold, current_style.rozmiar, current_style.text_align, current_line_y, current_line_height);
+                                current_line_y += current_line_height;
+                                current_line_height = 8;
+                                char_x = 0;
+                            }
+                            if (append_page_character(IMG_MARKER, &output, current_style.color, current_style.background, current_style.bold, current_style.rozmiar, current_style.text_align, current_line_y, (uint32_t)ih)) {
+                                page_img_slot[output - 1] = (uint8_t)slot;
+                                char_x += iw;
+                                if ((uint32_t)ih > current_line_height) current_line_height = (uint32_t)ih;
+                            }
+                        }
+                    }
+                    i = tag_end;
+                    continue;
+                }
+
                 int block_tag = text_equal_nocase(tag, "br") || text_equal_nocase(tag, "p") ||
                                 text_equal_nocase(tag, "div") || text_equal_nocase(tag, "li") ||
                                 text_equal_nocase(tag, "h1") || text_equal_nocase(tag, "h2") ||
@@ -836,7 +1122,7 @@ static void page_from_response(int response_length)
                     current_line_height = 8;
                 }
                 int skip_style = text_equal_nocase(tag, "br") || text_equal_nocase(tag, "hr") ||
-                                 text_equal_nocase(tag, "img") || text_equal_nocase(tag, "meta") ||
+                                 text_equal_nocase(tag, "meta") ||
                                  text_equal_nocase(tag, "link") || text_equal_nocase(tag, "input") ||
                                  text_equal_nocase(tag, "form") || text_equal_nocase(tag, "button") ||
                                  text_equal_nocase(tag, "textarea") || text_equal_nocase(tag, "select");
@@ -952,8 +1238,7 @@ static void page_from_response(int response_length)
                     }
                 }
 
-                /* Element z id albo z onclick: rejestrujemy go w silniku JS.
-                 * Bez id nadajemy automatyczny identyfikator _a0, _a1, ... */
+                /* Element z id albo z onclick: rejestrujemy go w silniku JS. */
                 if ((id_start >= 0 && id_length > 0 && id_length < 64) || onclick_len > 0) {
                     char id_buf[64];
                     if (id_start >= 0 && id_length > 0 && id_length < 64) {
@@ -1320,6 +1605,9 @@ static void tab_clear_page(void)
     page_background = 0x00FFFFFF;
     page_scroll_y = 0;
     is_image_page = 0;
+    img_slot_count = 0;
+    img_cache_used = 0;
+    img_anim_used = 0;
 }
 
 static void tab_load(int index)
@@ -1683,6 +1971,9 @@ static void browser_draw(int x, int y, int width, int height)
                 cw = fw * 8;
             } else if (c == BULLET_MARKER) {
                 cw = 8;
+            } else if (c == IMG_MARKER) {
+                struct img_slot *s = img_at(idx);
+                cw = s ? s->w : 0;
             } else if (c == '\x01') {
                 cw = 84 * 8 - char_x;
                 if (cw < 0) cw = 0;
@@ -1730,6 +2021,9 @@ static void browser_draw(int x, int y, int width, int height)
                 char_x += fw * 8;
             } else if (c == BULLET_MARKER) {
                 char_x += 8;
+            } else if (c == IMG_MARKER) {
+                struct img_slot *s = img_at(i);
+                char_x += s ? s->w : 0;
             } else if (c == '\x01') {
                 char_x = 84 * 8;
             } else {
@@ -1783,6 +2077,24 @@ static void browser_draw(int x, int y, int width, int height)
             char_x += 8;
             continue;
         }
+        if (c == IMG_MARKER) {
+            struct img_slot *s = img_at(i);
+            if (s && s->pixels) {
+                int iw = s->w, ih = s->h;
+                uint32_t *src = s->pixels + (uint32_t)s->cur * (uint32_t)iw * (uint32_t)ih;
+                for (int iy = 0; iy < ih; iy++) {
+                    int py = character_y + iy;
+                    if (py >= y + height - 8) break;
+                    for (int ix = 0; ix < iw; ix++) {
+                        int px = character_x + ix;
+                        if (px >= x + width - 4) break;
+                        rysuj_piksel(px, py, src[(uint32_t)iy * (uint32_t)iw + (uint32_t)ix]);
+                    }
+                }
+                char_x += iw;
+            }
+            continue;
+        }
         if (page[i] == '\x01') {
             rysuj_prostokat(x + 4 + line_offset, character_y + 3, 84 * 8, 1, page_colors[i]);
             char_x = 84 * 8;
@@ -1822,8 +2134,16 @@ static int browser_link_at(int x, int y)
             char_x = 0;
             continue;
         }
+        if (page[i] == IMG_MARKER && page_line_y[i] <= target_y && target_y < page_line_y[i] + page_line_height[i]) {
+            struct img_slot *s = img_at(i);
+            int w = s ? s->w : 0;
+            if (target_px >= char_x && target_px < char_x + w) {
+                page_index = i;
+                break;
+            }
+        }
         if (page_line_y[i] <= target_y && target_y < page_line_y[i] + page_line_height[i]) {
-            if (page[i] != FIELD_MARKER && page[i] != '\x01') {
+            if (page[i] != FIELD_MARKER && page[i] != '\x01' && page[i] != IMG_MARKER) {
                 int w = znak_szerokosc(page_rozmiar[i]);
                 if (target_px < char_x + w) {
                     page_index = i;
@@ -1843,6 +2163,9 @@ static int browser_link_at(int x, int y)
                 char_x += fw * 8;
             } else if (page[i] == BULLET_MARKER) {
                 char_x += 8;
+            } else if (page[i] == IMG_MARKER) {
+                struct img_slot *s = img_at(i);
+                char_x += s ? s->w : 0;
             } else {
                 char_x += znak_szerokosc(page_rozmiar[i]);
             }
@@ -1871,7 +2194,7 @@ void browser_scroll_wheel(int delta)
 
 static void browser_click(int x, int y)
 {
-    /* obraz: pojedynczy klik nic nie robi, dwuklik zapisuje plik */
+    /* obraz glowny: pojedynczy klik nic nie robi, dwuklik zapisuje plik */
     if (is_image_page && y >= BROWSER_IMG_AREA_Y) {
         if (browser_image_double_click()) browser_save_image();
         okno_narysuj(&browser_window);
@@ -1903,7 +2226,6 @@ static void browser_click(int x, int y)
         struct browser_field *f = &fields[field];
         address_focused = 0;
         for (uint32_t fi = 0; fi < field_count; fi++) fields[fi].focused = 0;
-        /* do wpisywania nadaje sie tylko pole tekstowe; przycisk dostaje tylko klik */
         if (f->type == 0) {
             focused_field = field;
             f->focused = 1;
