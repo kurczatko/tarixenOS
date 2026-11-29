@@ -1,0 +1,28 @@
+name: czy_to_sie_wgl_kompiluje
+
+on: [push, pull_request]
+
+jobs:
+  buduj_ten_zlom:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: wrzuc_paczki
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential gcc-multilib g++-multilib nasm imagemagick mtools dosfstools parted gdisk
+
+      - name: rust
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          targets: i686-unknown-linux-gnu
+
+      - name: make
+        run: make -j$(nproc)
+
+      - name: img
+        uses: actions/upload-artifact@v4
+        with:
+          name: tarixenOS-img
+          path: build/tarixenOS.img
