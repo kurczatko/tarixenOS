@@ -16,13 +16,11 @@
 #include <drivers/storage/floppy.h>
 
 #define EXT2_SUPER_SECTOR 2
-#define EXT2_DEVICE_LBA_BASE 2048u
 #define EXT2_MAX_PATH 256
 #define EXT2_MAX_COMPONENTS 64
 
 static uint8_t ext2_mounted = 0;
 static uint8_t ext2_use_floppy = 0;
-static uint32_t ext2_lba_base = EXT2_DEVICE_LBA_BASE;
 static uint32_t ext2_block_size = 1024;
 static uint32_t ext2_blocks_per_group = 8192;
 static uint32_t ext2_inodes_per_group = 128;
@@ -45,22 +43,8 @@ static uint8_t ext2_inb(uint16_t port) {
     return value;
 }
 
-static int ext2_ata_wait(void) {
-    for (uint32_t i = 0; i < 1000000; i++) {
-        uint8_t status = ext2_inb(0x1F7);
-        if (status == 0xFF || (status & 0x21)) return 0;
-        if (!(status & 0x80)) return 1;
-    }
-    return 0;
-}
-
-static int ext2_ata_wait_drq(void) {
-    for (uint32_t i = 0; i < 1000000; i++) {
-        uint8_t status = ext2_inb(0x1F7);
-        if (status == 0xFF || (status & 0x21)) return 0;
-        if (!(status & 0x80) && (status & 0x08)) return 1;
-    }
-    return 0;
+static void ext2_ata_wait(void) {
+    while (ext2_inb(0x1F7) & 0x80) { }
 }
 
 static int ext2_read_sector(uint32_t sector, char *buffer) {
@@ -69,15 +53,14 @@ static int ext2_read_sector(uint32_t sector, char *buffer) {
     }
     uint32_t i;
     uint16_t word;
-    if (!ext2_ata_wait()) return 0;
+    ext2_ata_wait();
     ext2_outb(0x1F2, 1);
-    sector += ext2_lba_base;
     ext2_outb(0x1F3, (uint8_t)sector);
     ext2_outb(0x1F4, (uint8_t)(sector >> 8));
     ext2_outb(0x1F5, (uint8_t)(sector >> 16));
     ext2_outb(0x1F6, (uint8_t)(0xE0 | ((sector >> 24) & 0x0F)));
     ext2_outb(0x1F7, 0x20);
-    if (!ext2_ata_wait_drq()) return 0;
+    while (!(ext2_inb(0x1F7) & 8)) { }
     for (i = 0; i < 256; i++) {
         __asm__ volatile ("inw %1, %0" : "=a"(word) : "d"((uint16_t)0x1F0));
         buffer[i * 2] = (char)word;
@@ -92,21 +75,20 @@ static int ext2_write_sector(uint32_t sector, const char *buffer) {
     }
     uint32_t i;
     uint16_t word;
-    if (!ext2_ata_wait()) return 0;
+    ext2_ata_wait();
     ext2_outb(0x1F2, 1);
-    sector += ext2_lba_base;
     ext2_outb(0x1F3, (uint8_t)sector);
     ext2_outb(0x1F4, (uint8_t)(sector >> 8));
     ext2_outb(0x1F5, (uint8_t)(sector >> 16));
     ext2_outb(0x1F6, (uint8_t)(0xE0 | ((sector >> 24) & 0x0F)));
     ext2_outb(0x1F7, 0x30);
-    if (!ext2_ata_wait_drq()) return 0;
+    while (!(ext2_inb(0x1F7) & 8)) { }
     for (i = 0; i < 256; i++) {
         word = (uint16_t)((uint8_t)buffer[i * 2] | ((uint16_t)(uint8_t)buffer[i * 2 + 1] << 8));
         __asm__ volatile ("outw %0, %1" : : "a"(word), "d"((uint16_t)0x1F0));
     }
     ext2_outb(0x1F7, 0xE7);
-    if (!ext2_ata_wait()) return 0;
+    ext2_ata_wait();
     return 1;
 }
 
@@ -209,11 +191,9 @@ static int ext2_read_inode(uint32_t ino, struct ext2_inode *inode) {
     char blockbuf[4096];
     if (ext2_block_size > sizeof(blockbuf)) return EXT2_ERR_IO;
     if (!ext2_read_block(block, blockbuf)) return EXT2_ERR_IO;
-    uint32_t copy_size = ext2_inode_size < sizeof(*inode) ? ext2_inode_size : sizeof(*inode);
-    for (uint32_t i = 0; i < copy_size; i++) {
+    for (uint32_t i = 0; i < ext2_inode_size; i++) {
         ((char *)inode)[i] = blockbuf[boff + i];
     }
-    for (uint32_t i = copy_size; i < sizeof(*inode); i++) ((char *)inode)[i] = 0;
     return EXT2_ERR_OK;
 }
 
@@ -229,8 +209,7 @@ static int ext2_write_inode(uint32_t ino, const struct ext2_inode *inode) {
     char blockbuf[4096];
     if (ext2_block_size > sizeof(blockbuf)) return EXT2_ERR_IO;
     if (!ext2_read_block(block, blockbuf)) return EXT2_ERR_IO;
-    uint32_t copy_size = ext2_inode_size < sizeof(*inode) ? ext2_inode_size : sizeof(*inode);
-    for (uint32_t i = 0; i < copy_size; i++) {
+    for (uint32_t i = 0; i < ext2_inode_size; i++) {
         blockbuf[boff + i] = ((const char *)inode)[i];
     }
     return ext2_write_block(block, blockbuf);
@@ -271,8 +250,7 @@ static int ext2_alloc_block_group(uint32_t group, uint32_t *block_out) {
     struct ext2_group_desc gd;
     if (!ext2_read_group_desc(group, &gd)) return EXT2_ERR_IO;
     uint32_t bit = 0;
-    /* Alokujemy jeden blok; drugi argument to liczba kolejnych bitow. */
-    int rc = ext2_alloc_from_bitmap(group, gd.block_bitmap, 1, 0, &bit);
+    int rc = ext2_alloc_from_bitmap(group, gd.block_bitmap, ext2_blocks_per_group, 0, &bit);
     if (rc != EXT2_ERR_OK) return rc;
     uint32_t block = group * ext2_blocks_per_group + bit;
     gd.free_blocks_count--;
@@ -297,8 +275,7 @@ static int ext2_alloc_inode_group(uint32_t group, uint32_t *ino_out) {
     if (!ext2_read_group_desc(group, &gd)) return EXT2_ERR_IO;
     uint32_t start = (group == 0) ? (ext2_first_ino - 1) : 0;
     uint32_t bit = 0;
-    /* Alokujemy jeden inode, nie cala grupe inode'ow naraz. */
-    int rc = ext2_alloc_from_bitmap(group, gd.inode_bitmap, 1, start, &bit);
+    int rc = ext2_alloc_from_bitmap(group, gd.inode_bitmap, ext2_inodes_per_group, start, &bit);
     if (rc != EXT2_ERR_OK) return rc;
     uint32_t ino = group * ext2_inodes_per_group + bit + 1;
     gd.free_inodes_count--;
@@ -777,7 +754,6 @@ static int ext2_path_components(const char *path, char comps[EXT2_MAX_COMPONENTS
 void ext2_init(void) {
     ext2_mounted = 0;
     ext2_use_floppy = 0;
-    ext2_lba_base = EXT2_DEVICE_LBA_BASE;
     ext2_block_size = 1024;
     ext2_blocks_per_group = 8192;
     ext2_inodes_per_group = 128;
@@ -797,15 +773,11 @@ int ext2_mount(void) {
     if (!ext2_read_super(&sb)) {
         return EXT2_ERR_IO;
     }
-    if (sb.log_block_size > 2 || sb.blocks_per_group == 0 || sb.inodes_per_group == 0 ||
-        sb.blocks_count == 0 || sb.inodes_count == 0) return EXT2_ERR_INVALID;
     ext2_block_size = 1024u << sb.log_block_size;
     if (ext2_block_size < 1024 || ext2_block_size > 4096) ext2_block_size = 1024;
     ext2_blocks_per_group = sb.blocks_per_group;
     ext2_inodes_per_group = sb.inodes_per_group;
     ext2_inode_size = sb.inode_size ? sb.inode_size : 128;
-    if (ext2_inode_size < sizeof(struct ext2_inode) || ext2_inode_size > ext2_block_size)
-        return EXT2_ERR_NOT_SUPPORTED;
     ext2_blocks_count = sb.blocks_count;
     ext2_inodes_count = sb.inodes_count;
     ext2_first_ino = sb.first_ino ? sb.first_ino : 11;
@@ -1322,11 +1294,6 @@ int ext2_list_current(void) {
     return ext2_ls(ext2_cwd);
 }
 
-int ext2_list_entries(ext2_dir_cb cb, void *ctx) {
-    if (!ext2_mounted || !cb) return EXT2_ERR_INVALID;
-    return ext2_dir_foreach(ext2_current_ino, cb, ctx);
-}
-
 int ext2_reset_directory(void) {
     if (!ext2_mounted) return EXT2_ERR_IO;
     ext2_current_ino = EXT2_ROOT_INO;
@@ -1363,16 +1330,4 @@ int ext2_get_current_dir_name(char *buf, uint32_t size) {
 
 uint32_t ext2_get_current_ino(void) {
     return ext2_current_ino;
-}
-
-int ext2_set_current_ino(uint32_t ino) {
-    if (!ext2_mounted) return EXT2_ERR_IO;
-    struct ext2_inode inode;
-    int rc = ext2_read_inode(ino, &inode);
-    if (rc != EXT2_ERR_OK) return rc;
-    if ((inode.mode & EXT2_S_IFMT) != EXT2_S_IFDIR) return EXT2_ERR_NOT_DIR;
-    ext2_current_ino = ino;
-    ext2_cwd[0] = '/';
-    ext2_cwd[1] = 0;
-    return EXT2_ERR_OK;
 }

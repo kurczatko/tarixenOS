@@ -136,11 +136,9 @@ int ext2_stat(const char *path, struct ext2_stat *st);
 int ext2_rename(const char *old_path, const char *new_path);
 
 int ext2_list_current(void);
-int ext2_list_entries(ext2_dir_cb cb, void *ctx);
 int ext2_reset_directory(void);
 int ext2_parent_directory(void);
 int ext2_get_current_dir_name(char *buf, uint32_t size);
 uint32_t ext2_get_current_ino(void);
-int ext2_set_current_ino(uint32_t ino);
 
 #endif

@@ -10,8 +10,7 @@ TAPETA_BMP := $(BUILD_DIR)/tapeta.bmp
 TAPETA_JASNA_BMP := $(BUILD_DIR)/tapeta_jasna.bmp
 KERNEL_MAX_SECTORS := 1536
 FLOPPY_SIZE := 67108864
-EXT2_START_LBA := 2048
-EXT2_SECTORS := 123952
+FAT32_SECTORS := 125952
 KERNEL_START_LBA := 126000
 
 UEFI_BIN := $(BUILD_DIR)/uefi64.bin
@@ -182,15 +181,15 @@ $(KERNEL_BIN32): $(KERNEL_ELF32)
 
 $(OS_IMAGE): $(BOOT_BIN32) $(KERNEL_BIN32) $(TAPETA_BMP) $(TAPETA_JASNA_BMP) | $(BUILD_DIR)
 	dd if=/dev/zero of=$@ bs=$(FLOPPY_SIZE) count=1 status=none
-	dd if=/dev/zero of=$(BUILD_DIR)/ext2.img bs=512 count=$(EXT2_SECTORS) status=none
-	@if command -v mkfs.ext2 >/dev/null 2>&1; then \
-		mkfs.ext2 -F -b 1024 -I 128 -L TARIXENOS $(BUILD_DIR)/ext2.img >/dev/null; \
+	dd if=/dev/zero of=$(BUILD_DIR)/fat32.img bs=512 count=$(FAT32_SECTORS) status=none
+	@if command -v mkfs.fat >/dev/null 2>&1; then \
+		mkfs.fat -F 32 -S 512 -s 1 -R 32 -n TARIXENOS $(BUILD_DIR)/fat32.img >/dev/null; \
 	else \
-		echo "Brak mkfs.ext2 - obraz nie zostanie sformatowany jako ext2"; exit 1; \
+		echo "Brak mkfs.fat - obraz nie zostanie sformatowany jako FAT32"; exit 1; \
 	fi
+	dd if=$(BUILD_DIR)/fat32.img of=$@ conv=notrunc status=none
 	dd if=$(BOOT_BIN32) of=$@ bs=1 count=3 conv=notrunc status=none
 	dd if=$(BOOT_BIN32) of=$@ bs=1 skip=90 seek=90 count=420 conv=notrunc status=none
-	dd if=$(BOOT_BIN32) of=$@ bs=1 skip=510 seek=510 count=2 conv=notrunc status=none
 	dd if=$(BOOT_BIN32) of=$@ bs=512 skip=1 seek=8 count=4 conv=notrunc status=none
 	@kernel_size=$$(stat -c %s $(KERNEL_BIN32)); \
 	if [ $$kernel_size -gt $$(( $(KERNEL_MAX_SECTORS) * 512 )) ]; then \
@@ -198,12 +197,11 @@ $(OS_IMAGE): $(BOOT_BIN32) $(KERNEL_BIN32) $(TAPETA_BMP) $(TAPETA_JASNA_BMP) | $
 	fi
 	@for app in $(USER_APPS); do \
 		if [ -f $(BUILD_DIR)/$$app ]; then \
-			debugfs -w -R "write $(BUILD_DIR)/$$app /$$app" $(BUILD_DIR)/ext2.img >/dev/null; \
+			mcopy -i $@ $(BUILD_DIR)/$$app ::/$$app; \
 		fi; \
 	done
-	debugfs -w -R "write $(TAPETA_BMP) /TAPETA.BMP" $(BUILD_DIR)/ext2.img >/dev/null
-	debugfs -w -R "write $(TAPETA_JASNA_BMP) /TAPETAJ.BMP" $(BUILD_DIR)/ext2.img >/dev/null
-	dd if=$(BUILD_DIR)/ext2.img of=$@ bs=512 seek=$(EXT2_START_LBA) conv=notrunc status=none
+	mcopy -i $@ $(TAPETA_BMP) ::/TAPETA.BMP
+	mcopy -i $@ $(TAPETA_JASNA_BMP) ::/TAPETAJ.BMP
 	dd if=$(KERNEL_BIN32) of=$@ bs=512 seek=$(KERNEL_START_LBA) conv=notrunc status=none
 	@if [ -f $(UEFI_BIN) ]; then \
 		echo "UEFI stub gotowy (img BIOS32)"; \
