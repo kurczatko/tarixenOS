@@ -20,6 +20,7 @@
 #include <kernel/apps/malowanie.h>
 #include <kernel/core/zadania.h>
 #include <graphics/terminal.h>
+#include <graphics/ustawienia.h>
 
 /* --- uklad gornego paska i docka --- */
 #ifndef PASEK_GORNY_WYSOKOSC
@@ -62,7 +63,7 @@ extern uint32_t *obraz;
 #define DOCK_WYS     DOCK_WYSOKOSC_PX
 #define DOCK_DOL     DOCK_MARGINES_DOLNY
 #define DOCK_PROMIEN 16
-#define DOCK_APEK    10
+#define DOCK_APEK    11
 #define DOCK_ROZDZ   16
 #define DOCK_Y       DOCK_SZKLO_Y
 #define DOCK_IKONA_Y (DOCK_Y + 9)
@@ -404,6 +405,14 @@ static void ikona_terminal(int x, int y)
     rysuj_prostokat(x + 4, y + 24, 22, 4, 0x00333333);
 }
 
+static void ikona_ustawienia(int x, int y)
+{
+    ikona_cien(x + 2, y + 2, 28, 28, 6);
+    ikona_rect(x + 2, y + 2, 28, 28, 6, 0x009CA3AF, 0x004B5563);
+    ikona_kolo(x + 16, y + 16, 7, 0x00E5E7EB, 0x009CA3AF);
+    ikona_kolo(x + 16, y + 16, 3, 0x00374151, 0x001F2937);
+}
+
 /* ====================================================================
  * DOCK: wszystkie aplikacje, ktore byly w menu start (bez WYLACZ).
  * Po prawej, za separatorem, sa zminimalizowane okna.
@@ -418,12 +427,13 @@ static void (*const ikony_dock[DOCK_APEK])(int, int) = {
     ikona_malowanie,
     ikona_zadania,
     ikona_duszki,
-    ikona_terminal
+    ikona_terminal,
+    ikona_ustawienia
 };
 
 static const char *const nazwy_dock[DOCK_APEK] = {
     "NOTATNIK", "KONTA", "PLIKI", "WWW", "KALKULATOR",
-    "GRA", "MALOWANIE", "ZADANIA", "DUSZKI", "TERMINAL"
+    "GRA", "MALOWANIE", "ZADANIA", "DUSZKI", "TERMINAL", "USTAWIENIA"
 };
 
 static char male_na_duze(char c)
@@ -966,6 +976,7 @@ static void dock_uruchom(int indeks)
     case 7: zadania_otworz(); break;
     case 8: duszki(); break;
     case 9: terminal_otworz(); break;
+    case 10: ustawienia_otworz(); break;
     }
 }
 

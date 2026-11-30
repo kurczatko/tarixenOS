@@ -2,6 +2,40 @@ VBE_INFO_BUFFER     equ 0x9400
 VBE_CONTROLLER_BUFFER equ 0x9000
 VBE_HANDOFF_BUFFER  equ 0x0500
 
+; Liczba presetow w preset_table (musi byc zgodna z ustawienia.c)
+PRESET_COUNT        equ 8
+
+    mov word [selected_vbe_mode], 0
+    mov word [target_w], 1920
+    mov word [target_h], 1080
+
+    ; --- wybrana rozdzielczosc zapisana w CMOS przez aplikacje USTAWIENIA ---
+    ; 0x7D = magic 0xA5, 0x7E = numer presetu, 0x7F = ~numer presetu
+    mov al, 0x7D
+    out 0x70, al
+    in al, 0x71
+    cmp al, 0xA5
+    jne cmos_preset_done
+    mov al, 0x7E
+    out 0x70, al
+    in al, 0x71
+    mov bl, al
+    mov al, 0x7F
+    out 0x70, al
+    in al, 0x71
+    not al
+    cmp al, bl
+    jne cmos_preset_done
+    cmp bl, PRESET_COUNT
+    jae cmos_preset_done
+    xor bh, bh
+    shl bx, 2
+    mov ax, [preset_table + bx]
+    mov [target_w], ax
+    mov ax, [preset_table + bx + 2]
+    mov [target_h], ax
+cmos_preset_done:
+
     mov dword [VBE_CONTROLLER_BUFFER], 0x32454256
     mov word [VBE_CONTROLLER_BUFFER + 4], 0
     mov ax, 0x4F00
@@ -35,9 +69,23 @@ video_mode_depth_ok2:
     jne video_mode_next
     cmp dword [VBE_INFO_BUFFER + 0x28], 0
     je video_mode_next
-    cmp word [VBE_INFO_BUFFER + 0x12], 1920
+
+    ; kernel obsluguje tylko rozdzielczosci od 640x480 do 1920x1080
+    mov ax, [VBE_INFO_BUFFER + 0x12]
+    mov dx, [VBE_INFO_BUFFER + 0x14]
+    cmp ax, 640
+    jb video_mode_next
+    cmp ax, 1920
+    ja video_mode_next
+    cmp dx, 480
+    jb video_mode_next
+    cmp dx, 1080
+    ja video_mode_next
+
+    ; czy to dokladnie wybrana rozdzielczosc?
+    cmp ax, [target_w]
     jne video_mode_check_fallback_store
-    cmp word [VBE_INFO_BUFFER + 0x14], 1080
+    cmp dx, [target_h]
     jne video_mode_check_fallback_store
     mov cx, [fs:si]
     mov [selected_vbe_mode], cx
@@ -120,4 +168,20 @@ video_mode_error:
 
 selected_vbe_mode:
     dw 0
+target_w:
+    dw 1920
+target_h:
+    dw 1080
+
+; szerokosc, wysokosc - kolejnosc jak w ustawienia.c
+preset_table:
+    dw 640, 480
+    dw 800, 600
+    dw 1024, 768
+    dw 1280, 720
+    dw 1280, 1024
+    dw 1366, 768
+    dw 1600, 900
+    dw 1920, 1080
+
 video_mode_ready:

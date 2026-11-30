@@ -1,0 +1,254 @@
+/*
+* prawa autorskie (C) gpl v3.0 naleza sie do mnie (radosław sitarski)
+* prosze nie kraść
+* 2026
+* kurczatkojestslodkie@gmail.com
+*/
+
+#include <stdint.h>
+#include <graphics/ustawienia.h>
+#include <graphics/okno.h>
+#include <graphics/rysowanie.h>
+#include <graphics/czcionka.h>
+
+/*
+ * Tryb VBE da sie ustawic tylko w trybie rzeczywistym (vesa.asm), wiec
+ * aplikacja zapisuje wybrany preset w pamieci CMOS i restartuje komputer.
+ *   CMOS 0x7D = 0xA5 (magic), 0x7E = numer presetu, 0x7F = ~numer presetu
+ * Kolejnosc presetow musi byc taka sama jak preset_table w vesa.asm.
+ */
+#define CMOS_IDX_MAGIC  0x7D
+#define CMOS_IDX_PRESET 0x7E
+#define CMOS_IDX_CHECK  0x7F
+#define CMOS_MAGIC      0xA5
+
+#define OKNO_USTAW_W 300
+#define OKNO_USTAW_H 340
+
+/* uklad zawartosci okna (wspolrzedne wzgledem obszaru zawartosci) */
+#define LISTA_Y     40
+#define LISTA_KROK  22
+#define LISTA_SZER  260
+#define INFO_Y      (LISTA_Y + 8 * LISTA_KROK + 6)
+#define PRZYCISK_X  0
+#define PRZYCISK_Y  (INFO_Y + 40)
+#define PRZYCISK_W  190
+#define PRZYCISK_H  28
+
+/* przesuniecie obszaru zawartosci wzgledem okna (jak w okno.c) */
+#define ZAWARTOSC_DX 8
+#define ZAWARTOSC_DY 30
+
+struct preset {
+    int w;
+    int h;
+    const char *nazwa;
+};
+
+#define LICZBA_PRESETOW 8
+static const struct preset presety[LICZBA_PRESETOW] = {
+    {  640,  480, "640 x 480"   },
+    {  800,  600, "800 x 600"   },
+    { 1024,  768, "1024 x 768"  },
+    { 1280,  720, "1280 x 720"  },
+    { 1280, 1024, "1280 x 1024" },
+    { 1366,  768, "1366 x 768"  },
+    { 1600,  900, "1600 x 900"  },
+    { 1920, 1080, "1920 x 1080" }
+};
+
+static struct okno okno_ust;
+static int wybrany;       /* preset zaznaczony w oknie */
+static int aktualny = -1; /* preset odpowiadajacy biezacej rozdzielczosci (-1 = nietypowa) */
+
+/* ---------------- port I/O ---------------- */
+static inline void ust_outb(uint16_t port, uint8_t v)
+{
+    __asm__ volatile("outb %0, %1" : : "a"(v), "Nd"(port));
+}
+
+static inline uint8_t ust_inb(uint16_t port)
+{
+    uint8_t v;
+    __asm__ volatile("inb %1, %0" : "=a"(v) : "Nd"(port));
+    return v;
+}
+
+static uint32_t ust_przerwania_wylacz(void)
+{
+    uint32_t f;
+    __asm__ volatile("pushf; pop %0; cli" : "=r"(f) : : "memory");
+    return f;
+}
+
+static void ust_przerwania_przywroc(uint32_t f)
+{
+    if (f & 0x200) __asm__ volatile("sti" : : : "memory");
+}
+
+static uint8_t ust_cmos_czytaj(uint8_t idx)
+{
+    uint32_t f = ust_przerwania_wylacz();
+    ust_outb(0x70, idx);
+    uint8_t v = ust_inb(0x71);
+    ust_przerwania_przywroc(f);
+    return v;
+}
+
+static void ust_cmos_pisz(uint8_t idx, uint8_t v)
+{
+    ust_outb(0x70, idx);
+    ust_outb(0x71, v);
+}
+
+/* ---------------- logika ---------------- */
+static int ust_preset_z_cmos(void)
+{
+    if (ust_cmos_czytaj(CMOS_IDX_MAGIC) != CMOS_MAGIC) return -1;
+    uint8_t p = ust_cmos_czytaj(CMOS_IDX_PRESET);
+    uint8_t c = ust_cmos_czytaj(CMOS_IDX_CHECK);
+    if ((uint8_t)~c != p || p >= LICZBA_PRESETOW) return -1;
+    return p;
+}
+
+static int ust_znajdz_preset(int w, int h)
+{
+    for (int i = 0; i < LICZBA_PRESETOW; i++)
+        if (presety[i].w == w && presety[i].h == h) return i;
+    return -1;
+}
+
+static void ust_restart(void)
+{
+    struct {
+        uint16_t limit;
+        uint32_t base;
+    } __attribute__((packed)) pusta_idt = {0, 0};
+
+    ust_przerwania_wylacz();
+    for (int i = 0; i < 100000; i++) {
+        if (!(ust_inb(0x64) & 2)) break;
+    }
+    ust_outb(0x64, 0xFE);                 /* reset przez kontroler klawiatury */
+    for (volatile int i = 0; i < 1000000; i++) { }
+    __asm__ volatile("lidt %0; int3" : : "m"(pusta_idt));   /* awaryjnie: triple fault */
+    for (;;) __asm__ volatile("hlt");
+}
+
+static void ust_zastosuj(void)
+{
+    if (wybrany < 0 || wybrany >= LICZBA_PRESETOW) return;
+    if (wybrany == aktualny) return;      /* nic do zmiany */
+    uint32_t f = ust_przerwania_wylacz();
+    ust_cmos_pisz(CMOS_IDX_MAGIC, CMOS_MAGIC);
+    ust_cmos_pisz(CMOS_IDX_PRESET, (uint8_t)wybrany);
+    ust_cmos_pisz(CMOS_IDX_CHECK, (uint8_t)~wybrany);
+    ust_przerwania_przywroc(f);
+    ust_restart();
+}
+
+/* ---------------- rysowanie ---------------- */
+static int ust_liczba_do_tekstu(char *buf, int pos, int v)
+{
+    char tmp[12];
+    int t = 0;
+    if (v <= 0) {
+        buf[pos++] = '0';
+        return pos;
+    }
+    while (v > 0) {
+        tmp[t++] = (char)('0' + v % 10);
+        v /= 10;
+    }
+    while (t > 0) buf[pos++] = tmp[--t];
+    return pos;
+}
+
+static void ust_rysuj(int x, int y, int w, int h)
+{
+    (void)w;
+    (void)h;
+    char buf[48];
+    int pos = 0;
+    const char *pref = "Aktualna: ";
+
+    rysuj_tekst_chicago(x, y, "ROZDZIELCZOSC EKRANU", 0x00000000);
+
+    while (pref[pos]) { buf[pos] = pref[pos]; pos++; }
+    pos = ust_liczba_do_tekstu(buf, pos, EKRAN_SZEROKOSC);
+    buf[pos++] = ' ';
+    buf[pos++] = 'x';
+    buf[pos++] = ' ';
+    pos = ust_liczba_do_tekstu(buf, pos, EKRAN_WYSOKOSC);
+    buf[pos] = 0;
+    rysuj_tekst_chicago(x, y + 16, buf, 0x00334155);
+
+    for (int i = 0; i < LICZBA_PRESETOW; i++) {
+        int ry = y + LISTA_Y + i * LISTA_KROK;
+        if (i == wybrany)
+            rysuj_prostokat_polprzezroczysty(x - 2, ry - 3, LISTA_SZER, LISTA_KROK - 2, 0x003B82F6, 50);
+        wypelnij_okrag(x + 8, ry + 5, 6, 0x00334155);
+        wypelnij_okrag(x + 8, ry + 5, 5, 0x00FFFFFF);
+        if (i == wybrany) wypelnij_okrag(x + 8, ry + 5, 3, 0x003B82F6);
+        rysuj_tekst_chicago(x + 24, ry, presety[i].nazwa, 0x00000000);
+        if (i == aktualny)
+            rysuj_tekst_chicago(x + 24 + 12 * 8, ry, "(aktualna)", 0x00334155);
+    }
+
+    rysuj_tekst_chicago(x, y + INFO_Y, "Zmiana wymaga restartu systemu.", 0x00000000);
+    rysuj_tekst_chicago(x, y + INFO_Y + 14, "Gdy tryb nie jest obslugiwany,", 0x00334155);
+    rysuj_tekst_chicago(x, y + INFO_Y + 26, "system wybierze inny.", 0x00334155);
+
+    uint32_t kolor = (wybrany == aktualny) ? 0x009CA3AF : 0x003B82F6;
+    rysuj_prostokat(x + PRZYCISK_X, y + PRZYCISK_Y + 8, PRZYCISK_W, PRZYCISK_H, kolor);
+    rysuj_tekst_chicago(x + PRZYCISK_X + 23, y + PRZYCISK_Y + 8 + 10, "ZASTOSUJ I RESTART", 0x00FFFFFF);
+}
+
+static void ust_klik(int x, int y)
+{
+    int cx = x - ZAWARTOSC_DX;
+    int cy = y - ZAWARTOSC_DY;
+
+    if (cx >= 0 && cx < LISTA_SZER) {
+        for (int i = 0; i < LICZBA_PRESETOW; i++) {
+            int ry = LISTA_Y + i * LISTA_KROK;
+            if (cy >= ry - 3 && cy < ry - 3 + LISTA_KROK - 2) {
+                if (wybrany != i) {
+                    wybrany = i;
+                    okno_narysuj(&okno_ust);
+                }
+                return;
+            }
+        }
+    }
+    if (cx >= PRZYCISK_X && cx < PRZYCISK_X + PRZYCISK_W &&
+        cy >= PRZYCISK_Y + 8 && cy < PRZYCISK_Y + 8 + PRZYCISK_H) {
+        ust_zastosuj();
+    }
+}
+
+void ustawienia_otworz(void)
+{
+    if (okno_ust.otwarte) {
+        if (okno_ust.zminimalizowane) {
+            okno_przywroc(&okno_ust);
+        } else {
+            okno_ustaw_aktywne(&okno_ust);
+            okno_odrysuj_wszystkie();
+        }
+        return;
+    }
+
+    aktualny = ust_znajdz_preset(EKRAN_SZEROKOSC, EKRAN_WYSOKOSC);
+    wybrany = aktualny;
+    if (wybrany < 0) {
+        wybrany = ust_preset_z_cmos();
+        if (wybrany < 0) wybrany = LICZBA_PRESETOW - 1;
+    }
+
+    int x = (EKRAN_SZEROKOSC - OKNO_USTAW_W) / 2;
+    int y = (EKRAN_WYSOKOSC - OKNO_USTAW_H) / 2;
+    if (x < 0) x = 0;
+    okno_stworz(&okno_ust, x, y, OKNO_USTAW_W, OKNO_USTAW_H, "USTAWIENIA", ust_rysuj);
+    okno_ustaw_obsluge_klikniecia(&okno_ust, ust_klik);
+}

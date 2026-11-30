@@ -16,6 +16,13 @@
 #include <graphics/menu_start.h>
 #include <graphics/hal_gfx.h>
 
+/* Biezaca rozdzielczosc ekranu. EKRAN_SZEROKOSC / EKRAN_WYSOKOSC (rysowanie.h)
+ * odwoluja sie do tych zmiennych. Wartosci ustawia rysowanie_init() na podstawie
+ * trybu VBE wybranego przez vesa.asm. Bufory statyczne maja rozmiar maksymalny
+ * (EKRAN_MAKS_*), wiec uklad pamieci tapet i okien sie nie zmienia. */
+int ekran_szerokosc = EKRAN_SZEROKOSC;
+int ekran_wysokosc = EKRAN_WYSOKOSC;
+
 /* --- uklad gornego paska i docka (musi byc zgodny z menu_start.c i okno.c) --- */
 #ifndef PASEK_GORNY_WYSOKOSC
 #define PASEK_GORNY_WYSOKOSC 24
@@ -23,7 +30,7 @@
 #define DOCK_WYSOKOSC_PX    60
 #define DOCK_MARGINES_DOLNY 10
 #define DOCK_MAG_GORA       28
-#define DOCK_PAS_Y          (EKRAN_WYSOKOSC - DOCK_MARGINES_DOLNY - DOCK_WYSOKOSC_PX - DOCK_MAG_GORA)
+#define DOCK_PAS_Y          (ekran_wysokosc - DOCK_MARGINES_DOLNY - DOCK_WYSOKOSC_PX - DOCK_MAG_GORA)
 #define DOCK_SZKLO_Y        (DOCK_PAS_Y + DOCK_MAG_GORA)
 #define OKNA_DOL_MAKS       (DOCK_SZKLO_Y - 6)
 extern void menu_start_rysuj_dock(void);
@@ -102,6 +109,7 @@ static void narysuj_kursor_bitmapa(int x, int y);
 
 uint32_t *obraz = (uint32_t *)0x00400000;
 #define TAPETA_BITMAPA_ADRES 0x02000000u
+/* rozmiar maksymalny: uklad pamieci nie zalezy od biezacej rozdzielczosci */
 #define TAPETA_BITMAPA_BAJTY (EKRAN_SZEROKOSC * EKRAN_WYSOKOSC * 4u)
 #define PLIK_TAPETA_CIEMNA "TAPETA.BMP"
 #define PLIK_TAPETA_JASNA  "TAPETAJ.BMP"
@@ -343,7 +351,7 @@ static void kopiuj_pamiec(volatile uint8_t *dst, const uint32_t *src, uint32_t b
 static int framebuffer_ma_szybki_format(void)
 {
     return framebuffer_bytes_per_pixel == 4 &&
-           framebuffer_pitch == EKRAN_SZEROKOSC * 4 &&
+           framebuffer_pitch == (uint32_t)EKRAN_SZEROKOSC * 4 &&
            red_mask_size == 8 && red_field_position == 16 &&
            green_mask_size == 8 && green_field_position == 8 &&
            blue_mask_size == 8 && blue_field_position == 0;
@@ -402,7 +410,7 @@ void odswiez_widok(void)
         return;
     }
     if (framebuffer_ma_szybki_format()) {
-        kopiuj_pamiec(pamiec_graficzna, obraz, EKRAN_SZEROKOSC * EKRAN_WYSOKOSC * 4);
+        kopiuj_pamiec(pamiec_graficzna, obraz, (uint32_t)EKRAN_SZEROKOSC * EKRAN_WYSOKOSC * 4);
     } else {
         for (int y = 0; y < EKRAN_WYSOKOSC; y++) {
             uint32_t offset = (uint32_t)y * EKRAN_SZEROKOSC;
@@ -776,7 +784,7 @@ void wypelnij_ekran(uint32_t kolor)
     if (hal_gfx_mial_sterownik()) {
         hal_gfx_fillrect(0, 0, EKRAN_SZEROKOSC, EKRAN_WYSOKOSC, kolor);
     } else {
-        for (uint32_t i = 0; i < EKRAN_SZEROKOSC * EKRAN_WYSOKOSC; i++) obraz[i] = kolor_tapety;
+        for (uint32_t i = 0; i < (uint32_t)EKRAN_SZEROKOSC * (uint32_t)EKRAN_WYSOKOSC; i++) obraz[i] = kolor_tapety;
     }
     narysuj_pasek_zadan();
     narysuj_napis_systemowy();
@@ -1038,7 +1046,7 @@ static void ekran_logi_ladowania(void)
     int lx = 0;
     int ly = 0;
 
-    for (uint32_t i = 0; i < (uint32_t)EKRAN_SZEROKOSC * EKRAN_WYSOKOSC; i++) obraz[i] = 0x00000000;
+    for (uint32_t i = 0; i < (uint32_t)EKRAN_SZEROKOSC * (uint32_t)EKRAN_WYSOKOSC; i++) obraz[i] = 0x00000000;
 
     rysuj_tekst_chicago(lx, ly, "tarixenOS - ladowanie systemu", KOLOR_TEKST_BIALY); ly += 16;
     rysuj_tekst_chicago(lx, ly, "  tryb graficzny VESA... OK", KOLOR_TEKST_BIALY); ly += 12;
@@ -1080,6 +1088,15 @@ void rysowanie_init(void)
 #pragma GCC diagnostic ignored "-Warray-bounds"
         uint8_t wersja_vbe = *(volatile uint8_t *)0x05FF;
         uint16_t liniowy_pitch = 0;
+
+        /* rzeczywista rozdzielczosc trybu ustawionego przez vesa.asm */
+        uint32_t szer = (uint32_t)vbe_read8(mode_info, 0x12) | ((uint32_t)vbe_read8(mode_info, 0x13) << 8);
+        uint32_t wys = (uint32_t)vbe_read8(mode_info, 0x14) | ((uint32_t)vbe_read8(mode_info, 0x15) << 8);
+        if (szer >= 640 && szer <= EKRAN_SZEROKOSC && wys >= 480 && wys <= EKRAN_WYSOKOSC) {
+            ekran_szerokosc = (int)szer;
+            ekran_wysokosc = (int)wys;
+        }
+
         pamiec_graficzna = (volatile uint8_t *)lfb_address;
         framebuffer_pitch = (uint16_t)(vbe_read8(mode_info, 0x10) | (vbe_read8(mode_info, 0x11) << 8));
         framebuffer_bytes_per_pixel = (vbe_read8(mode_info, 0x19) + 7) / 8;
