@@ -20,8 +20,8 @@
  * odwoluja sie do tych zmiennych. Wartosci ustawia rysowanie_init() na podstawie
  * trybu VBE wybranego przez vesa.asm. Bufory statyczne maja rozmiar maksymalny
  * (EKRAN_MAKS_*), wiec uklad pamieci tapet i okien sie nie zmienia. */
-int ekran_szerokosc = EKRAN_SZEROKOSC;
-int ekran_wysokosc = EKRAN_WYSOKOSC;
+int ekran_szerokosc = EKRAN_MAKS_SZEROKOSC;
+int ekran_wysokosc = EKRAN_MAKS_WYSOKOSC;
 
 /* --- uklad gornego paska i docka (musi byc zgodny z menu_start.c i okno.c) --- */
 #ifndef PASEK_GORNY_WYSOKOSC
@@ -70,7 +70,7 @@ static inline uint8_t vbe_read8(volatile uint8_t *base, uint32_t off)
 }
 
 static volatile uint8_t *pamiec_graficzna = (volatile uint8_t *)0xFD000000;
-static uint32_t framebuffer_pitch = EKRAN_SZEROKOSC * 4;
+static uint32_t framebuffer_pitch = EKRAN_MAKS_SZEROKOSC * 4;
 static uint8_t framebuffer_bytes_per_pixel = 4;
 static uint8_t red_mask_size = 8;
 static uint8_t red_field_position = 16;
@@ -110,7 +110,7 @@ static void narysuj_kursor_bitmapa(int x, int y);
 uint32_t *obraz = (uint32_t *)0x00400000;
 #define TAPETA_BITMAPA_ADRES 0x02000000u
 /* rozmiar maksymalny: uklad pamieci nie zalezy od biezacej rozdzielczosci */
-#define TAPETA_BITMAPA_BAJTY (EKRAN_SZEROKOSC * EKRAN_WYSOKOSC * 4u)
+#define TAPETA_BITMAPA_BAJTY (EKRAN_MAKS_SZEROKOSC * EKRAN_MAKS_WYSOKOSC * 4u)
 #define PLIK_TAPETA_CIEMNA "TAPETA.BMP"
 #define PLIK_TAPETA_JASNA  "TAPETAJ.BMP"
 #define PLIK_TAPETA_CFG    "TAPETA.CFG"
@@ -190,7 +190,7 @@ static void narysuj_tlo_poziome(int y0, int y1)
 static const int gauss_kernel[9] = {1, 4, 9, 14, 16, 14, 9, 4, 1};
 #define GAUSS_SUM 72
 #define SZKLO_MAX_H 80
-static uint32_t szklo_temp[(SZKLO_MAX_H + 8) * EKRAN_SZEROKOSC];
+static uint32_t szklo_temp[(SZKLO_MAX_H + 8) * EKRAN_MAKS_SZEROKOSC];
 
 static uint32_t szklo_zrodlo(int x, int y, int z_obrazu)
 {
@@ -701,7 +701,7 @@ void narysuj_pasek_zadan(void)
 
 static const int gauss_kernel_5[5] = {1, 4, 6, 4, 1};
 #define GAUSS_SUM_5 16
-static uint32_t blur_row_temp[EKRAN_SZEROKOSC];
+static uint32_t blur_row_temp[EKRAN_MAKS_SZEROKOSC];
 
 void rozmyj_prostokat(int x, int y, int szerokosc, int wysokosc)
 {
@@ -1092,7 +1092,7 @@ void rysowanie_init(void)
         /* rzeczywista rozdzielczosc trybu ustawionego przez vesa.asm */
         uint32_t szer = (uint32_t)vbe_read8(mode_info, 0x12) | ((uint32_t)vbe_read8(mode_info, 0x13) << 8);
         uint32_t wys = (uint32_t)vbe_read8(mode_info, 0x14) | ((uint32_t)vbe_read8(mode_info, 0x15) << 8);
-        if (szer >= 640 && szer <= EKRAN_SZEROKOSC && wys >= 480 && wys <= EKRAN_WYSOKOSC) {
+        if (szer >= 640 && szer <= EKRAN_MAKS_SZEROKOSC && wys >= 480 && wys <= EKRAN_MAKS_WYSOKOSC) {
             ekran_szerokosc = (int)szer;
             ekran_wysokosc = (int)wys;
         }
