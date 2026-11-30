@@ -6,6 +6,7 @@
 */
 
 #include <fs/system_plikow.h>
+#include <fs/ext2.h>
 #include <include/printf/kprint.h>
 #include <drivers/storage/floppy.h>
 #include <drivers/storage/plyty.h>
@@ -604,11 +605,14 @@ static int mount_fs(void)
 
 void init_fs(void)
 {
-    if (!mount_fs()) kprint("Blad: brak systemu FAT32\n");
+    ext2_init();
+    if (ext2_mount() != EXT2_ERR_OK) kprint("Blad: brak systemu ext2\n");
 }
 
 void fs_set_device_floppy(int use_floppy)
 {
+    ext2_set_device_floppy(use_floppy);
+    if (ext2_mount() == EXT2_ERR_OK) return;
     fs_sync();
     fs_use_floppy = (uint8_t)(use_floppy ? 1 : 0);
     mount_fs();
@@ -673,6 +677,7 @@ void write_sector(uint32_t sector, const char *buffer)
 
 int create_file(const char *name, uint32_t size)
 {
+    if (ext2_is_mounted()) return ext2_create_file(name, size);
     char sector[SECTOR_SIZE];
     uint32_t sector_number, first = 0;
     struct fat32_entry *entry;
@@ -707,6 +712,14 @@ int create_file(const char *name, uint32_t size)
 
 int read_file(const char *name, char *buffer, uint32_t size)
 {
+    if (ext2_is_mounted()) {
+        if (size == 0) {
+            struct ext2_stat st;
+            if (ext2_stat(name, &st) != EXT2_ERR_OK || st.is_directory) return -1;
+            return (int)st.size;
+        }
+        return ext2_read_file(name, buffer, size);
+    }
     if (fs_use_cdrom) {
         unsigned long long odczytano = 0;
         if (!plyty_read_file(name, buffer, size, &odczytano)) return -1;
@@ -747,6 +760,7 @@ int read_file(const char *name, char *buffer, uint32_t size)
 
 int write_file(const char *name, const char *data, uint32_t size)
 {
+    if (ext2_is_mounted()) return ext2_write_file(name, data, size);
     char directory_sector[SECTOR_SIZE];
     char tail_sector[SECTOR_SIZE];
     uint32_t sector_number, cluster, first, done = 0;
@@ -805,6 +819,7 @@ int write_file(const char *name, const char *data, uint32_t size)
 
 int create_dir(const char *name)
 {
+    if (ext2_is_mounted()) return ext2_create_dir(name);
     char sector[SECTOR_SIZE], buf[SECTOR_SIZE];
     uint32_t sector_number, cluster;
     struct fat32_entry *entry;
@@ -845,6 +860,12 @@ int create_dir(const char *name)
 
 int delete_file(const char *name)
 {
+    if (ext2_is_mounted()) {
+        struct ext2_stat st;
+        if (ext2_stat(name, &st) == EXT2_ERR_OK && st.is_directory)
+            return ext2_delete_dir(name);
+        return ext2_delete_file(name);
+    }
     char sector[SECTOR_SIZE];
     uint32_t sector_number;
     if (fs_use_cdrom || !FS_READY()) return -1;
@@ -862,6 +883,27 @@ int delete_file(const char *name)
 /* Wypisanie zawartosci biezacego katalogu (albo plyty CD). */
 int fs_list_current(struct fs_entry_info *entries, int capacity)
 {
+    if (ext2_is_mounted()) {
+        struct ext2_list_ctx { struct fs_entry_info *entries; int cap; int count; } ctx;
+        int ext2_list_cb(uint32_t ino, uint8_t type, const char *name, void *opaque) {
+            (void)ino;
+            struct ext2_list_ctx *c = (struct ext2_list_ctx *)opaque;
+            if (name[0] == '.' && (name[1] == 0 || (name[1] == '.' && name[2] == 0))) return 0;
+            if (c->count >= c->cap) return 1;
+            uint32_t i = 0;
+            while (name[i] && i < sizeof(c->entries[c->count].name) - 1) {
+                c->entries[c->count].name[i] = name[i]; i++;
+            }
+            c->entries[c->count].name[i] = 0;
+            c->entries[c->count].is_directory = type == EXT2_FT_DIR;
+            c->count++;
+            return 0;
+        }
+        if (!entries || capacity <= 0) return 0;
+        ctx.entries = entries; ctx.cap = capacity; ctx.count = 0;
+        if (ext2_list_entries(ext2_list_cb, &ctx) != EXT2_ERR_OK) return -1;
+        return ctx.count;
+    }
     if (fs_use_cdrom) {
         struct plyty_wpis pentries[24];
         unsigned int liczba = 0;
@@ -896,6 +938,7 @@ int fs_list_current(struct fs_entry_info *entries, int capacity)
 
 int ls(const char *dir)
 {
+    if (ext2_is_mounted()) return ext2_ls(dir ? dir : "");
     if (fs_use_cdrom) {
         struct fs_entry_info list[24];
         int n = fs_list_current(list, 24);
@@ -926,6 +969,7 @@ int ls(const char *dir)
 
 int cd(const char *dir)
 {
+    if (ext2_is_mounted()) return ext2_cd(dir);
     if (fs_use_cdrom) return 0;
     char sector[SECTOR_SIZE];
     uint32_t sector_number;
@@ -954,22 +998,26 @@ int cd(const char *dir)
 
 void fs_reset_directory(void)
 {
+    if (ext2_is_mounted()) { ext2_reset_directory(); return; }
     current_dir = bpb.root_cluster;
     directory_depth = 0;
 }
 
 int fs_parent_directory(void)
 {
+    if (ext2_is_mounted()) return ext2_parent_directory();
     return cd("..");
 }
 
 uint32_t fs_get_current_dir(void)
 {
+    if (ext2_is_mounted()) return ext2_get_current_ino();
     return current_dir;
 }
 
 void fs_set_current_dir(uint32_t dir)
 {
+    if (ext2_is_mounted()) { ext2_set_current_ino(dir); return; }
     current_dir = dir;
     directory_depth = 0;
 }
@@ -1024,6 +1072,7 @@ static int name_of_child(uint32_t parent, uint32_t child, char *out)
 
 void fs_get_current_dir_name(char *buf)
 {
+    if (ext2_is_mounted()) { ext2_get_current_dir_name(buf, 128); return; }
     uint32_t chain[17], pos = 0;
     buf[0] = '/';
     buf[1] = 0;
@@ -1055,6 +1104,22 @@ void fs_get_current_dir_name(char *buf)
  * Blad odczytu katalogu tez daje -1 (nie zgadujemy, ze miejsce jest wolne). */
 int fs_wolna_nazwa_numerowana(const char *ext, char out[13])
 {
+    if (ext2_is_mounted()) {
+        if (!ext || !ext[0] || !out) return -1;
+        for (uint32_t n = 1; n <= 9999; n++) {
+            char digits[8]; uint32_t d = 0, v = n, p = 0;
+            do { digits[d++] = (char)('0' + v % 10); v /= 10; } while (v);
+            while (d) out[p++] = digits[--d];
+            out[p++] = '.';
+            for (uint32_t i = 0; ext[i] && i < 3 && p < 12; i++) out[p++] = ext[i];
+            out[p] = 0;
+            struct ext2_stat st;
+            int rc = ext2_stat(out, &st);
+            if (rc == EXT2_ERR_NOT_FOUND) return (int)n;
+            if (rc != EXT2_ERR_OK) return -1;
+        }
+        return -1;
+    }
     char sector[SECTOR_SIZE];
     uint32_t sector_number;
     struct fat32_entry *e;
