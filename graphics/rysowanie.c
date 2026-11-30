@@ -827,21 +827,30 @@ int tapeta_czy_jasna(void)
  * Obraz lezy na poczatku bufora (lewy gorny rog), wiec przesuwamy wiersze
  * od dolu do gory. Kopiowanie wiersza od konca bezpiecznie nadpisuje
  * tylko juz przetworzone dane. Obszar poza obrazem wypelniamy czernia. */
-static void tapeta_wycentruj(int ow, int oh)
+static void tapeta_rozciagnij(int ow, int oh)
 {
-    int ox = (EKRAN_SZEROKOSC - ow) / 2;
-    int oy = (EKRAN_WYSOKOSC - oh) / 2;
-    if (ow == EKRAN_SZEROKOSC && oh == EKRAN_WYSOKOSC) return;
+    int target_w = EKRAN_SZEROKOSC;
+    int target_h = EKRAN_WYSOKOSC;
+    if (ow <= 0 || oh <= 0) return;
+    if (ow == target_w && oh == target_h) return;
 
-    for (int y = oh - 1; y >= 0; y--) {
-        uint32_t *src = tapeta_bitmapa + (uint32_t)y * (uint32_t)ow;
-        uint32_t *dst = tapeta_bitmapa + (uint32_t)(oy + y) * EKRAN_SZEROKOSC + (uint32_t)ox;
-        for (int x = ow - 1; x >= 0; x--) dst[x] = src[x];
+    uint32_t *src_buf = (uint32_t *)tapeta_file_buf;
+    uint32_t total_src_pixels = (uint32_t)ow * (uint32_t)oh;
+    if (total_src_pixels * 4 > TAPETA_BMP_BUF_MAX) return;
+
+    for (uint32_t i = 0; i < total_src_pixels; i++) {
+        src_buf[i] = tapeta_bitmapa[i];
     }
-    for (int y = 0; y < EKRAN_WYSOKOSC; y++) {
-        for (int x = 0; x < EKRAN_SZEROKOSC; x++) {
-            if (y < oy || y >= oy + oh || x < ox || x >= ox + ow)
-                tapeta_bitmapa[(uint32_t)y * EKRAN_SZEROKOSC + (uint32_t)x] = 0x00000000;
+
+    for (int y = 0; y < target_h; y++) {
+        int sy = (y * oh) / target_h;
+        if (sy >= oh) sy = oh - 1;
+        uint32_t *src_row = src_buf + (uint32_t)sy * (uint32_t)ow;
+        uint32_t *dst_row = tapeta_bitmapa + (uint32_t)y * (uint32_t)target_w;
+        for (int x = 0; x < target_w; x++) {
+            int sx = (x * ow) / target_w;
+            if (sx >= ow) sx = ow - 1;
+            dst_row[x] = src_row[sx];
         }
     }
 }
@@ -862,7 +871,7 @@ static int tapeta_zaladuj_plik(const char *filename)
         tapeta_gradientowa = 1;
         return 0;
     }
-    tapeta_wycentruj(ow, oh);
+    tapeta_rozciagnij(ow, oh);
     tapeta_bitmapa_wczytana = 1;
     tapeta_gradientowa = 0;
     return 1;
