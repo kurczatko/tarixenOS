@@ -191,9 +191,6 @@ static uint32_t tapeta_piksel(int x, int y)
     if (x >= EKRAN_SZEROKOSC) x = EKRAN_SZEROKOSC - 1;
     if (y < 0) y = 0;
     if (y >= EKRAN_WYSOKOSC) y = EKRAN_WYSOKOSC - 1;
-    if (tryb_klasyczny) {
-        return KOLOR_PULPIT_95;
-    }
     if (tapeta_bitmapa_wczytana) {
         return tapeta_bitmapa[(uint32_t)y * EKRAN_SZEROKOSC + (uint32_t)x];
     }
@@ -540,9 +537,7 @@ void odtworz_fragment_tla_bufor(int x, int y, int szerokosc, int wysokosc)
         uint32_t offset = (uint32_t)py * EKRAN_SZEROKOSC + (uint32_t)x;
         if (py < PASEK_GORNY_WYSOKOSC) continue;
         for (int px = 0; px < szerokosc; px++) {
-            if (tryb_klasyczny) {
-                obraz[offset + px] = KOLOR_PULPIT_95;
-            } else if (tapeta_bitmapa_wczytana) {
+            if (tapeta_bitmapa_wczytana) {
                 obraz[offset + px] = tapeta_bitmapa[offset + px];
             } else {
                 obraz[offset + px] = tapeta_gradientowa ? kolor_tla_dla_x(x + px) : kolor_tapety;
