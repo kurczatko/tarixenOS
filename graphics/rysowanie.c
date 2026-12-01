@@ -36,6 +36,11 @@ int ekran_wysokosc = EKRAN_MAKS_WYSOKOSC;
 extern void menu_start_rysuj_dock(void);
 extern void okno_odrysuj_dolny_pas(void);
 
+/* PULPIT: ikony pulpitu sa czescia sceny (tapeta -> ikony -> okna -> dock),
+ * wiec rysujemy je zawsze tuz po odtworzeniu tapety. Funkcja z pulpit.c
+ * przycina rysowanie do podanego prostokata. */
+extern void pulp_rysuj_ikony_w_obszarze(int x, int y, int w, int h);
+
 #define CURSOR_W 12
 #define CURSOR_H 18
 #define KOLOR_TLA 0x0098C74C
@@ -182,6 +187,8 @@ static void narysuj_tlo_poziome(int y0, int y1)
         for (int x = 0; x < EKRAN_SZEROKOSC; x++)
             obraz[offset + x] = tapeta_piksel(x, y);
     }
+    /* PULPIT: ikony leza nad tapeta */
+    if (y1 > y0) pulp_rysuj_ikony_w_obszarze(0, y0, EKRAN_SZEROKOSC, y1 - y0);
 }
 
 /* ====================================================================
@@ -421,7 +428,9 @@ void odswiez_widok(void)
     narysuj_kursor_bitmapa(kursor_x, kursor_y);
 }
 
-/* Przywraca tapete w prostokacie (bez gornego paska - rysuje go narysuj_pasek_zadan). */
+/* Przywraca tapete w prostokacie (bez gornego paska - rysuje go narysuj_pasek_zadan).
+ * PULPIT: po tapecie rysuje ikony pulpitu (przyciete do tego prostokata), dzieki
+ * czemu okna, ktore potem ida na wierzch, zawsze leza nad ikonami. */
 void odtworz_fragment_tla_bufor(int x, int y, int szerokosc, int wysokosc)
 {
     if (x < 0) {
@@ -447,6 +456,8 @@ void odtworz_fragment_tla_bufor(int x, int y, int szerokosc, int wysokosc)
             }
         }
     }
+
+    pulp_rysuj_ikony_w_obszarze(x, y, szerokosc, wysokosc);
 
     if (x < NAPIS_X + NAPIS_SZEROKOSC && x + szerokosc > NAPIS_X &&
         y < NAPIS_Y + NAPIS_WYSOKOSC && y + wysokosc > NAPIS_Y) {
@@ -786,6 +797,9 @@ void wypelnij_ekran(uint32_t kolor)
     } else {
         for (uint32_t i = 0; i < (uint32_t)EKRAN_SZEROKOSC * (uint32_t)EKRAN_WYSOKOSC; i++) obraz[i] = kolor_tapety;
     }
+    /* PULPIT: ikony leza nad jednolitym tlem */
+    pulp_rysuj_ikony_w_obszarze(0, PASEK_GORNY_WYSOKOSC, EKRAN_SZEROKOSC,
+                                EKRAN_WYSOKOSC - PASEK_GORNY_WYSOKOSC);
     narysuj_pasek_zadan();
     narysuj_napis_systemowy();
     odswiez_widok();

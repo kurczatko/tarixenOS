@@ -13,32 +13,87 @@
 #include <drivers/input/keyboard.h>
 #include <kernel/apps/notatnik.h>
 #include <kernel/loader/loader.h>
+#include <kernel/sys/zegar.h>
+#include <graphics/eksplorator_plikow.h>
 
 extern void zainstaluj_pakiet_tsi(const char *nazwa_pliku);
+extern uint32_t *obraz;
+extern int menu_start_czy_w_docku(int x, int y);
 
-#define PULPIT_ICON_W 64
-#define PULPIT_ICON_H 80
-#define PULPIT_MAX_ICONI 32
+/* wywolywane z rysowanie.c przy kazdym odtwarzaniu tla */
+void pulp_rysuj_ikony_w_obszarze(int x, int y, int w, int h);
+
+/* dodatkowe API (np. dla klawiatury) */
+void pulp_zaznacz_wszystko(void);
+void pulp_odznacz_wszystko(void);
+int pulp_liczba_zaznaczonych(void);
+void pulp_otworz_zaznaczona(void);
+
+/* --- uklad gornego paska i docka (musi byc zgodny z okno.c / menu_start.c) --- */
+#ifndef PASEK_GORNY_WYSOKOSC
+#define PASEK_GORNY_WYSOKOSC 24
+#endif
+#define DOCK_WYSOKOSC_PX    60
+#define DOCK_MARGINES_DOLNY 10
+#define DOCK_MAG_GORA       28
+#define DOCK_PAS_Y          (EKRAN_WYSOKOSC - DOCK_MARGINES_DOLNY - DOCK_WYSOKOSC_PX - DOCK_MAG_GORA)
+
+/* --- siatka pulpitu --- */
+#define PULPIT_MAX_ICONI   32
+#define PULPIT_MAX_WPISY   64
+#define KOM_W              96       /* szerokosc komorki siatki */
+#define KOM_H              84       /* wysokosc komorki siatki */
+#define SIATKA_X0          12
+#define SIATKA_Y0          (PASEK_GORNY_WYSOKOSC + 8)
+#define SIATKA_MAX_KOL     24
+#define SIATKA_MAX_WIER    16
+#define IKONA_ROZM         48
+#define PROG_PRZECIAGANIA  4
 
 #define PLIK_UKLAD "UKLAD.CFG"
 
+#define KOLOR_BIALY 0x00FFFFFF
+#define KOLOR_CZARNY 0x00000000
+
+enum {
+    TYP_FOLDER = 0,
+    TYP_PROGRAM,
+    TYP_PACZKA,
+    TYP_OBRAZ,
+    TYP_TEKST,
+    TYP_INNY
+};
+
+enum {
+    T_BRAK = 0,
+    T_IKONA_CZEKA,     /* wcisnieto na ikonie, jeszcze nie ruszono */
+    T_PRZECIAGANIE,    /* przeciaganie zaznaczonych ikon */
+    T_PUSTE_CZEKA,     /* wcisnieto na pustym pulpicie */
+    T_RAMKA            /* rysowanie ramki zaznaczenia */
+};
+
 struct pulp_ikona {
     char nazwa[13];
+    char etykieta[12];
+    char ext[6];
+    uint8_t typ;
     uint8_t jest_folder;
     uint8_t jest_program;
     uint8_t ikona_ma_dane;
-    uint32_t ikona_dane[32][32];
-    int x;
+    uint8_t zaznaczona;
+    uint8_t przeciagana;
+    int etykieta_dl;
+    int x;              /* lewy gorny rog komorki (podczas przeciagania: pozycja swobodna) */
     int y;
+    int px0;            /* pozycja startowa przeciagania */
+    int py0;
+    int cel_x;          /* komorka docelowa podczas przeciagania */
+    int cel_y;
+    uint32_t ikona_dane[32][32];
 };
 
 static struct pulp_ikona ikony[PULPIT_MAX_ICONI];
 static int liczba_ikon;
-
-static int przeciąganie_ikona = -1;
-static int przeciąganie_offset_x;
-static int przeciąganie_offset_y;
-static int przeciąganie_ruch;
 
 struct saved_pos {
     char nazwa[13];
@@ -48,6 +103,46 @@ struct saved_pos {
 };
 static struct saved_pos saved[PULPIT_MAX_ICONI];
 static int saved_count;
+
+static struct fs_entry_info lista_fs[PULPIT_MAX_WPISY];
+static uint32_t ostatni_podpis;
+static int ostatnie_wpisy;
+
+/* stan interakcji myszy */
+static int tryb = T_BRAK;
+static int press_x;
+static int press_y;
+static int press_ikona = -1;
+static int ostatni_klik_ikona = -1;
+static int ostatni_klik_czas;
+
+static int ramka_aktywna;
+static int ramka_x;
+static int ramka_y;
+static int ramka_w;
+static int ramka_h;
+
+static uint8_t pulp_trzeba_odswiezyc = 0;
+
+/* ====================================================================
+ * Male narzedzia
+ * ==================================================================== */
+static int pulp_abs(int a)
+{
+    return a < 0 ? -a : a;
+}
+
+static int dlugosc(const char *s)
+{
+    int n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
+static char wielka(char c)
+{
+    return (c >= 'a' && c <= 'z') ? (char)(c - 'a' + 'A') : c;
+}
 
 static int nazwy_rowne(const char *a, const char *b)
 {
@@ -61,17 +156,11 @@ static int nazwy_rowne(const char *a, const char *b)
 
 static int nazwa_konczy_sie_na(const char *nazwa, const char *suffix)
 {
-    int n = 0;
-    while (nazwa[n]) n++;
-    int s = 0;
-    while (suffix[s]) s++;
+    int n = dlugosc(nazwa);
+    int s = dlugosc(suffix);
     if (n < s) return 0;
     for (int i = 0; i < s; i++) {
-        char a = nazwa[n - s + i];
-        char b = suffix[i];
-        if (a >= 'a' && a <= 'z') a -= 'a' - 'A';
-        if (b >= 'a' && b <= 'z') b -= 'a' - 'A';
-        if (a != b) return 0;
+        if (wielka(nazwa[n - s + i]) != wielka(suffix[i])) return 0;
     }
     return 1;
 }
@@ -88,108 +177,736 @@ static int parsuj_uint(char **p)
 
 static void zapisz_uint(char *buf, int *pos, int v)
 {
-    if (v == 0) {
+    if (v <= 0) {
         buf[(*pos)++] = '0';
         return;
     }
-    char tmp[8];
+    char tmp[12];
     int t = 0;
-    while (v > 0) {
+    while (v > 0 && t < 11) {
         tmp[t++] = (char)('0' + v % 10);
         v /= 10;
     }
     while (t > 0) buf[(*pos)++] = tmp[--t];
 }
 
-static void pulp_laduj_ikony(void)
+static int pierw_int(int n)
 {
-    static struct fs_entry_info lista[PULPIT_MAX_ICONI];
-    uint32_t stary_dir = fs_get_current_dir();
-    fs_reset_directory();
-    if (cd("pulpit") != 0) {
-        create_dir("pulpit");
-        cd("pulpit");
-    }
-    liczba_ikon = fs_list_current(lista, PULPIT_MAX_ICONI);
-
-    ikony_wczytaj_uklad();
-
-    int kolumna = 0;
-    int wiersz = 0;
-    for (int i = 0; i < liczba_ikon; i++) {
-        for (int j = 0; j < 13; j++) ikony[i].nazwa[j] = lista[i].name[j];
-        ikony[i].nazwa[12] = 0;
-        ikony[i].jest_folder = lista[i].is_directory;
-        ikony[i].jest_program = 0;
-        ikony[i].ikona_ma_dane = 0;
-        for (int j = 0; j < 32; j++) {
-            for (int k = 0; k < 32; k++) {
-                ikony[i].ikona_dane[j][k] = 0;
-            }
-        }
-        if (!ikony[i].jest_folder) {
-            int len = 0;
-            while (ikony[i].nazwa[len]) len++;
-            if (len > 4 &&
-                ikony[i].nazwa[len - 4] == '.' &&
-                ikony[i].nazwa[len - 3] == 'E' &&
-                ikony[i].nazwa[len - 2] == 'L' &&
-                ikony[i].nazwa[len - 1] == 'F') {
-                ikony[i].jest_program = 1;
-            }
-        }
-        char ikona_plik[64];
-        int n = 0;
-        while (ikony[i].nazwa[n] && n < 60) {
-            ikona_plik[n] = ikony[i].nazwa[n];
-            n++;
-        }
-        ikona_plik[n++] = '.';
-        ikona_plik[n++] = 'I';
-        ikona_plik[n++] = 'C';
-        ikona_plik[n] = 0;
-        char ikona_buf[4096];
-        int ikona_rozmiar = read_file(ikona_plik, ikona_buf, sizeof(ikona_buf));
-        if (ikona_rozmiar > 0 && ikona_rozmiar <= (int)sizeof(ikona_buf)) {
-            int px = 0, py = 0;
-            for (int b = 0; b + 3 < ikona_rozmiar && py < 32; b += 4) {
-                uint32_t kolor = *(uint32_t *)(ikona_buf + b);
-                ikony[i].ikona_dane[py][px] = kolor;
-                px++;
-                if (px >= 32) {
-                    px = 0;
-                    py++;
-                }
-            }
-            ikony[i].ikona_ma_dane = 1;
-        }
-        ikony[i].x = 20 + kolumna * PULPIT_ICON_W;
-        ikony[i].y = 20 + wiersz * PULPIT_ICON_H;
-        kolumna++;
-        if (kolumna >= 14) {
-            kolumna = 0;
-            wiersz++;
-        }
-        for (int s = 0; s < saved_count; s++) {
-            if (nazwy_rowne(ikony[i].nazwa, saved[s].nazwa)) {
-                ikony[i].x = saved[s].x;
-                ikony[i].y = saved[s].y;
-                break;
-            }
-        }
-    }
-    fs_set_current_dir(stary_dir);
+    int r = 0;
+    if (n <= 0) return 0;
+    while ((r + 1) * (r + 1) <= n) r++;
+    return r;
 }
 
+static uint32_t mieszaj_kolor(uint32_t a, uint32_t b, int t, int m)
+{
+    if (m <= 0) return a;
+    if (t < 0) t = 0;
+    if (t > m) t = m;
+    int r = ((int)((a >> 16) & 255) * (m - t) + (int)((b >> 16) & 255) * t) / m;
+    int g = ((int)((a >> 8) & 255) * (m - t) + (int)((b >> 8) & 255) * t) / m;
+    int bl = ((int)(a & 255) * (m - t) + (int)(b & 255) * t) / m;
+    return ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)bl;
+}
+
+static uint32_t jasniej(uint32_t c, int d)
+{
+    int r = (int)((c >> 16) & 255) + d;
+    int g = (int)((c >> 8) & 255) + d;
+    int b = (int)(c & 255) + d;
+    if (r < 0) r = 0;
+    if (r > 255) r = 255;
+    if (g < 0) g = 0;
+    if (g > 255) g = 255;
+    if (b < 0) b = 0;
+    if (b > 255) b = 255;
+    return ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+}
+
+static int czas_sekundy(void)
+{
+    static int ostatni;
+    char c[9];
+    if (zegar_pobierz(c)) {
+        ostatni = ((c[0] - '0') * 10 + (c[1] - '0')) * 3600 +
+                  ((c[3] - '0') * 10 + (c[4] - '0')) * 60 +
+                  (c[6] - '0') * 10 + (c[7] - '0');
+    }
+    return ostatni;
+}
+
+/* ====================================================================
+ * Siatka
+ * ==================================================================== */
+static int dol_pulpitu(void)
+{
+    return DOCK_PAS_Y - 4;
+}
+
+static int siatka_kol(void)
+{
+    int n = (EKRAN_SZEROKOSC - 2 * SIATKA_X0) / KOM_W;
+    if (n < 1) n = 1;
+    if (n > SIATKA_MAX_KOL) n = SIATKA_MAX_KOL;
+    return n;
+}
+
+static int siatka_wier(void)
+{
+    int n = (dol_pulpitu() - SIATKA_Y0) / KOM_H;
+    if (n < 1) n = 1;
+    if (n > SIATKA_MAX_WIER) n = SIATKA_MAX_WIER;
+    return n;
+}
+
+static int kol_z_x(int x)
+{
+    int k = x - SIATKA_X0 + KOM_W / 2;
+    int n = siatka_kol();
+    if (k < 0) k = 0;
+    else k /= KOM_W;
+    if (k >= n) k = n - 1;
+    return k;
+}
+
+static int wier_z_y(int y)
+{
+    int w = y - SIATKA_Y0 + KOM_H / 2;
+    int n = siatka_wier();
+    if (w < 0) w = 0;
+    else w /= KOM_H;
+    if (w >= n) w = n - 1;
+    return w;
+}
+
+static int x_z_kol(int k)
+{
+    return SIATKA_X0 + k * KOM_W;
+}
+
+static int y_z_wier(int w)
+{
+    return SIATKA_Y0 + w * KOM_H;
+}
+
+/* ====================================================================
+ * Typy plikow i etykiety
+ * ==================================================================== */
+static int ext_jest(const struct pulp_ikona *ik, const char *e)
+{
+    return nazwy_rowne(ik->ext, e);
+}
+
+static void ustal_typ(struct pulp_ikona *ik)
+{
+    int dot = -1;
+    int e = 0;
+    for (int i = 0; ik->nazwa[i]; i++)
+        if (ik->nazwa[i] == '.') dot = i;
+    if (dot >= 0) {
+        for (int j = dot + 1; ik->nazwa[j] && e < 5; j++)
+            ik->ext[e++] = wielka(ik->nazwa[j]);
+    }
+    ik->ext[e] = 0;
+
+    if (ik->jest_folder) ik->typ = TYP_FOLDER;
+    else if (ext_jest(ik, "ELF")) ik->typ = TYP_PROGRAM;
+    else if (ext_jest(ik, "TSI")) ik->typ = TYP_PACZKA;
+    else if (ext_jest(ik, "BMP") || ext_jest(ik, "PNG") || ext_jest(ik, "JPG") ||
+             ext_jest(ik, "JPEG") || ext_jest(ik, "GIF")) ik->typ = TYP_OBRAZ;
+    else if (ext_jest(ik, "TXT") || ext_jest(ik, "MD") || ext_jest(ik, "C") ||
+             ext_jest(ik, "H") || ext_jest(ik, "CFG") || ext_jest(ik, "LOG") ||
+             ext_jest(ik, "INI") || ext_jest(ik, "ASM")) ik->typ = TYP_TEKST;
+    else ik->typ = TYP_INNY;
+    ik->jest_program = ik->typ == TYP_PROGRAM;
+}
+
+/* etykieta: bez .ELF, max 10 znakow (dluzsze skracane do 8 + "..") */
+static void ustal_etykiete(struct pulp_ikona *ik)
+{
+    int len = dlugosc(ik->nazwa);
+    int i = 0;
+    if (ik->typ == TYP_PROGRAM && len > 4) len -= 4;
+    if (len > 10) {
+        for (; i < 8; i++) ik->etykieta[i] = ik->nazwa[i];
+        ik->etykieta[i++] = '.';
+        ik->etykieta[i++] = '.';
+    } else {
+        for (; i < len; i++) ik->etykieta[i] = ik->nazwa[i];
+    }
+    ik->etykieta[i] = 0;
+    ik->etykieta_dl = i;
+}
+
+/* ====================================================================
+ * Okna (tylko odczyt - potrzebne do rysowania "pod oknami")
+ * ==================================================================== */
+static int okno_widoczne(const struct okno *o)
+{
+    return o && o->otwarte && !o->zminimalizowane;
+}
+
+static int punkt_w_oknie(int x, int y)
+{
+    for (int i = 0; i < okno_liczba_okien(); i++) {
+        struct okno *o = okno_pobierz_okno(i);
+        if (!okno_widoczne(o)) continue;
+        if (x >= o->x && x < o->x + o->szerokosc && y >= o->y && y < o->y + o->wysokosc)
+            return 1;
+    }
+    return 0;
+}
+
+static int rect_dotyka_okien(int x, int y, int w, int h)
+{
+    for (int i = 0; i < okno_liczba_okien(); i++) {
+        struct okno *o = okno_pobierz_okno(i);
+        if (!okno_widoczne(o)) continue;
+        if (x < o->x + o->szerokosc && x + w > o->x && y < o->y + o->wysokosc && y + h > o->y)
+            return 1;
+    }
+    return 0;
+}
+
+/* ====================================================================
+ * Przycinanie i prymitywy rysujace bezposrednio do bufora "obraz".
+ * Wszystko rysowane tu jest przyciete do prostokata odswiezanego przez
+ * odtworz_fragment_tla_bufor, wiec nic nie wycieka na okna ani na paski.
+ * ==================================================================== */
+static int kx1, ky1, kx2, ky2;
+
+static void klip_pulp(int x, int y, int w, int h)
+{
+    kx1 = x;
+    ky1 = y;
+    kx2 = x + w;
+    ky2 = y + h;
+    if (kx1 < 0) kx1 = 0;
+    if (ky1 < PASEK_GORNY_WYSOKOSC) ky1 = PASEK_GORNY_WYSOKOSC;
+    if (kx2 > EKRAN_SZEROKOSC) kx2 = EKRAN_SZEROKOSC;
+    if (ky2 > EKRAN_WYSOKOSC) ky2 = EKRAN_WYSOKOSC;
+}
+
+static int klip_przecina(int x, int y, int w, int h)
+{
+    return x < kx2 && x + w > kx1 && y < ky2 && y + h > ky1;
+}
+
+static inline void p_put(int x, int y, uint32_t c)
+{
+    if (x >= kx1 && x < kx2 && y >= ky1 && y < ky2)
+        obraz[(uint32_t)y * EKRAN_SZEROKOSC + (uint32_t)x] = c;
+}
+
+static inline void p_mieszaj(int x, int y, uint32_t c, uint32_t a)
+{
+    if (x < kx1 || x >= kx2 || y < ky1 || y >= ky2) return;
+    uint32_t idx = (uint32_t)y * EKRAN_SZEROKOSC + (uint32_t)x;
+    uint32_t d = obraz[idx];
+    uint32_t r = (((d >> 16) & 255) * (255 - a) + ((c >> 16) & 255) * a) / 255;
+    uint32_t g = (((d >> 8) & 255) * (255 - a) + ((c >> 8) & 255) * a) / 255;
+    uint32_t b = ((d & 255) * (255 - a) + (c & 255) * a) / 255;
+    obraz[idx] = (r << 16) | (g << 8) | b;
+}
+
+static void p_punkt(int x, int y, uint32_t c, int a)
+{
+    if (a >= 255) p_put(x, y, c);
+    else if (a > 0) p_mieszaj(x, y, c, (uint32_t)a);
+}
+
+static void p_hlinia(int x, int y, int w, uint32_t c, int a)
+{
+    if (y < ky1 || y >= ky2) return;
+    int x2 = x + w;
+    if (x < kx1) x = kx1;
+    if (x2 > kx2) x2 = kx2;
+    for (; x < x2; x++) p_punkt(x, y, c, a);
+}
+
+static void p_prost(int x, int y, int w, int h, uint32_t c, int a)
+{
+    for (int i = 0; i < h; i++) p_hlinia(x, y + i, w, c, a);
+}
+
+/* ile pikseli odciac z wiersza i prostokata h x ? o rogach r */
+static int wciecie_rogu(int i, int h, int r)
+{
+    int k;
+    int dy2;
+    int s;
+    if (r <= 0) return 0;
+    if (i < r) k = r - i;
+    else if (i >= h - r) k = i - (h - r) + 1;
+    else return 0;
+    dy2 = 2 * k - 1;
+    s = pierw_int(4 * r * r - dy2 * dy2);
+    return r - (s + 1) / 2;
+}
+
+static int ins_tmp[132];
+
+/* zaokraglony prostokat: gradient c1->c2, alfa, opcjonalny obrys i blysk */
+static void p_rr(int x, int y, int w, int h, int r, uint32_t c1, uint32_t c2, int alfa,
+                 uint32_t ob, int ob_alfa, int blysk)
+{
+    if (w <= 0 || h <= 0 || h > 128) return;
+    if (!klip_przecina(x, y, w, h)) return;
+    if (r > w / 2) r = w / 2;
+    if (r > h / 2) r = h / 2;
+    for (int i = 0; i < h; i++) ins_tmp[i] = wciecie_rogu(i, h, r);
+    for (int i = 0; i < h; i++) {
+        if (y + i < ky1 || y + i >= ky2) continue;
+        int in = ins_tmp[i];
+        uint32_t c = mieszaj_kolor(c1, c2, i, h - 1);
+        int lm = in + 1;
+        if (i > 0 && ins_tmp[i - 1] > lm) lm = ins_tmp[i - 1];
+        if (i < h - 1 && ins_tmp[i + 1] > lm) lm = ins_tmp[i + 1];
+        for (int j = in; j < w - in; j++) {
+            uint32_t p = c;
+            int a = alfa;
+            if (ob_alfa > 0 && (i == 0 || i == h - 1 || j < lm || j >= w - lm)) {
+                p = ob;
+                a = ob_alfa;
+            } else if (blysk > 0 && i == 1) {
+                p = jasniej(c, blysk);
+            }
+            p_punkt(x + j, y + i, p, a);
+        }
+    }
+}
+
+/* miekki cien pod ksztaltem */
+static void p_cien(int x, int y, int w, int h, int r)
+{
+    for (int g = 2; g >= 0; g--)
+        p_rr(x + 1 - g, y + 2 - g, w + 2 * g, h + 2 * g, r + g, KOLOR_CZARNY, KOLOR_CZARNY, 16, 0, 0, 0);
+}
+
+static void p_kolo(int cx, int cy, int r, uint32_t jasny, uint32_t ciemny)
+{
+    int hx = cx - r / 3;
+    int hy = cy - r / 3;
+    int md2 = 9 * r * r / 4;
+    if (md2 < 1) md2 = 1;
+    if (!klip_przecina(cx - r, cy - r, 2 * r + 1, 2 * r + 1)) return;
+    for (int dy = -r; dy <= r; dy++) {
+        for (int dx = -r; dx <= r; dx++) {
+            int d2 = dx * dx + dy * dy;
+            if (d2 > r * r) continue;
+            int ex = cx + dx - hx;
+            int ey = cy + dy - hy;
+            uint32_t c = mieszaj_kolor(jasny, ciemny, ex * ex + ey * ey, md2);
+            if (r > 1 && d2 > (r - 1) * (r - 1)) c = jasniej(c, -45);
+            p_put(cx + dx, cy + dy, c);
+        }
+    }
+}
+
+/* trojkat z wierzcholkiem u gory, przyciety do [xl, xr) */
+static void p_gora(int ax, int ay, int by, int hw, int xl, int xr, uint32_t c1, uint32_t c2)
+{
+    int hgt = by - ay;
+    if (hgt <= 0) return;
+    for (int i = 0; i <= hgt; i++) {
+        int half = hw * i / hgt;
+        int x1 = ax - half;
+        int x2 = ax + half + 1;
+        if (x1 < xl) x1 = xl;
+        if (x2 > xr) x2 = xr;
+        if (x2 > x1) p_hlinia(x1, ay + i, x2 - x1, mieszaj_kolor(c1, c2, i, hgt), 255);
+    }
+}
+
+/* trojkat "play" skierowany w prawo */
+static void p_play(int x, int y, int w, int h, uint32_t c)
+{
+    for (int i = 0; i < w; i++) {
+        int half = (h / 2) * (w - i) / w;
+        for (int j = -half; j <= half; j++) p_put(x + i, y + h / 2 + j, c);
+    }
+}
+
+static uint32_t tekst_zapas[128 * 16];
+
+/* tekst przyciety do aktualnego prostokata (font rysuje bez przycinania,
+ * wiec zapamietujemy piksele i przywracamy te lezace poza klipem) */
+static void tekst_klip(int x, int y, const char *t, uint32_t kolor)
+{
+    int len = dlugosc(t);
+    int bx = x - 2;
+    int by = y - 2;
+    int bw = len * 8 + 4;
+    int bh = 14;
+    if (len <= 0 || bw > 128) return;
+    if (!klip_przecina(bx, by, bw, bh)) return;
+    if (bx >= kx1 && by >= ky1 && bx + bw <= kx2 && by + bh <= ky2) {
+        rysuj_tekst_chicago(x, y, t, kolor);
+        return;
+    }
+    int sx1 = bx < 0 ? 0 : bx;
+    int sy1 = by < 0 ? 0 : by;
+    int sx2 = bx + bw > EKRAN_SZEROKOSC ? EKRAN_SZEROKOSC : bx + bw;
+    int sy2 = by + bh > EKRAN_WYSOKOSC ? EKRAN_WYSOKOSC : by + bh;
+    if (sx2 <= sx1 || sy2 <= sy1) return;
+    for (int yy = sy1; yy < sy2; yy++)
+        for (int xx = sx1; xx < sx2; xx++)
+            tekst_zapas[(yy - sy1) * 128 + (xx - sx1)] = obraz[(uint32_t)yy * EKRAN_SZEROKOSC + (uint32_t)xx];
+    rysuj_tekst_chicago(x, y, t, kolor);
+    for (int yy = sy1; yy < sy2; yy++)
+        for (int xx = sx1; xx < sx2; xx++)
+            if (xx < kx1 || xx >= kx2 || yy < ky1 || yy >= ky2)
+                obraz[(uint32_t)yy * EKRAN_SZEROKOSC + (uint32_t)xx] = tekst_zapas[(yy - sy1) * 128 + (xx - sx1)];
+}
+
+/* ====================================================================
+ * Ikony (48 x 48, rysowane proceduralnie)
+ * ==================================================================== */
+static void ik_folder(int ox, int oy)
+{
+    p_cien(ox + 2, oy + 9, 44, 34, 4);
+    p_rr(ox + 3, oy + 7, 21, 11, 3, 0x00F0B93F, 0x00C98A1A, 255, 0x009A6410, 255, 0);
+    p_rr(ox + 2, oy + 12, 44, 30, 4, 0x00E9AE33, 0x00B87612, 255, 0x00875A0E, 255, 0);
+    p_rr(ox + 7, oy + 14, 34, 20, 1, 0x00FFFFFF, 0x00DDE3EE, 255, 0x00A9B3C6, 255, 0);
+    p_hlinia(ox + 11, oy + 19, 26, 0x00A9B6CE, 255);
+    p_hlinia(ox + 11, oy + 23, 18, 0x00A9B6CE, 255);
+    p_rr(ox + 1, oy + 20, 46, 23, 4, 0x00FFDB78, 0x00F29E1E, 255, 0x00B8720F, 255, 60);
+}
+
+static void ik_program(int ox, int oy)
+{
+    p_cien(ox + 3, oy + 3, 42, 42, 10);
+    p_rr(ox + 3, oy + 3, 42, 42, 10, 0x007CB8FF, 0x001B46A8, 255, 0x0012307A, 255, 70);
+    p_rr(ox + 9, oy + 11, 30, 26, 3, 0x00FFFFFF, 0x00DCE5F5, 255, 0x00334E8C, 255, 0);
+    p_rr(ox + 9, oy + 11, 30, 7, 3, 0x00A9C3F0, 0x006F93D8, 255, 0x00334E8C, 255, 0);
+    p_prost(ox + 12, oy + 13, 3, 3, 0x00FF5F57, 255);
+    p_prost(ox + 17, oy + 13, 3, 3, 0x00FEBC2E, 255);
+    p_prost(ox + 22, oy + 13, 3, 3, 0x0028C840, 255);
+    p_play(ox + 19, oy + 21, 11, 13, 0x002563EB);
+}
+
+/* wspolna kartka z zagietym rogiem; zwraca lewa krawedz kartki */
+static void ik_kartka(int ox, int oy)
+{
+    int x0 = ox + 8;
+    int y0 = oy + 3;
+    int w = 32;
+    int h = 42;
+    int c = 10;
+    uint32_t kr = 0x008A94A8;
+    p_cien(x0, y0, w, h, 2);
+    for (int i = 0; i < h; i++) {
+        int wr = i < c ? w - (c - i) : w;
+        p_hlinia(x0, y0 + i, wr, mieszaj_kolor(0x00FFFFFF, 0x00E1E6F0, i, h - 1), 255);
+        p_put(x0, y0 + i, kr);
+        p_put(x0 + wr - 1, y0 + i, kr);
+    }
+    p_hlinia(x0, y0, w - c, kr, 255);
+    p_hlinia(x0, y0 + h - 1, w, kr, 255);
+    for (int i = 0; i < c; i++) {
+        int xs = x0 + w - c;
+        p_hlinia(xs, y0 + i, i + 1, 0x00D3DAE8, 255);
+        p_put(xs, y0 + i, kr);
+    }
+    p_hlinia(x0 + w - c, y0 + c - 1, c, kr, 255);
+}
+
+static void ik_linie(int ox, int oy, int ile)
+{
+    static const int sz[6] = {20, 20, 16, 20, 20, 10};
+    for (int k = 0; k < ile && k < 6; k++)
+        p_hlinia(ox + 13, oy + 19 + k * 4, sz[k], 0x00A9B6CE, 255);
+}
+
+static void ik_tekst(int ox, int oy)
+{
+    ik_kartka(ox, oy);
+    ik_linie(ox, oy, 6);
+}
+
+static void ik_inny(const struct pulp_ikona *ik, int ox, int oy)
+{
+    static const uint32_t pal[6] = {0x003B82F6, 0x0010B981, 0x00F59E0B, 0x00EF4444, 0x008B5CF6, 0x0014B8A6};
+    ik_kartka(ox, oy);
+    if (!ik->ext[0]) {
+        ik_linie(ox, oy, 6);
+        return;
+    }
+    ik_linie(ox, oy, 2);
+    int suma = 0;
+    char txt[4];
+    int n = 0;
+    for (int i = 0; ik->ext[i]; i++) {
+        suma += (int)ik->ext[i];
+        if (n < 3) txt[n++] = ik->ext[i];
+    }
+    txt[n] = 0;
+    uint32_t c = pal[suma % 6];
+    p_rr(ox + 11, oy + 26, 26, 13, 3, jasniej(c, 35), jasniej(c, -35), 255, jasniej(c, -80), 255, 40);
+    tekst_klip(ox + 24 - n * 4, oy + 29, txt, KOLOR_BIALY);
+}
+
+static void ik_obraz(int ox, int oy)
+{
+    p_cien(ox + 3, oy + 8, 42, 32, 3);
+    p_rr(ox + 3, oy + 7, 42, 33, 3, 0x00FFFFFF, 0x00E6EAF2, 255, 0x008A94A8, 255, 0);
+    for (int i = 0; i < 27; i++)
+        p_hlinia(ox + 6, oy + 10 + i, 36, mieszaj_kolor(0x007DBBFF, 0x00DFF0FF, i, 26), 255);
+    p_kolo(ox + 34, oy + 17, 4, 0x00FFF6B0, 0x00FFC52E);
+    p_gora(ox + 17, oy + 20, oy + 36, 15, ox + 6, ox + 42, 0x006BC46A, 0x002F8F3C);
+    p_gora(ox + 31, oy + 25, oy + 36, 11, ox + 6, ox + 42, 0x004FB35B, 0x001F7A33);
+}
+
+static void ik_paczka(int ox, int oy)
+{
+    p_cien(ox + 4, oy + 12, 40, 32, 3);
+    p_rr(ox + 6, oy + 20, 36, 24, 2, 0x00E8BE86, 0x00B9803C, 255, 0x0080511F, 255, 40);
+    p_rr(ox + 4, oy + 12, 40, 10, 2, 0x00F0CC96, 0x00C99352, 255, 0x0080511F, 255, 50);
+    p_prost(ox + 21, oy + 13, 6, 30, 0x00F2DD9A, 255);
+    p_prost(ox + 21, oy + 13, 1, 30, 0x00D4BC72, 255);
+    p_prost(ox + 26, oy + 13, 1, 30, 0x00D4BC72, 255);
+    p_rr(ox + 9, oy + 27, 9, 7, 1, 0x00FFFFFF, 0x00E3E8F1, 255, 0x00A9B3C6, 255, 0);
+    p_kolo(ox + 38, oy + 36, 7, 0x0070E27B, 0x001E9B30);
+    p_prost(ox + 37, oy + 31, 2, 5, KOLOR_BIALY, 255);
+    for (int r = 0; r < 4; r++) p_hlinia(ox + 34 + r, oy + 36 + r, 8 - 2 * r, KOLOR_BIALY, 255);
+}
+
+/* wlasna ikona z pliku .IC: 32 x 32, 0x00FF00FF = przezroczysty */
+static void ik_wlasna(const struct pulp_ikona *ik, int ox, int oy)
+{
+    int bx = ox + 8;
+    int by = oy + 8;
+    p_rr(bx + 3, by + 31, 26, 4, 2, KOLOR_CZARNY, KOLOR_CZARNY, 26, 0, 0, 0);
+    for (int py = 0; py < 32; py++) {
+        for (int px = 0; px < 32; px++) {
+            uint32_t c = ik->ikona_dane[py][px] & 0x00FFFFFF;
+            if (c == 0x00FF00FF) continue;
+            p_put(bx + px, by + py, c);
+        }
+    }
+}
+
+static int w_ikonie(const struct pulp_ikona *ik, int x, int y)
+{
+    return x >= ik->x + 4 && x < ik->x + KOM_W - 4 &&
+           y >= ik->y + 2 && y < ik->y + KOM_H - 8;
+}
+
+static void rysuj_ikone_pulp(const struct pulp_ikona *ik)
+{
+    int x = ik->x;
+    int y = ik->y;
+    if (!klip_przecina(x - 2, y - 2, KOM_W + 4, KOM_H + 4)) return;
+    int ox = x + (KOM_W - IKONA_ROZM) / 2;
+    int oy = y + 4;
+
+    if (ik->zaznaczona)
+        p_rr(x + 2, y + 1, KOM_W - 4, KOM_H - 8, 9, 0x003B82F6, 0x002563EB, 70, 0x00A5C8FF, 150, 0);
+
+    if (ik->ikona_ma_dane) {
+        ik_wlasna(ik, ox, oy);
+    } else {
+        switch (ik->typ) {
+        case TYP_FOLDER:  ik_folder(ox, oy); break;
+        case TYP_PROGRAM: ik_program(ox, oy); break;
+        case TYP_PACZKA:  ik_paczka(ox, oy); break;
+        case TYP_OBRAZ:   ik_obraz(ox, oy); break;
+        case TYP_TEKST:   ik_tekst(ox, oy); break;
+        default:          ik_inny(ik, ox, oy); break;
+        }
+    }
+
+    int lw = ik->etykieta_dl * 8;
+    int lx = x + (KOM_W - lw) / 2;
+    int ly = y + 58;
+    if (ik->zaznaczona) {
+        p_rr(lx - 5, ly - 3, lw + 10, 14, 5, 0x003B82F6, 0x002563EB, 255, 0x001D4ED8, 255, 0);
+        tekst_klip(lx, ly, ik->etykieta, KOLOR_BIALY);
+    } else {
+        tekst_klip(lx + 1, ly + 1, ik->etykieta, KOLOR_CZARNY);
+        tekst_klip(lx, ly, ik->etykieta, KOLOR_BIALY);
+    }
+}
+
+static void rysuj_ramke_zaznaczenia(void)
+{
+    if (!ramka_aktywna || !klip_przecina(ramka_x, ramka_y, ramka_w, ramka_h)) return;
+    p_prost(ramka_x, ramka_y, ramka_w, ramka_h, 0x003B82F6, 60);
+    p_hlinia(ramka_x, ramka_y, ramka_w, 0x0060A5FA, 220);
+    p_hlinia(ramka_x, ramka_y + ramka_h - 1, ramka_w, 0x0060A5FA, 220);
+    p_prost(ramka_x, ramka_y, 1, ramka_h, 0x0060A5FA, 220);
+    p_prost(ramka_x + ramka_w - 1, ramka_y, 1, ramka_h, 0x0060A5FA, 220);
+}
+
+/* Hak wywolywany z rysowanie.c (odtworz_fragment_tla_bufor): ikony sa czescia
+ * sceny, wiec zawsze leza nad tapeta, a pod oknami i dockiem. */
+void pulp_rysuj_ikony_w_obszarze(int x, int y, int w, int h)
+{
+    if (w <= 0 || h <= 0) return;
+    if (liczba_ikon <= 0 && !ramka_aktywna) return;
+    klip_pulp(x, y, w, h);
+    if (kx2 <= kx1 || ky2 <= ky1) return;
+
+    if (tryb == T_PRZECIAGANIE) {
+        for (int i = 0; i < liczba_ikon; i++) {
+            if (!ikony[i].przeciagana) continue;
+            p_rr(ikony[i].cel_x + 2, ikony[i].cel_y + 1, KOM_W - 4, KOM_H - 8, 9,
+                 KOLOR_BIALY, KOLOR_BIALY, 40, KOLOR_BIALY, 120, 0);
+        }
+    }
+    for (int i = 0; i < liczba_ikon; i++)
+        if (!ikony[i].przeciagana) rysuj_ikone_pulp(&ikony[i]);
+    for (int i = 0; i < liczba_ikon; i++)
+        if (ikony[i].przeciagana) rysuj_ikone_pulp(&ikony[i]);
+    rysuj_ramke_zaznaczenia();
+}
+
+/* ====================================================================
+ * Odswiezanie fragmentow pulpitu (z pominieciem okien)
+ *
+ * Fragment pulpitu odtwarzamy tylko tam, gdzie nie ma okna - piksele okien
+ * zostaja nietkniete, wiec nie trzeba przerysowywac (i rozmywac) okien.
+ * ==================================================================== */
+struct kr {
+    int x1, y1, x2, y2;
+};
+
+static int odejmij(const struct kr *a, const struct kr *b, struct kr *out)
+{
+    int n = 0;
+    if (b->x2 <= a->x1 || b->x1 >= a->x2 || b->y2 <= a->y1 || b->y1 >= a->y2) {
+        out[0] = *a;
+        return 1;
+    }
+    int my1 = a->y1 > b->y1 ? a->y1 : b->y1;
+    int my2 = a->y2 < b->y2 ? a->y2 : b->y2;
+    if (b->y1 > a->y1) {
+        out[n].x1 = a->x1; out[n].y1 = a->y1; out[n].x2 = a->x2; out[n].y2 = b->y1; n++;
+    }
+    if (b->y2 < a->y2) {
+        out[n].x1 = a->x1; out[n].y1 = b->y2; out[n].x2 = a->x2; out[n].y2 = a->y2; n++;
+    }
+    if (b->x1 > a->x1) {
+        out[n].x1 = a->x1; out[n].y1 = my1; out[n].x2 = b->x1; out[n].y2 = my2; n++;
+    }
+    if (b->x2 < a->x2) {
+        out[n].x1 = b->x2; out[n].y1 = my1; out[n].x2 = a->x2; out[n].y2 = my2; n++;
+    }
+    return n;
+}
+
+#define POLA_MAX 128
+
+static void odswiez_pulpit_obszar(int x, int y, int w, int h)
+{
+    static struct kr a[POLA_MAX];
+    static struct kr b[POLA_MAX];
+    int x2 = x + w;
+    int y2 = y + h;
+    int na = 1;
+    if (x < 0) x = 0;
+    if (y < PASEK_GORNY_WYSOKOSC) y = PASEK_GORNY_WYSOKOSC;
+    if (x2 > EKRAN_SZEROKOSC) x2 = EKRAN_SZEROKOSC;
+    if (y2 > DOCK_PAS_Y) y2 = DOCK_PAS_Y;
+    if (x2 <= x || y2 <= y) return;
+    a[0].x1 = x; a[0].y1 = y; a[0].x2 = x2; a[0].y2 = y2;
+
+    for (int i = 0; i < okno_liczba_okien(); i++) {
+        struct okno *o = okno_pobierz_okno(i);
+        struct kr ow;
+        int nb = 0;
+        if (!okno_widoczne(o)) continue;
+        ow.x1 = o->x; ow.y1 = o->y; ow.x2 = o->x + o->szerokosc; ow.y2 = o->y + o->wysokosc;
+        for (int j = 0; j < na; j++) {
+            if (nb + 4 > POLA_MAX) {
+                b[nb++] = a[j];
+                continue;
+            }
+            nb += odejmij(&a[j], &ow, &b[nb]);
+        }
+        for (int j = 0; j < nb; j++) a[j] = b[j];
+        na = nb;
+        if (na == 0) return;
+    }
+    for (int j = 0; j < na; j++)
+        odtworz_fragment_tla(a[j].x1, a[j].y1, a[j].x2 - a[j].x1, a[j].y2 - a[j].y1);
+}
+
+/* lista prostokatow do odswiezenia (scalana, gdy jest ich za duzo) */
+#define PEND_MAX 80
+struct pr {
+    int x, y, w, h;
+};
+static struct pr pend[PEND_MAX];
+static int pend_n;
+
+static void pend_dodaj(int x, int y, int w, int h)
+{
+    if (w <= 0 || h <= 0) return;
+    if (pend_n >= PEND_MAX) {
+        struct pr *p = &pend[PEND_MAX - 1];
+        int x2 = p->x + p->w > x + w ? p->x + p->w : x + w;
+        int y2 = p->y + p->h > y + h ? p->y + p->h : y + h;
+        if (x < p->x) p->x = x;
+        if (y < p->y) p->y = y;
+        p->w = x2 - p->x;
+        p->h = y2 - p->y;
+        return;
+    }
+    pend[pend_n].x = x;
+    pend[pend_n].y = y;
+    pend[pend_n].w = w;
+    pend[pend_n].h = h;
+    pend_n++;
+}
+
+static void pend_dodaj_komorke(int x, int y)
+{
+    pend_dodaj(x - 2, y - 2, KOM_W + 4, KOM_H + 4);
+}
+
+/* zwraca 1, gdy ktorys odswiezany prostokat dotykal okna */
+static int pend_flush(void)
+{
+    int dotyka = 0;
+    if (pend_n > 6) {
+        int x1 = pend[0].x, y1 = pend[0].y;
+        int x2 = pend[0].x + pend[0].w, y2 = pend[0].y + pend[0].h;
+        for (int i = 1; i < pend_n; i++) {
+            if (pend[i].x < x1) x1 = pend[i].x;
+            if (pend[i].y < y1) y1 = pend[i].y;
+            if (pend[i].x + pend[i].w > x2) x2 = pend[i].x + pend[i].w;
+            if (pend[i].y + pend[i].h > y2) y2 = pend[i].y + pend[i].h;
+        }
+        pend[0].x = x1; pend[0].y = y1; pend[0].w = x2 - x1; pend[0].h = y2 - y1;
+        pend_n = 1;
+    }
+    for (int i = 0; i < pend_n; i++) {
+        if (rect_dotyka_okien(pend[i].x, pend[i].y, pend[i].w, pend[i].h)) dotyka = 1;
+        odswiez_pulpit_obszar(pend[i].x, pend[i].y, pend[i].w, pend[i].h);
+    }
+    pend_n = 0;
+    return dotyka;
+}
+
+static void odswiez_caly_pulpit(void)
+{
+    odswiez_pulpit_obszar(0, PASEK_GORNY_WYSOKOSC, EKRAN_SZEROKOSC,
+                          DOCK_PAS_Y - PASEK_GORNY_WYSOKOSC);
+}
+
+/* ====================================================================
+ * Uklad zapisany w UKLAD.CFG
+ * ==================================================================== */
 int ikony_wczytaj_uklad(void)
 {
     fs_reset_directory();
     char buf[1024];
     int n = read_file(PLIK_UKLAD, buf, sizeof(buf) - 1);
+    saved_count = 0;
     if (n <= 0) return 0;
     buf[n] = 0;
     char *p = buf;
-    saved_count = 0;
     while (*p && saved_count < PULPIT_MAX_ICONI) {
         while (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t') p++;
         if (!*p) break;
@@ -216,6 +933,7 @@ void ikony_zapisz_uklad(void)
     int pos = 0;
     for (int i = 0; i < liczba_ikon; i++) {
         int j = 0;
+        if (pos > 960) break;
         while (ikony[i].nazwa[j]) {
             buf[pos++] = ikony[i].nazwa[j];
             j++;
@@ -238,63 +956,311 @@ void ikony_zapisz_uklad(void)
     }
 }
 
-static void pulp_rysuj_ikone(int x, int y, const char *nazwa, uint8_t jest_folder, uint8_t jest_program, uint8_t ikona_ma_dane, uint32_t ikona_dane[32][32])
+/* ====================================================================
+ * Ladowanie ikon z katalogu "pulpit"
+ * ==================================================================== */
+static uint32_t podpis_listy(int n)
 {
-    if (ikona_ma_dane) {
-        for (int py = 0; py < 32; py++) {
-            for (int px = 0; px < 32; px++) {
-                rysuj_piksel(x + 8 + px, y + 8 + py, ikona_dane[py][px]);
+    uint32_t h = 2166136261u;
+    for (int i = 0; i < n; i++) {
+        for (int j = 0; lista_fs[i].name[j] && j < 13; j++)
+            h = (h ^ (uint32_t)(uint8_t)lista_fs[i].name[j]) * 16777619u;
+        h = (h ^ (lista_fs[i].is_directory ? 0x55u : 0xAAu)) * 16777619u;
+    }
+    return h;
+}
+
+/* podpis aktualnej zawartosci pulpitu - do wykrywania zmian */
+static uint32_t pulpit_podpis(int *wpisy)
+{
+    uint32_t stary_dir = fs_get_current_dir();
+    int n;
+    fs_reset_directory();
+    if (cd("pulpit") != 0) {
+        fs_set_current_dir(stary_dir);
+        *wpisy = 0;
+        return 0;
+    }
+    n = fs_list_current(lista_fs, PULPIT_MAX_WPISY);
+    if (n < 0) n = 0;
+    if (n > PULPIT_MAX_WPISY) n = PULPIT_MAX_WPISY;
+    fs_set_current_dir(stary_dir);
+    *wpisy = n;
+    return podpis_listy(n);
+}
+
+/* biezacym katalogiem musi byc "pulpit" */
+static int wczytaj_ikone_pliku(struct pulp_ikona *ik)
+{
+    static char buf[4096];
+    char plik[20];
+    int n = 0;
+    int sz;
+
+    while (ik->nazwa[n] && n < 12) {
+        plik[n] = ik->nazwa[n];
+        n++;
+    }
+    plik[n++] = '.';
+    plik[n++] = 'I';
+    plik[n++] = 'C';
+    plik[n] = 0;
+    sz = read_file(plik, buf, sizeof(buf));
+    if (sz <= 0) {
+        /* wariant bez rozszerzenia: GRA.ELF -> GRA.IC */
+        n = 0;
+        while (ik->nazwa[n] && ik->nazwa[n] != '.' && n < 12) {
+            plik[n] = ik->nazwa[n];
+            n++;
+        }
+        plik[n++] = '.';
+        plik[n++] = 'I';
+        plik[n++] = 'C';
+        plik[n] = 0;
+        sz = read_file(plik, buf, sizeof(buf));
+    }
+    if (sz <= 0) return 0;
+    if (sz > (int)sizeof(buf)) sz = (int)sizeof(buf);
+
+    for (int j = 0; j < 32; j++)
+        for (int k = 0; k < 32; k++)
+            ik->ikona_dane[j][k] = 0x00FF00FF;
+
+    int px = 0, py = 0;
+    for (int b = 0; b + 3 < sz && py < 32; b += 4) {
+        uint32_t c = (uint32_t)(uint8_t)buf[b] |
+                     ((uint32_t)(uint8_t)buf[b + 1] << 8) |
+                     ((uint32_t)(uint8_t)buf[b + 2] << 16) |
+                     ((uint32_t)(uint8_t)buf[b + 3] << 24);
+        ik->ikona_dane[py][px] = c;
+        px++;
+        if (px >= 32) {
+            px = 0;
+            py++;
+        }
+    }
+    return 1;
+}
+
+/* rozmieszcza ikony w siatce: najpierw wg zapisanego ukladu, reszta w pierwsze wolne pola */
+static void uloz_na_siatce(void)
+{
+    uint8_t zajete[SIATKA_MAX_KOL * SIATKA_MAX_WIER];
+    uint8_t ok[PULPIT_MAX_ICONI];
+    int kolumn = siatka_kol();
+    int wierszy = siatka_wier();
+
+    for (int i = 0; i < SIATKA_MAX_KOL * SIATKA_MAX_WIER; i++) zajete[i] = 0;
+
+    for (int i = 0; i < liczba_ikon; i++) {
+        ok[i] = 0;
+        for (int s = 0; s < saved_count; s++) {
+            if (!nazwy_rowne(ikony[i].nazwa, saved[s].nazwa)) continue;
+            int k = kol_z_x(saved[s].x);
+            int w = wier_z_y(saved[s].y);
+            if (!zajete[w * SIATKA_MAX_KOL + k]) {
+                zajete[w * SIATKA_MAX_KOL + k] = 1;
+                ikony[i].x = x_z_kol(k);
+                ikony[i].y = y_z_wier(w);
+                ok[i] = 1;
+            }
+            break;
+        }
+    }
+    for (int i = 0; i < liczba_ikon; i++) {
+        if (ok[i]) continue;
+        int znaleziono = 0;
+        for (int k = 0; k < kolumn && !znaleziono; k++) {
+            for (int w = 0; w < wierszy; w++) {
+                if (zajete[w * SIATKA_MAX_KOL + k]) continue;
+                zajete[w * SIATKA_MAX_KOL + k] = 1;
+                ikony[i].x = x_z_kol(k);
+                ikony[i].y = y_z_wier(w);
+                znaleziono = 1;
+                break;
             }
         }
-    } else {
-        uint32_t kolor = jest_folder ? 0x004A5D6E : (jest_program ? 0x003B82F6 : 0x00334155);
-        rysuj_prostokat(x, y, 48, 48, kolor);
-        rysuj_prostokat(x + 4, y + 4, 40, 40, 0x00FFFFFF);
-        if (jest_folder) {
-            rysuj_prostokat(x + 12, y + 12, 24, 12, 0x00FBBF24);
-        } else if (jest_program) {
-            rysuj_prostokat(x + 12, y + 16, 24, 8, 0x00FBBF24);
-            rysuj_prostokat(x + 12, y + 28, 24, 8, 0x00FBBF24);
-            rysuj_prostokat(x + 16, y + 20, 16, 4, 0x00FBBF24);
-        } else {
-            rysuj_prostokat(x + 12, y + 16, 24, 8, 0x00FBBF24);
-            rysuj_prostokat(x + 12, y + 28, 24, 8, 0x00FBBF24);
+        if (!znaleziono) {
+            ikony[i].x = x_z_kol(kolumn - 1);
+            ikony[i].y = y_z_wier(wierszy - 1);
         }
     }
-    rysuj_tekst_chicago(x, y + 52, nazwa, 0x00000000);
 }
 
-static void pulp_rysuj_wszystkie_ikony(void)
+static void anuluj_interakcje(void)
 {
-    for (int i = 0; i < liczba_ikon; i++) {
-        pulp_rysuj_ikone(ikony[i].x, ikony[i].y, ikony[i].nazwa, ikony[i].jest_folder, ikony[i].jest_program, ikony[i].ikona_ma_dane, ikony[i].ikona_dane);
+    tryb = T_BRAK;
+    press_ikona = -1;
+    ramka_aktywna = 0;
+    for (int i = 0; i < liczba_ikon; i++) ikony[i].przeciagana = 0;
+}
+
+static void pulp_laduj_ikony(void)
+{
+    static char stare_nazwy[PULPIT_MAX_ICONI][13];
+    static uint8_t stare_zazn[PULPIT_MAX_ICONI];
+    int stare_n = liczba_ikon;
+    uint32_t stary_dir = fs_get_current_dir();
+    int n;
+
+    for (int i = 0; i < stare_n; i++) {
+        for (int j = 0; j < 13; j++) stare_nazwy[i][j] = ikony[i].nazwa[j];
+        stare_zazn[i] = ikony[i].zaznaczona;
     }
-    odswiez_widok();
-}
+    anuluj_interakcje();
+    ostatni_klik_ikona = -1;
 
-void pulp_init(void)
-{
+    fs_reset_directory();
+    ikony_wczytaj_uklad();          /* czyta UKLAD.CFG z roota */
     fs_reset_directory();
     if (cd("pulpit") != 0) {
         create_dir("pulpit");
         cd("pulpit");
     }
+    n = fs_list_current(lista_fs, PULPIT_MAX_WPISY);
+    if (n < 0) n = 0;
+    if (n > PULPIT_MAX_WPISY) n = PULPIT_MAX_WPISY;
+    ostatni_podpis = podpis_listy(n);
+    ostatnie_wpisy = n;
+
+    liczba_ikon = 0;
+    for (int e = 0; e < n && liczba_ikon < PULPIT_MAX_ICONI; e++) {
+        const char *nm = lista_fs[e].name;
+        if (!nm[0] || nazwy_rowne(nm, ".") || nazwy_rowne(nm, "..")) continue;
+        if (!lista_fs[e].is_directory && nazwa_konczy_sie_na(nm, ".IC")) continue;  /* pliki ikon */
+
+        struct pulp_ikona *ik = &ikony[liczba_ikon];
+        for (int j = 0; j < 12; j++) ik->nazwa[j] = nm[j];
+        ik->nazwa[12] = 0;
+        ik->jest_folder = lista_fs[e].is_directory ? 1 : 0;
+        ik->zaznaczona = 0;
+        ik->przeciagana = 0;
+        ik->ikona_ma_dane = 0;
+        ustal_typ(ik);
+        ustal_etykiete(ik);
+        ik->ikona_ma_dane = (uint8_t)wczytaj_ikone_pliku(ik);
+        for (int s = 0; s < stare_n; s++) {
+            if (nazwy_rowne(ik->nazwa, stare_nazwy[s])) {
+                ik->zaznaczona = stare_zazn[s];
+                break;
+            }
+        }
+        liczba_ikon++;
+    }
+    fs_set_current_dir(stary_dir);
+    uloz_na_siatce();
+}
+
+/* ====================================================================
+ * Zaznaczanie
+ * ==================================================================== */
+static void ustaw_zaznaczenie_tylko(int idx)
+{
+    for (int i = 0; i < liczba_ikon; i++) {
+        uint8_t nowa = (uint8_t)(i == idx);
+        if (ikony[i].zaznaczona != nowa) {
+            ikony[i].zaznaczona = nowa;
+            pend_dodaj_komorke(ikony[i].x, ikony[i].y);
+        }
+    }
+    pend_flush();
+}
+
+void pulp_zaznacz_wszystko(void)
+{
+    for (int i = 0; i < liczba_ikon; i++) {
+        if (!ikony[i].zaznaczona) {
+            ikony[i].zaznaczona = 1;
+            pend_dodaj_komorke(ikony[i].x, ikony[i].y);
+        }
+    }
+    pend_flush();
+}
+
+void pulp_odznacz_wszystko(void)
+{
+    ustaw_zaznaczenie_tylko(-1);
+}
+
+int pulp_liczba_zaznaczonych(void)
+{
+    int n = 0;
+    for (int i = 0; i < liczba_ikon; i++)
+        if (ikony[i].zaznaczona) n++;
+    return n;
+}
+
+/* ====================================================================
+ * Otwieranie
+ * ==================================================================== */
+static void otworz_ikone(int i)
+{
+    char nazwa[13];
+    uint8_t typ;
+    uint32_t stary_dir;
+    if (i < 0 || i >= liczba_ikon) return;
+    for (int j = 0; j < 13; j++) nazwa[j] = ikony[i].nazwa[j];
+    typ = ikony[i].typ;
+
+    stary_dir = fs_get_current_dir();
+    fs_reset_directory();
+    cd("pulpit");
+    if (typ == TYP_FOLDER) {
+        cd(nazwa);
+        eksplorator_plikow();
+        fs_set_current_dir(stary_dir);
+    } else if (typ == TYP_PROGRAM) {
+        proces_zaladuj_elf(nazwa);
+        fs_set_current_dir(stary_dir);
+    } else if (typ == TYP_PACZKA) {
+        zainstaluj_pakiet_tsi(nazwa);
+        fs_set_current_dir(stary_dir);
+        pulp_laduj_ikony();
+        odswiez_caly_pulpit();
+        if (okno_liczba_okien() > 0) okno_odrysuj_wszystkie();
+    } else {
+        notatnik_otworz_plik(nazwa);
+        fs_set_current_dir(stary_dir);
+    }
+}
+
+void pulp_otworz_zaznaczona(void)
+{
+    for (int i = 0; i < liczba_ikon; i++) {
+        if (ikony[i].zaznaczona) {
+            otworz_ikone(i);
+            return;
+        }
+    }
+}
+
+/* ====================================================================
+ * Publiczne API pulpitu
+ * ==================================================================== */
+void pulp_init(void)
+{
+    anuluj_interakcje();
+    liczba_ikon = 0;
     pulp_laduj_ikony();
-    cd("..");
-    pulp_rysuj_wszystkie_ikony();
+    odswiez_caly_pulpit();
 }
 
 void pulp_rysuj_ikony(void)
 {
-    pulp_rysuj_wszystkie_ikony();
+    odswiez_caly_pulpit();
 }
-
-static uint8_t pulp_trzeba_odswiezyc = 0;
 
 void pulp_odswiez(void)
 {
-    pulp_rysuj_wszystkie_ikony();
+    int n = 0;
+    uint32_t h;
     pulp_trzeba_odswiezyc = 0;
+    if (tryb != T_BRAK) return;          /* nie ruszamy ikon w trakcie przeciagania */
+    h = pulpit_podpis(&n);
+    if (h == ostatni_podpis && n == ostatnie_wpisy) return;   /* nic sie nie zmienilo */
+    pulp_laduj_ikony();
+    odswiez_caly_pulpit();
+    if (okno_liczba_okien() > 0) okno_odrysuj_wszystkie();
 }
 
 uint8_t pulp_czy_trzeba_odswiezyc(void)
@@ -307,78 +1273,253 @@ void pulp_zglosz_zmiane(void)
     pulp_trzeba_odswiezyc = 1;
 }
 
+/* ====================================================================
+ * Mysz
+ * ==================================================================== */
 int pulp_mouse_press(int x, int y)
 {
+    if (tryb != T_BRAK) {
+        /* zgubione zwolnienie przycisku - sprzatamy po poprzedniej interakcji */
+        int bylo_ramki = ramka_aktywna;
+        int rx = ramka_x, ry = ramka_y, rw = ramka_w, rh = ramka_h;
+        anuluj_interakcje();
+        if (bylo_ramki) pend_dodaj(rx, ry, rw, rh);
+        for (int i = 0; i < liczba_ikon; i++) pend_dodaj_komorke(ikony[i].x, ikony[i].y);
+        pend_flush();
+    }
+    if (y < PASEK_GORNY_WYSOKOSC) return 0;
+    if (menu_start_czy_w_docku(x, y)) return 0;
+    if (punkt_w_oknie(x, y)) return 0;
+
+    press_x = x;
+    press_y = y;
+
+    for (int i = liczba_ikon - 1; i >= 0; i--) {
+        if (!w_ikonie(&ikony[i], x, y)) continue;
+        press_ikona = i;
+        tryb = T_IKONA_CZEKA;
+        if (!ikony[i].zaznaczona) ustaw_zaznaczenie_tylko(i);
+        return 1;
+    }
+
+    /* puste miejsce: czyscimy zaznaczenie, ewentualnie zacznie sie ramka */
+    press_ikona = -1;
+    tryb = T_PUSTE_CZEKA;
+    ostatni_klik_ikona = -1;
+    if (pulp_liczba_zaznaczonych() > 0) ustaw_zaznaczenie_tylko(-1);
+    return 1;
+}
+
+/* przesuwa zaznaczone ikony o (mx - press_x, my - press_y) */
+static void przeciaganie_ruch(int mx, int my)
+{
+    int dx = mx - press_x;
+    int dy = my - press_y;
+    int minx = 100000, maxx = -100000, miny = 100000, maxy = -100000;
+    int zmiana = 0;
+
     for (int i = 0; i < liczba_ikon; i++) {
-        if (x >= ikony[i].x && x < ikony[i].x + PULPIT_ICON_W &&
-            y >= ikony[i].y && y < ikony[i].y + PULPIT_ICON_H) {
-            przeciąganie_ikona = i;
-            przeciąganie_offset_x = x - ikony[i].x;
-            przeciąganie_offset_y = y - ikony[i].y;
-            przeciąganie_ruch = 0;
-            return 1;
+        if (!ikony[i].przeciagana) continue;
+        if (ikony[i].px0 < minx) minx = ikony[i].px0;
+        if (ikony[i].px0 + KOM_W > maxx) maxx = ikony[i].px0 + KOM_W;
+        if (ikony[i].py0 < miny) miny = ikony[i].py0;
+        if (ikony[i].py0 + KOM_H > maxy) maxy = ikony[i].py0 + KOM_H;
+    }
+    if (maxx < minx) return;
+    if (dx < -minx) dx = -minx;
+    if (dx > EKRAN_SZEROKOSC - maxx) dx = EKRAN_SZEROKOSC - maxx;
+    if (dy < PASEK_GORNY_WYSOKOSC - miny) dy = PASEK_GORNY_WYSOKOSC - miny;
+    if (dy > DOCK_PAS_Y - maxy) dy = DOCK_PAS_Y - maxy;
+
+    for (int i = 0; i < liczba_ikon; i++) {
+        if (!ikony[i].przeciagana) continue;
+        if (ikony[i].x != ikony[i].px0 + dx || ikony[i].y != ikony[i].py0 + dy) zmiana = 1;
+    }
+    if (!zmiana) return;
+
+    for (int i = 0; i < liczba_ikon; i++) {
+        if (!ikony[i].przeciagana) continue;
+        pend_dodaj_komorke(ikony[i].x, ikony[i].y);
+        pend_dodaj_komorke(ikony[i].cel_x, ikony[i].cel_y);
+        ikony[i].x = ikony[i].px0 + dx;
+        ikony[i].y = ikony[i].py0 + dy;
+    }
+
+    /* wyznacz pola docelowe: najblizsze wolne pole siatki */
+    {
+        uint8_t zajete[SIATKA_MAX_KOL * SIATKA_MAX_WIER];
+        int kolumn = siatka_kol();
+        int wierszy = siatka_wier();
+        for (int i = 0; i < SIATKA_MAX_KOL * SIATKA_MAX_WIER; i++) zajete[i] = 0;
+        for (int i = 0; i < liczba_ikon; i++) {
+            if (ikony[i].przeciagana) continue;
+            zajete[wier_z_y(ikony[i].y) * SIATKA_MAX_KOL + kol_z_x(ikony[i].x)] = 1;
+        }
+        for (int i = 0; i < liczba_ikon; i++) {
+            if (!ikony[i].przeciagana) continue;
+            int k0 = kol_z_x(ikony[i].x);
+            int w0 = wier_z_y(ikony[i].y);
+            int best = -1;
+            int bestd = 0x7FFFFFFF;
+            for (int w = 0; w < wierszy; w++) {
+                for (int k = 0; k < kolumn; k++) {
+                    if (zajete[w * SIATKA_MAX_KOL + k]) continue;
+                    int ddx = (k - k0) * KOM_W;
+                    int ddy = (w - w0) * KOM_H;
+                    int d = ddx * ddx + ddy * ddy;
+                    if (d < bestd) {
+                        bestd = d;
+                        best = w * SIATKA_MAX_KOL + k;
+                    }
+                }
+            }
+            if (best < 0) best = w0 * SIATKA_MAX_KOL + k0;
+            zajete[best] = 1;
+            ikony[i].cel_x = x_z_kol(best % SIATKA_MAX_KOL);
+            ikony[i].cel_y = y_z_wier(best / SIATKA_MAX_KOL);
         }
     }
-    przeciąganie_ikona = -1;
-    przeciąganie_ruch = 0;
-    return 0;
+
+    for (int i = 0; i < liczba_ikon; i++) {
+        if (!ikony[i].przeciagana) continue;
+        pend_dodaj_komorke(ikony[i].x, ikony[i].y);
+        pend_dodaj_komorke(ikony[i].cel_x, ikony[i].cel_y);
+    }
+    pend_flush();
+}
+
+static void ramka_ruch(int mx, int my)
+{
+    int cx = mx;
+    int cy = my;
+    int sx = press_x;
+    int sy = press_y;
+    int nx, ny, nw, nh;
+    int dol = DOCK_PAS_Y - 1;
+
+    if (cx < 0) cx = 0;
+    if (cx > EKRAN_SZEROKOSC - 1) cx = EKRAN_SZEROKOSC - 1;
+    if (cy < PASEK_GORNY_WYSOKOSC) cy = PASEK_GORNY_WYSOKOSC;
+    if (cy > dol) cy = dol;
+    if (sx < 0) sx = 0;
+    if (sx > EKRAN_SZEROKOSC - 1) sx = EKRAN_SZEROKOSC - 1;
+    if (sy < PASEK_GORNY_WYSOKOSC) sy = PASEK_GORNY_WYSOKOSC;
+    if (sy > dol) sy = dol;
+
+    nx = sx < cx ? sx : cx;
+    ny = sy < cy ? sy : cy;
+    nw = pulp_abs(cx - sx) + 1;
+    nh = pulp_abs(cy - sy) + 1;
+    if (ramka_aktywna && nx == ramka_x && ny == ramka_y && nw == ramka_w && nh == ramka_h) return;
+
+    if (ramka_aktywna) pend_dodaj(ramka_x, ramka_y, ramka_w, ramka_h);
+    ramka_x = nx;
+    ramka_y = ny;
+    ramka_w = nw;
+    ramka_h = nh;
+    ramka_aktywna = 1;
+    pend_dodaj(nx, ny, nw, nh);
+
+    for (int i = 0; i < liczba_ikon; i++) {
+        int ix = ikony[i].x + 4;
+        int iy = ikony[i].y + 2;
+        int iw = KOM_W - 8;
+        int ih = KOM_H - 10;
+        uint8_t trafiona = (uint8_t)(nx < ix + iw && nx + nw > ix && ny < iy + ih && ny + nh > iy);
+        if (trafiona != ikony[i].zaznaczona) {
+            ikony[i].zaznaczona = trafiona;
+            pend_dodaj_komorke(ikony[i].x, ikony[i].y);
+        }
+    }
+    pend_flush();
 }
 
 void pulp_mouse_ruch(int x, int y)
 {
-    if (przeciąganie_ikona < 0) return;
-    int i = przeciąganie_ikona;
-    int nx = x - przeciąganie_offset_x;
-    int ny = y - przeciąganie_offset_y;
-    if (nx < 0) nx = 0;
-    if (ny < 0) ny = 0;
-    if (nx + PULPIT_ICON_W > EKRAN_SZEROKOSC) nx = EKRAN_SZEROKOSC - PULPIT_ICON_W;
-    if (ny + PULPIT_ICON_H > EKRAN_WYSOKOSC - PASEK_ZADAN_WYSOKOSC)
-        ny = EKRAN_WYSOKOSC - PASEK_ZADAN_WYSOKOSC - PULPIT_ICON_H;
-    if (nx == ikony[i].x && ny == ikony[i].y) return;
+    if (tryb == T_BRAK) return;
 
-    odtworz_fragment_tla(ikony[i].x, ikony[i].y, PULPIT_ICON_W, PULPIT_ICON_H);
-    ikony[i].x = nx;
-    ikony[i].y = ny;
-    przeciąganie_ruch = 1;
-    pulp_rysuj_ikone(nx, ny, ikony[i].nazwa, ikony[i].jest_folder, ikony[i].jest_program, ikony[i].ikona_ma_dane, ikony[i].ikona_dane);
-    odswiez_fragment_widoku(nx, ny, PULPIT_ICON_W, PULPIT_ICON_H);
+    if (tryb == T_IKONA_CZEKA) {
+        if (pulp_abs(x - press_x) < PROG_PRZECIAGANIA && pulp_abs(y - press_y) < PROG_PRZECIAGANIA)
+            return;
+        for (int i = 0; i < liczba_ikon; i++) {
+            ikony[i].przeciagana = ikony[i].zaznaczona;
+            ikony[i].px0 = ikony[i].x;
+            ikony[i].py0 = ikony[i].y;
+            ikony[i].cel_x = ikony[i].x;
+            ikony[i].cel_y = ikony[i].y;
+        }
+        ostatni_klik_ikona = -1;
+        tryb = T_PRZECIAGANIE;
+    }
+    if (tryb == T_PRZECIAGANIE) {
+        przeciaganie_ruch(x, y);
+        return;
+    }
+
+    if (tryb == T_PUSTE_CZEKA) {
+        if (pulp_abs(x - press_x) < PROG_PRZECIAGANIA && pulp_abs(y - press_y) < PROG_PRZECIAGANIA)
+            return;
+        tryb = T_RAMKA;
+        ramka_aktywna = 0;
+    }
+    if (tryb == T_RAMKA) ramka_ruch(x, y);
 }
 
 void pulp_mouse_release(int x, int y)
 {
     (void)x;
     (void)y;
-    if (przeciąganie_ikona >= 0) {
-        int i = przeciąganie_ikona;
-        przeciąganie_ikona = -1;
-        if (przeciąganie_ruch) {
-            ikony_zapisz_uklad();
-        } else {
-            uint32_t stary_dir = fs_get_current_dir();
-            fs_reset_directory();
-            cd("pulpit");
-            if (ikony[i].jest_folder) {
-                cd(ikony[i].nazwa);
-            } else if (ikony[i].jest_program) {
-                cd("..");
-                fs_set_current_dir(stary_dir);
-                proces_zaladuj_elf(ikony[i].nazwa);
-                return;
-            } else if (nazwa_konczy_sie_na(ikony[i].nazwa, ".tsi")) {
-                zainstaluj_pakiet_tsi(ikony[i].nazwa);
-                cd("..");
-                fs_set_current_dir(stary_dir);
-                pulp_laduj_ikony();
-                pulp_rysuj_wszystkie_ikony();
-                return;
-            } else {
-                notatnik_otworz_plik(ikony[i].nazwa);
-            }
-            cd("..");
-            fs_set_current_dir(stary_dir);
+
+    if (tryb == T_PRZECIAGANIE) {
+        int dotyka;
+        for (int i = 0; i < liczba_ikon; i++) {
+            if (!ikony[i].przeciagana) continue;
+            pend_dodaj_komorke(ikony[i].x, ikony[i].y);
+            pend_dodaj_komorke(ikony[i].cel_x, ikony[i].cel_y);
+            ikony[i].x = ikony[i].cel_x;       /* przyciagniecie do siatki */
+            ikony[i].y = ikony[i].cel_y;
+            ikony[i].przeciagana = 0;
         }
-        przeciąganie_ruch = 0;
+        tryb = T_BRAK;
+        press_ikona = -1;
+        dotyka = pend_flush();
+        if (dotyka && okno_liczba_okien() > 0) okno_odrysuj_wszystkie();
+        ikony_zapisz_uklad();
         return;
     }
+
+    if (tryb == T_IKONA_CZEKA) {
+        int i = press_ikona;
+        int dwuklik = 0;
+        tryb = T_BRAK;
+        press_ikona = -1;
+        if (i < 0 || i >= liczba_ikon) return;
+
+        if (ostatni_klik_ikona == i) {
+            int dt = czas_sekundy() - ostatni_klik_czas;
+            if (dt < 0) dt += 86400;
+            dwuklik = dt <= 1;
+        }
+        if (dwuklik) {
+            ostatni_klik_ikona = -1;
+            otworz_ikone(i);
+            return;
+        }
+        if (pulp_liczba_zaznaczonych() > 1 || !ikony[i].zaznaczona) ustaw_zaznaczenie_tylko(i);
+        ostatni_klik_ikona = i;
+        ostatni_klik_czas = czas_sekundy();
+        return;
+    }
+
+    if (tryb == T_RAMKA) {
+        if (ramka_aktywna) {
+            ramka_aktywna = 0;
+            pend_dodaj(ramka_x, ramka_y, ramka_w, ramka_h);
+            pend_flush();
+        }
+        tryb = T_BRAK;
+        return;
+    }
+
+    if (tryb == T_PUSTE_CZEKA) tryb = T_BRAK;
 }
