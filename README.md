@@ -31,7 +31,7 @@ jesli folder sie nazywa downloads:
 
 ponziej wlaczanie w qemu (chyba ze chcesz na sprzęcie ale nie sądze aby było to możliwe):
 
-`qemu-system-x86_64 -hda tarixenOS.img`
+`qemu-system-x86_64 -cpu max -hda tarixenOS.img`
 
 i tyle.
 
@@ -62,7 +62,7 @@ wchodzisz do niego:
 
 a nastepnie wlaczanie w qemu:
 
-`qemu-system-x86_64 -hda tarixenOS.img`
+`qemu-system-x86_64 -cpu max -hda tarixenOS.img`
 
 # screenshoty
 

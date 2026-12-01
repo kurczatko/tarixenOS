@@ -13,7 +13,7 @@ kompilacja:
 ```
 make
 cd build
-qemu-system-x86_64 -m 2G -boot c -drive file=tarixenOS.img,format=raw -machine pc -display sdl
+qemu-system-x86_64 -m 2G -boot c -drive file=tarixenOS.img,format=raw -machine pc -cpu max -display sdl
 ```
 
 musisz miec qemu.

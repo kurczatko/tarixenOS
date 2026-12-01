@@ -6,6 +6,8 @@
 */
 
 #include <kernel/security/tls_crypto.h>
+#include <kernel/syscalls/random.h>
+#include <net/net.h>
 
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC optimize("no-tree-loop-distribute-patterns")
@@ -247,8 +249,8 @@ int crypto_random_bytes(uint8_t *output, uint32_t length);
 #define TLS_MAX_CIPHERTEXT 16640
 #define TLS_RECORD_HEADER_SIZE 5
 #define TLS_RECORD_BUFFER_SIZE (TLS_RECORD_HEADER_SIZE + TLS_MAX_CIPHERTEXT)
-#define TLS_HANDSHAKE_BUFFER_SIZE 20480
-#define TLS_CERTIFICATE_BUFFER_SIZE 16384
+#define TLS_HANDSHAKE_BUFFER_SIZE 65536
+#define TLS_CERTIFICATE_BUFFER_SIZE 65536
 #define TLS_CLIENT_HELLO_BUFFER_SIZE 1024
 #define TLS_TRUST_STORE_MAX 192
 #define TLS_MAX_CHAIN 10
@@ -1690,6 +1692,11 @@ void hmac_drbg_generate(struct hmac_drbg_context *context, uint8_t *output, uint
 static struct hmac_drbg_context global_drbg;
 static crypto_entropy_source global_entropy_source;
 
+static int crypto_kernel_entropy(uint8_t *output, uint32_t length)
+{
+    return random_secure_bytes(output, length) == 0;
+}
+
 void crypto_set_entropy_source(crypto_entropy_source source)
 {
     global_entropy_source = source;
@@ -1699,7 +1706,8 @@ void crypto_set_entropy_source(crypto_entropy_source source)
 int crypto_random_bytes(uint8_t *output, uint32_t length)
 {
     uint8_t seed[48];
-    if (!global_entropy_source) return -1;
+    if (!global_entropy_source) global_entropy_source = crypto_kernel_entropy;
+    if ((!output && length) || !global_entropy_source) return -1;
     if (!global_drbg.seeded) {
         if (!global_entropy_source(seed, sizeof(seed))) return -1;
         hmac_drbg_instantiate(&global_drbg, seed, sizeof(seed));
@@ -4947,6 +4955,154 @@ int https_close(struct https_connection *connection)
 {
     if (!connection) return HTTPS_ERROR_ARGUMENT;
     return tls_client_close(&connection->tls);
+}
+
+struct https_net_context {
+    struct net_tcp_connection tcp;
+    uint8_t receive_buffer[2048];
+    uint32_t receive_offset;
+    uint32_t receive_length;
+};
+
+#define HTTPS_NET_BODY_OFFSET (HTTPS_LOCATION_MAX + 128)
+#define HTTPS_NET_SEND_CHUNK 1400
+
+static struct https_connection https_net_connection;
+static struct https_net_context https_net_context;
+
+static int https_net_send(void *context, const uint8_t *data, uint32_t length)
+{
+    struct https_net_context *net = (struct https_net_context *)context;
+    uint32_t original_length = length;
+    while (length) {
+        uint16_t chunk = (uint16_t)(length < HTTPS_NET_SEND_CHUNK ? length : HTTPS_NET_SEND_CHUNK);
+        if (net_tcp_send(&net->tcp, data, chunk) <= 0) return -1;
+        data += chunk;
+        length -= chunk;
+    }
+    return (int)original_length;
+}
+
+static int https_net_receive(void *context, uint8_t *data, uint32_t capacity)
+{
+    struct https_net_context *net = (struct https_net_context *)context;
+    uint32_t available = net->receive_length - net->receive_offset;
+    if (!capacity) return 0;
+    if (!available) {
+        int received = net_tcp_receive(&net->tcp, net->receive_buffer,
+                                       sizeof(net->receive_buffer), 5000000);
+        if (received <= 0) return received;
+        net->receive_offset = 0;
+        net->receive_length = (uint32_t)received;
+        available = net->receive_length;
+    }
+
+    uint32_t copied = capacity < available ? capacity : available;
+    crypto_copy(data, net->receive_buffer + net->receive_offset, copied);
+    net->receive_offset += copied;
+    if (net->receive_offset == net->receive_length) {
+        net->receive_offset = 0;
+        net->receive_length = 0;
+    }
+    return (int)copied;
+}
+
+static int https_net_open(void *context, const char *host, uint16_t port, struct tls_transport *transport)
+{
+    struct https_net_context *net = (struct https_net_context *)context;
+    net->receive_offset = 0;
+    net->receive_length = 0;
+    if (net_tcp_connect(&net->tcp, host, port) < 0) return -1;
+    transport->send = https_net_send;
+    transport->receive = https_net_receive;
+    transport->context = net;
+    return 0;
+}
+
+static void https_net_close(void *context, struct tls_transport *transport)
+{
+    struct https_net_context *net = (struct https_net_context *)context;
+    (void)transport;
+    net_tcp_close(&net->tcp);
+}
+
+int https_net_get(const char *host, uint16_t port, const char *path, char *response, uint32_t capacity)
+{
+    struct https_dialer dialer;
+    struct tls_config config;
+    struct https_response result;
+    struct text_writer url_writer;
+    struct text_writer header_writer;
+    char url[HTTPS_HOST_MAX + HTTPS_PATH_MAX + 16];
+    uint32_t host_length;
+    uint32_t path_length;
+    uint32_t body_length;
+    int status;
+
+    if (!host || !path || !response || !port || capacity <= HTTPS_NET_BODY_OFFSET)
+        return HTTPS_ERROR_ARGUMENT;
+    host_length = crypto_string_length(host);
+    path_length = crypto_string_length(path);
+    if (!host_length || host_length > HTTPS_HOST_MAX || !path_length || path_length >= HTTPS_PATH_MAX ||
+        path[0] != '/') return HTTPS_ERROR_URL;
+
+    url_writer.buffer = (uint8_t *)url;
+    url_writer.capacity = sizeof(url);
+    url_writer.length = 0;
+    url_writer.overflow = 0;
+    writer_text(&url_writer, "https://");
+    writer_text(&url_writer, host);
+    if (port != 443) {
+        writer_text(&url_writer, ":");
+        writer_number(&url_writer, port);
+    }
+    writer_text(&url_writer, path);
+    writer_bytes(&url_writer, (const uint8_t *)"", 1);
+    if (url_writer.overflow) return HTTPS_ERROR_URL;
+
+    crypto_zero(&config, sizeof(config));
+    dialer.open = https_net_open;
+    dialer.close = https_net_close;
+    dialer.context = &https_net_context;
+    status = https_fetch(&https_net_connection, &dialer, &config, url,
+                         (uint8_t *)response + HTTPS_NET_BODY_OFFSET,
+                         capacity - HTTPS_NET_BODY_OFFSET, &result, 0);
+    if (status) return status;
+
+    header_writer.buffer = (uint8_t *)response;
+    header_writer.capacity = HTTPS_NET_BODY_OFFSET;
+    header_writer.length = 0;
+    header_writer.overflow = 0;
+    writer_text(&header_writer, "HTTP/1.1 ");
+    writer_number(&header_writer, (uint32_t)result.status_code);
+    writer_text(&header_writer, "\r\nContent-Length: ");
+    writer_number(&header_writer, result.body_length);
+    writer_text(&header_writer, "\r\n");
+    if (result.content_type[0] && !contains_line_break(result.content_type)) {
+        writer_text(&header_writer, "Content-Type: ");
+        writer_text(&header_writer, result.content_type);
+        writer_text(&header_writer, "\r\n");
+    }
+    if (result.location[0] && !contains_line_break(result.location)) {
+        writer_text(&header_writer, "Location: ");
+        writer_text(&header_writer, result.location);
+        writer_text(&header_writer, "\r\n");
+    }
+    writer_text(&header_writer, "\r\n");
+    if (header_writer.overflow || header_writer.length > HTTPS_NET_BODY_OFFSET)
+        return HTTPS_ERROR_HEADER_TOO_LARGE;
+
+    body_length = result.body_length;
+    for (uint32_t i = 0; i < body_length; i++)
+        response[header_writer.length + i] = response[HTTPS_NET_BODY_OFFSET + i];
+    if (header_writer.length + body_length < capacity)
+        response[header_writer.length + body_length] = 0;
+    return (int)(header_writer.length + body_length);
+}
+
+const char *https_net_error_string(int error)
+{
+    return https_error_string(error);
 }
 
 #endif

@@ -8,7 +8,7 @@
 #include <kernel/apps/browser.h>
 #include <kernel/apps/img_decode.h>
 #include <kernel/apps/browser_js.h>
-#include <kernel/security/tls_client.h>
+#include <kernel/security/https_net.h>
 #include <net/net.h>
 #include <drivers/input/keyboard.h>
 #include <graphics/okno.h>
@@ -666,7 +666,7 @@ static int browser_load_inline_image(const char *src)
     if (!url_split(img_url, img_host, (int)sizeof(img_host), img_path, (int)sizeof(img_path), &port, &https)) return -1;
 
     int len;
-    if (https) len = tls13_https_get(img_host, port, img_path, (char *)img_sub_raw, BROWSER_SUB_RAW_MAX);
+    if (https) len = https_net_get(img_host, port, img_path, (char *)img_sub_raw, BROWSER_SUB_RAW_MAX);
     else       len = net_http_get(img_host, port, img_path, (char *)img_sub_raw, BROWSER_SUB_RAW_MAX);
     if (len <= 0) return -1;
 
@@ -1718,24 +1718,13 @@ static void browser_fetch(void)
     okno_narysuj(&browser_window);
 
     if (browser_use_https) {
-        length = tls13_https_get(host, port, path, buf, cap);
+        length = https_net_get(host, port, path, buf, cap);
     } else {
         length = net_http_get(host, port, path, buf, cap);
     }
     if (length < 0) {
         if (browser_use_https) {
-            if (length == -1) set_status("TLS: polaczenie TCP nieudane");
-            else if (length == -2) set_status("TLS: blad wysylania ClientHello");
-            else if (length == -3) set_status("TLS: blad odczytu ServerHello");
-            else if (length == -4) set_status("TLS: blad parsowania ServerHello");
-            else if (length == -5) set_status("TLS: blad wyprowadzania kluczy handshake");
-            else if (length == -6) set_status("TLS: blad odczytu wiadomosci handshake");
-            else if (length == -7) set_status("TLS: blad deszyfrowania handshake");
-            else if (length == -8) set_status("TLS: blad wyprowadzania kluczy aplikacji");
-            else if (length == -9) set_status("TLS: blad wysylania Finished");
-            else if (length == -10) set_status("TLS: zadanie HTTP zbyt dlugie");
-            else if (length == -11) set_status("TLS: blad wysylania zadania HTTP");
-            else set_status("TLS: nieznany blad");
+            set_status(https_net_error_string(length));
         } else {
             if (length == -2) set_status("Blad DNS");
             else if (length == -3) set_status("Nie mozna znalezc bramy ARP");
