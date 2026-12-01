@@ -11,6 +11,11 @@
 #include <graphics/rysowanie.h>
 #include <graphics/czcionka.h>
 
+/* tryb klasyczny (Windows 95) - zmienna i funkcje sa w rysowanie.c */
+extern int tryb_klasyczny;
+extern void tryb_klasyczny_ustaw(int klasyczny);
+extern void rysuj_przycisk_95(int x, int y, int w, int h, const char *tekst, int wcisniety);
+
 /*
  * Tryb VBE da sie ustawic tylko w trybie rzeczywistym (vesa.asm), wiec
  * aplikacja zapisuje wybrany preset w pamieci CMOS i restartuje komputer.
@@ -23,10 +28,14 @@
 #define CMOS_MAGIC      0xA5
 
 #define OKNO_USTAW_W 300
-#define OKNO_USTAW_H 340
+#define OKNO_USTAW_H 420
 
 /* uklad zawartosci okna (wspolrzedne wzgledem obszaru zawartosci) */
-#define LISTA_Y     40
+#define STYL_Y      20      /* pierwszy wiersz wyboru stylu */
+#define STYL_KROK   22
+#define LICZBA_STYLI 2
+#define ROZ_Y       72      /* naglowek sekcji rozdzielczosci */
+#define LISTA_Y     (ROZ_Y + 40)
 #define LISTA_KROK  22
 #define LISTA_SZER  260
 #define INFO_Y      (LISTA_Y + 8 * LISTA_KROK + 6)
@@ -55,6 +64,11 @@ static const struct preset presety[LICZBA_PRESETOW] = {
     { 1366,  768, "1366 x 768"  },
     { 1600,  900, "1600 x 900"  },
     { 1920, 1080, "1920 x 1080" }
+};
+
+static const char *const nazwy_stylow[LICZBA_STYLI] = {
+    "Nowoczesny (domyslny)",
+    "Klasyczny (Windows 95)"
 };
 
 static struct okno okno_ust;
@@ -164,6 +178,13 @@ static int ust_liczba_do_tekstu(char *buf, int pos, int v)
     return pos;
 }
 
+static void ust_radio(int x, int y, int zaznaczone)
+{
+    wypelnij_okrag(x, y, 6, 0x00334155);
+    wypelnij_okrag(x, y, 5, 0x00FFFFFF);
+    if (zaznaczone) wypelnij_okrag(x, y, 3, tryb_klasyczny ? 0x00000080 : 0x003B82F6);
+}
+
 static void ust_rysuj(int x, int y, int w, int h)
 {
     (void)w;
@@ -172,7 +193,19 @@ static void ust_rysuj(int x, int y, int w, int h)
     int pos = 0;
     const char *pref = "Aktualna: ";
 
-    rysuj_tekst_chicago(x, y, "ROZDZIELCZOSC EKRANU", 0x00000000);
+    /* ----- styl systemu ----- */
+    rysuj_tekst_chicago(x, y, "STYL SYSTEMU", 0x00000000);
+    for (int i = 0; i < LICZBA_STYLI; i++) {
+        int ry = y + STYL_Y + i * STYL_KROK;
+        int zazn = (i == (tryb_klasyczny ? 1 : 0));
+        if (zazn)
+            rysuj_prostokat_polprzezroczysty(x - 2, ry - 3, LISTA_SZER, STYL_KROK - 2, 0x003B82F6, 50);
+        ust_radio(x + 8, ry + 5, zazn);
+        rysuj_tekst_chicago(x + 24, ry, nazwy_stylow[i], 0x00000000);
+    }
+
+    /* ----- rozdzielczosc ----- */
+    rysuj_tekst_chicago(x, y + ROZ_Y, "ROZDZIELCZOSC EKRANU", 0x00000000);
 
     while (pref[pos]) { buf[pos] = pref[pos]; pos++; }
     pos = ust_liczba_do_tekstu(buf, pos, EKRAN_SZEROKOSC);
@@ -181,15 +214,13 @@ static void ust_rysuj(int x, int y, int w, int h)
     buf[pos++] = ' ';
     pos = ust_liczba_do_tekstu(buf, pos, EKRAN_WYSOKOSC);
     buf[pos] = 0;
-    rysuj_tekst_chicago(x, y + 16, buf, 0x00334155);
+    rysuj_tekst_chicago(x, y + ROZ_Y + 16, buf, 0x00334155);
 
     for (int i = 0; i < LICZBA_PRESETOW; i++) {
         int ry = y + LISTA_Y + i * LISTA_KROK;
         if (i == wybrany)
             rysuj_prostokat_polprzezroczysty(x - 2, ry - 3, LISTA_SZER, LISTA_KROK - 2, 0x003B82F6, 50);
-        wypelnij_okrag(x + 8, ry + 5, 6, 0x00334155);
-        wypelnij_okrag(x + 8, ry + 5, 5, 0x00FFFFFF);
-        if (i == wybrany) wypelnij_okrag(x + 8, ry + 5, 3, 0x003B82F6);
+        ust_radio(x + 8, ry + 5, i == wybrany);
         rysuj_tekst_chicago(x + 24, ry, presety[i].nazwa, 0x00000000);
         if (i == aktualny)
             rysuj_tekst_chicago(x + 24 + 12 * 8, ry, "(aktualna)", 0x00334155);
@@ -199,9 +230,14 @@ static void ust_rysuj(int x, int y, int w, int h)
     rysuj_tekst_chicago(x, y + INFO_Y + 14, "Gdy tryb nie jest obslugiwany,", 0x00334155);
     rysuj_tekst_chicago(x, y + INFO_Y + 26, "system wybierze inny.", 0x00334155);
 
-    uint32_t kolor = (wybrany == aktualny) ? 0x009CA3AF : 0x003B82F6;
-    rysuj_prostokat(x + PRZYCISK_X, y + PRZYCISK_Y + 8, PRZYCISK_W, PRZYCISK_H, kolor);
-    rysuj_tekst_chicago(x + PRZYCISK_X + 23, y + PRZYCISK_Y + 8 + 10, "ZASTOSUJ I RESTART", 0x00FFFFFF);
+    if (tryb_klasyczny) {
+        rysuj_przycisk_95(x + PRZYCISK_X, y + PRZYCISK_Y + 8, PRZYCISK_W, PRZYCISK_H,
+                          "Zastosuj i restart", 0);
+    } else {
+        uint32_t kolor = (wybrany == aktualny) ? 0x009CA3AF : 0x003B82F6;
+        rysuj_prostokat(x + PRZYCISK_X, y + PRZYCISK_Y + 8, PRZYCISK_W, PRZYCISK_H, kolor);
+        rysuj_tekst_chicago(x + PRZYCISK_X + 23, y + PRZYCISK_Y + 8 + 10, "ZASTOSUJ I RESTART", 0x00FFFFFF);
+    }
 }
 
 static void ust_klik(int x, int y)
@@ -210,6 +246,14 @@ static void ust_klik(int x, int y)
     int cy = y - ZAWARTOSC_DY;
 
     if (cx >= 0 && cx < LISTA_SZER) {
+        /* wybor stylu: zmiana od razu, bez restartu */
+        for (int i = 0; i < LICZBA_STYLI; i++) {
+            int ry = STYL_Y + i * STYL_KROK;
+            if (cy >= ry - 3 && cy < ry - 3 + STYL_KROK - 2) {
+                if (i != (tryb_klasyczny ? 1 : 0)) tryb_klasyczny_ustaw(i);
+                return;
+            }
+        }
         for (int i = 0; i < LICZBA_PRESETOW; i++) {
             int ry = LISTA_Y + i * LISTA_KROK;
             if (cy >= ry - 3 && cy < ry - 3 + LISTA_KROK - 2) {

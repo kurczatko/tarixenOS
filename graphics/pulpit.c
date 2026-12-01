@@ -19,6 +19,7 @@
 extern void zainstaluj_pakiet_tsi(const char *nazwa_pliku);
 extern uint32_t *obraz;
 extern int menu_start_czy_w_docku(int x, int y);
+extern int tryb_klasyczny;
 
 /* wywolywane z rysowanie.c przy kazdym odtwarzaniu tla */
 void pulp_rysuj_ikony_w_obszarze(int x, int y, int w, int h);
@@ -31,12 +32,14 @@ void pulp_otworz_zaznaczona(void);
 
 /* --- uklad gornego paska i docka (musi byc zgodny z okno.c / menu_start.c) --- */
 #ifndef PASEK_GORNY_WYSOKOSC
-#define PASEK_GORNY_WYSOKOSC 24
+#define PASEK_GORNY_WYSOKOSC (tryb_klasyczny ? 0 : 24)
 #endif
 #define DOCK_WYSOKOSC_PX    60
 #define DOCK_MARGINES_DOLNY 10
 #define DOCK_MAG_GORA       28
-#define DOCK_PAS_Y          (EKRAN_WYSOKOSC - DOCK_MARGINES_DOLNY - DOCK_WYSOKOSC_PX - DOCK_MAG_GORA)
+#define TASKBAR95_H         28
+#define DOCK_PAS_Y          (tryb_klasyczny ? (EKRAN_WYSOKOSC - TASKBAR95_H) : \
+                             (EKRAN_WYSOKOSC - DOCK_MARGINES_DOLNY - DOCK_WYSOKOSC_PX - DOCK_MAG_GORA))
 
 /* --- siatka pulpitu --- */
 #define PULPIT_MAX_ICONI   32
@@ -1271,6 +1274,12 @@ uint8_t pulp_czy_trzeba_odswiezyc(void)
 void pulp_zglosz_zmiane(void)
 {
     pulp_trzeba_odswiezyc = 1;
+}
+
+void pulp_przelicz_uklad(void)
+{
+    if (tryb != T_BRAK) return;
+    pulp_laduj_ikony();
 }
 
 /* ====================================================================

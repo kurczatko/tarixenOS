@@ -23,18 +23,31 @@
 int ekran_szerokosc = EKRAN_MAKS_SZEROKOSC;
 int ekran_wysokosc = EKRAN_MAKS_WYSOKOSC;
 
+/* 0 = tryb nowoczesny (domyslny), 1 = tryb klasyczny (Windows 95).
+ * Zapisywany w TRYB.CFG, zmieniany przez tryb_klasyczny_ustaw(). */
+int tryb_klasyczny = 0;
+
 /* --- uklad gornego paska i docka (musi byc zgodny z menu_start.c i okno.c) --- */
 #ifndef PASEK_GORNY_WYSOKOSC
-#define PASEK_GORNY_WYSOKOSC 24
+#define PASEK_GORNY_WYSOKOSC (tryb_klasyczny ? 0 : 24)
 #endif
 #define DOCK_WYSOKOSC_PX    60
 #define DOCK_MARGINES_DOLNY 10
 #define DOCK_MAG_GORA       28
-#define DOCK_PAS_Y          (ekran_wysokosc - DOCK_MARGINES_DOLNY - DOCK_WYSOKOSC_PX - DOCK_MAG_GORA)
-#define DOCK_SZKLO_Y        (DOCK_PAS_Y + DOCK_MAG_GORA)
+#define TASKBAR95_H         28
+/* w trybie klasycznym "dock" to pasek zadan przy dolnej krawedzi ekranu */
+#define DOCK_PAS_Y          (tryb_klasyczny ? (ekran_wysokosc - TASKBAR95_H) : \
+                             (ekran_wysokosc - DOCK_MARGINES_DOLNY - DOCK_WYSOKOSC_PX - DOCK_MAG_GORA))
+#define DOCK_SZKLO_Y        (tryb_klasyczny ? DOCK_PAS_Y : (DOCK_PAS_Y + DOCK_MAG_GORA))
 #define OKNA_DOL_MAKS       (DOCK_SZKLO_Y - 6)
 extern void menu_start_rysuj_dock(void);
 extern void okno_odrysuj_dolny_pas(void);
+
+/* tryb klasyczny: haki w innych plikach */
+extern void menu_start_reset(void);
+extern void menu_start_odswiez_tray(void);
+extern void okno_dopasuj_do_trybu(void);
+extern void pulp_przelicz_uklad(void);
 
 /* PULPIT: ikony pulpitu sa czescia sceny (tapeta -> ikony -> okna -> dock),
  * wiec rysujemy je zawsze tuz po odtworzeniu tapety. Funkcja z pulpit.c
@@ -48,6 +61,15 @@ extern void pulp_rysuj_ikony_w_obszarze(int x, int y, int w, int h);
 
 #define KOLOR_SZKLO_GORNE 0x001E293B
 #define SZKLO_GORNE_ALFA  130
+
+/* paleta Windows 95 */
+#define K95_TLO      0x00C0C0C0
+#define K95_JASNY    0x00DFDFDF
+#define K95_BIALY    0x00FFFFFF
+#define K95_CIEN     0x00808080
+#define K95_CZARNY   0x00000000
+#define K95_GRANAT   0x00000080
+#define KOLOR_PULPIT_95 0x00008080
 
 #define CZAS_X       (EKRAN_SZEROKOSC - 72)
 #define CZAS_Y       8
@@ -119,6 +141,7 @@ uint32_t *obraz = (uint32_t *)0x00400000;
 #define PLIK_TAPETA_CIEMNA "TAPETA.BMP"
 #define PLIK_TAPETA_JASNA  "TAPETAJ.BMP"
 #define PLIK_TAPETA_CFG    "TAPETA.CFG"
+#define PLIK_TRYB_CFG      "TRYB.CFG"
 static uint32_t *tapeta_bitmapa = (uint32_t *)TAPETA_BITMAPA_ADRES;
 static int tapeta_bitmapa_wczytana;
 static int tapeta_jasna;
@@ -168,6 +191,9 @@ static uint32_t tapeta_piksel(int x, int y)
     if (x >= EKRAN_SZEROKOSC) x = EKRAN_SZEROKOSC - 1;
     if (y < 0) y = 0;
     if (y >= EKRAN_WYSOKOSC) y = EKRAN_WYSOKOSC - 1;
+    if (tryb_klasyczny) {
+        return KOLOR_PULPIT_95;
+    }
     if (tapeta_bitmapa_wczytana) {
         return tapeta_bitmapa[(uint32_t)y * EKRAN_SZEROKOSC + (uint32_t)x];
     }
@@ -189,6 +215,21 @@ static void narysuj_tlo_poziome(int y0, int y1)
     }
     /* PULPIT: ikony leza nad tapeta */
     if (y1 > y0) pulp_rysuj_ikony_w_obszarze(0, y0, EKRAN_SZEROKOSC, y1 - y0);
+}
+
+/* wypelnia prostokat bezposrednio w buforze obraz (z przycinaniem do ekranu) */
+static void obraz_prost(int x, int y, int w, int h, uint32_t kolor)
+{
+    int x2 = x + w;
+    int y2 = y + h;
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    if (x2 > EKRAN_SZEROKOSC) x2 = EKRAN_SZEROKOSC;
+    if (y2 > EKRAN_WYSOKOSC) y2 = EKRAN_WYSOKOSC;
+    for (int py = y; py < y2; py++) {
+        uint32_t offset = (uint32_t)py * EKRAN_SZEROKOSC;
+        for (int px = x; px < x2; px++) obraz[offset + px] = kolor;
+    }
 }
 
 /* ====================================================================
@@ -280,8 +321,50 @@ void rysuj_szklo(int x, int y, int w, int h, int promien, uint32_t tint,
 
 static void szklo_gorne(int x, int w)
 {
+    if (tryb_klasyczny) {
+        /* tryb klasyczny: plaski granatowy pasek zamiast szkla */
+        obraz_prost(x, 0, w, PASEK_GORNY_WYSOKOSC - 1, K95_GRANAT);
+        obraz_prost(x, PASEK_GORNY_WYSOKOSC - 1, w, 1, K95_CIEN);
+        return;
+    }
     rysuj_szklo(x, 0, w, PASEK_GORNY_WYSOKOSC, 0, KOLOR_SZKLO_GORNE, SZKLO_GORNE_ALFA, 0);
     rysuj_prostokat_polprzezroczysty(x, PASEK_GORNY_WYSOKOSC - 1, w, 1, 0x00000000, 70);
+}
+
+/* ====================================================================
+ * Elementy 3D w stylu Windows 95 (uzywane tez przez inne pliki)
+ * styl: 0 = wypukly (przycisk), 1 = wklesly (pole), 2 = wcisniety przycisk
+ * ==================================================================== */
+void rysuj_ramke_95(int x, int y, int w, int h, int styl)
+{
+    uint32_t zt, zb, wt, wb;   /* zewnetrzna gora/lewo, dol/prawo, wewnetrzna gora/lewo, dol/prawo */
+    if (w < 4 || h < 4) return;
+    if (styl == 0) {
+        zt = K95_BIALY; zb = K95_CZARNY; wt = K95_JASNY; wb = K95_CIEN;
+    } else if (styl == 1) {
+        zt = K95_CIEN; zb = K95_BIALY; wt = K95_CZARNY; wb = K95_JASNY;
+    } else {
+        zt = K95_CZARNY; zb = K95_BIALY; wt = K95_CIEN; wb = K95_JASNY;
+    }
+    rysuj_prostokat(x, y, w - 1, 1, zt);
+    rysuj_prostokat(x, y, 1, h - 1, zt);
+    rysuj_prostokat(x, y + h - 1, w, 1, zb);
+    rysuj_prostokat(x + w - 1, y, 1, h, zb);
+    rysuj_prostokat(x + 1, y + 1, w - 3, 1, wt);
+    rysuj_prostokat(x + 1, y + 1, 1, h - 3, wt);
+    rysuj_prostokat(x + 1, y + h - 2, w - 2, 1, wb);
+    rysuj_prostokat(x + w - 2, y + 1, 1, h - 2, wb);
+}
+
+void rysuj_przycisk_95(int x, int y, int w, int h, const char *tekst, int wcisniety)
+{
+    int dl = 0;
+    int off = wcisniety ? 1 : 0;
+    while (tekst && tekst[dl]) dl++;
+    rysuj_prostokat(x, y, w, h, K95_TLO);
+    rysuj_ramke_95(x, y, w, h, wcisniety ? 2 : 0);
+    if (dl > 0)
+        rysuj_tekst_chicago(x + (w - dl * 8) / 2 + off, y + (h - 8) / 2 + off, tekst, K95_CZARNY);
 }
 
 static void narysuj_ikone_internetu(void)
@@ -301,7 +384,14 @@ static void narysuj_ikone_internetu(void)
 
 static void narysuj_czas_paska(void)
 {
+    /* w trybie klasycznym zegar jest w tacy paska zadan (menu_start.c) */
+    if (tryb_klasyczny) return;
     rysuj_tekst_chicago(CZAS_X, CZAS_Y, czas_paska, KOLOR_TEKST_BIALY);
+}
+
+const char *pobierz_czas_paska(void)
+{
+    return czas_paska;
 }
 
 void ustaw_czas_paska(const char *czas)
@@ -313,6 +403,7 @@ void ustaw_czas_paska(const char *czas)
     szklo_gorne(CZAS_X - 4, EKRAN_SZEROKOSC - (CZAS_X - 4));
     narysuj_czas_paska();
     odswiez_fragment_widoku(CZAS_X - 4, 0, EKRAN_SZEROKOSC - (CZAS_X - 4), PASEK_GORNY_WYSOKOSC);
+    if (tryb_klasyczny) menu_start_odswiez_tray();
 }
 
 void ustaw_status_internetu(uint8_t dostepny)
@@ -449,7 +540,9 @@ void odtworz_fragment_tla_bufor(int x, int y, int szerokosc, int wysokosc)
         uint32_t offset = (uint32_t)py * EKRAN_SZEROKOSC + (uint32_t)x;
         if (py < PASEK_GORNY_WYSOKOSC) continue;
         for (int px = 0; px < szerokosc; px++) {
-            if (tapeta_bitmapa_wczytana) {
+            if (tryb_klasyczny) {
+                obraz[offset + px] = KOLOR_PULPIT_95;
+            } else if (tapeta_bitmapa_wczytana) {
                 obraz[offset + px] = tapeta_bitmapa[offset + px];
             } else {
                 obraz[offset + px] = tapeta_gradientowa ? kolor_tla_dla_x(x + px) : kolor_tapety;
@@ -690,10 +783,23 @@ static void narysuj_kursor_bitmapa(int x, int y)
     }
 }
 
-/* Gorny pasek (24 px) + dock. Dock rozmywa to, co jest pod nim, wiec najpierw
- * odtwarzamy dolny pas sceny, a dopiero potem rysujemy dock. */
+/* Gorny pasek (24 px) + dock (lub pasek zadan w trybie klasycznym).
+ * Dock rozmywa to, co jest pod nim, wiec najpierw odtwarzamy dolny pas sceny,
+ * a dopiero potem rysujemy dock. */
 void narysuj_pasek_zadan(void)
 {
+    if (tryb_klasyczny) {
+        /* Klasyczny styl nie ma gornego paska aplikacji ani powiadomien.
+         * Odtwarzamy w tym obszarze czyste tlo pulpitu. */
+        narysuj_tlo_poziome(0, PASEK_GORNY_WYSOKOSC);
+        okno_odrysuj_dolny_pas();
+        menu_start_rysuj_dock();
+        odswiez_fragment_widoku(0, 0, EKRAN_SZEROKOSC, PASEK_GORNY_WYSOKOSC);
+        odswiez_fragment_widoku(0, DOCK_PAS_Y, EKRAN_SZEROKOSC,
+                                EKRAN_WYSOKOSC - DOCK_PAS_Y);
+        return;
+    }
+
     szklo_gorne(0, EKRAN_SZEROKOSC);
 
     menu_start_rysuj_przycisk();
@@ -979,13 +1085,64 @@ static void narysuj_tapete_tlo(void)
     }
 }
 
+/* ------------------------------------------------------------------ */
+/*  Tryb klasyczny (Windows 95): zapis w TRYB.CFG, przelaczanie        */
+/* ------------------------------------------------------------------ */
+static void tryb_zapisz_konfig(void)
+{
+    char buf[4];
+    buf[0] = tryb_klasyczny ? '1' : '0';
+    buf[1] = '\n';
+    buf[2] = 0;
+    fs_reset_directory();
+    if (write_file(PLIK_TRYB_CFG, buf, 2) != 0) {
+        if (create_file(PLIK_TRYB_CFG, 2) != 0 ||
+            write_file(PLIK_TRYB_CFG, buf, 2) != 0) {
+            return;
+        }
+    }
+}
+
+int tryb_klasyczny_czy(void)
+{
+    return tryb_klasyczny;
+}
+
+/* Przelacza styl systemu i od razu przerysowuje caly ekran. */
+void tryb_klasyczny_ustaw(int klasyczny)
+{
+    klasyczny = klasyczny != 0;
+    if (klasyczny == tryb_klasyczny) return;
+    tryb_klasyczny = klasyczny;
+    tryb_zapisz_konfig();
+
+    menu_start_reset();           /* zamyka menu, zeruje stan docka */
+    okno_dopasuj_do_trybu();      /* okna musza zmiescic sie nad dockiem / paskiem zadan */
+    pulp_przelicz_uklad();        /* siatka ikon zalezy od wysokosci pulpitu */
+
+    odtworz_fragment_tla_bufor(0, PASEK_GORNY_WYSOKOSC, EKRAN_SZEROKOSC,
+                               EKRAN_WYSOKOSC - PASEK_GORNY_WYSOKOSC);
+    if (okno_liczba_okien() > 0) {
+        okno_odrysuj_wszystkie();
+    }
+    narysuj_pasek_zadan();
+    odswiez_widok();
+}
+
 /* Odczyt konfiguracji przy starcie. Format: "0xRRGGBB T [NAZWA]".
- * T: 0 brak, 1 gradient, 2 obraz ciemny, 3 obraz jasny. */
+ * T: 0 brak, 1 gradient, 2 obraz ciemny, 3 obraz jasny.
+ * Tu wczytujemy tez TRYB.CFG (styl systemu). */
 int tapeta_wczytaj(void)
 {
     char buf[64];
     char tryb = '2';
     char nazwa[13] = "";
+    char tb[4];
+
+    fs_reset_directory();
+    int tn = read_file(PLIK_TRYB_CFG, tb, 3);
+    tryb_klasyczny = (tn > 0 && tb[0] == '1') ? 1 : 0;
+
     fs_reset_directory();
     int n = read_file(PLIK_TAPETA_CFG, buf, sizeof(buf) - 1);
     if (n > 0) {
@@ -1018,7 +1175,10 @@ int tapeta_wczytaj(void)
             fs_reset_directory();
             tapeta_bitmapa_wczytana = tapeta_zaladuj_plik(PLIK_TAPETA_CIEMNA);
         }
-        if (!tapeta_bitmapa_wczytana && n <= 0) return 0;
+        if (!tapeta_bitmapa_wczytana && n <= 0) {
+            if (tryb_klasyczny) narysuj_tapete_tlo();
+            return 0;
+        }
         tapeta_gradientowa = 0;
     }
     narysuj_tapete_tlo();

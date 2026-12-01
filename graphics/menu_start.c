@@ -22,17 +22,25 @@
 #include <graphics/terminal.h>
 #include <graphics/ustawienia.h>
 
+/* tryb klasyczny (Windows 95) - definicje w rysowanie.c */
+extern int tryb_klasyczny;
+void rysuj_ramke_95(int x, int y, int w, int h, int styl);
+void rysuj_przycisk_95(int x, int y, int w, int h, const char *tekst, int wcisniety);
+extern const char *pobierz_czas_paska(void);
+
 /* --- uklad gornego paska i docka --- */
 #ifndef PASEK_GORNY_WYSOKOSC
-#define PASEK_GORNY_WYSOKOSC 24
+#define PASEK_GORNY_WYSOKOSC (tryb_klasyczny ? 0 : 24)
 #endif
 #define DOCK_WYSOKOSC_PX    60
 #define DOCK_MARGINES_DOLNY 10
 #define DOCK_MAG_GORA       28    /* miejsce nad dockiem na powiekszone ikony */
+#define TASKBAR95_H         28    /* wysokosc paska zadan w trybie klasycznym */
 /* gorna krawedz pasa, ktory przerysowujemy razem z dockiem */
-#define DOCK_PAS_Y          (EKRAN_WYSOKOSC - DOCK_MARGINES_DOLNY - DOCK_WYSOKOSC_PX - DOCK_MAG_GORA)
-/* gorna krawedz samego szkla docka */
-#define DOCK_SZKLO_Y        (DOCK_PAS_Y + DOCK_MAG_GORA)
+#define DOCK_PAS_Y          (tryb_klasyczny ? (EKRAN_WYSOKOSC - TASKBAR95_H) : \
+                             (EKRAN_WYSOKOSC - DOCK_MARGINES_DOLNY - DOCK_WYSOKOSC_PX - DOCK_MAG_GORA))
+/* gorna krawedz samego szkla docka (w klasycznym: gorna krawedz paska zadan) */
+#define DOCK_SZKLO_Y        (tryb_klasyczny ? DOCK_PAS_Y : (DOCK_PAS_Y + DOCK_MAG_GORA))
 #define OKNA_DOL_MAKS       (DOCK_SZKLO_Y - 8)
 void rysuj_szklo(int x, int y, int w, int h, int promien,
                  uint32_t tint, uint32_t alfa, int z_obrazu);
@@ -40,6 +48,8 @@ int menu_start_czy_w_docku(int x, int y);
 void menu_start_rysuj_dock(void);
 void menu_start_dock_hover(int x, int y);
 void okno_odrysuj_dolny_pas(void);
+void menu_start_reset(void);
+void menu_start_odswiez_tray(void);
 extern uint32_t *obraz;
 
 /* ---------------- menu w lewym gornym rogu ---------------- */
@@ -520,14 +530,16 @@ static void dock_ikona_bezposrednio(int idx, int x, int y)
 /* Kazda ikone rysujemy raz na czarnym i raz na bialym tle i z roznicy
  * wyliczamy przezroczystosc. Gdy rysowanie nie trafia do bufora obraz
  * (tryb ze sterownikiem hal_gfx), cache jest wylaczony i dock dziala bez
- * powiekszania. */
+ * powiekszania. Cache jest uzywany tez w menu Start trybu klasycznego. */
 static void dock_zbuduj_cache(void)
 {
     static uint32_t zapas[DOCK_BLOK * DOCK_BLOK];
     static uint32_t czarne[DOCK_BLOK * DOCK_BLOK];
     static uint32_t biale[DOCK_BLOK * DOCK_BLOK];
     int bx = 4;
-    int by = DOCK_PAS_Y + 20;
+    /* miejsce robocze: w trybie klasycznym pas docka lezy tuz przy dole ekranu,
+     * wiec uzywamy lewego gornego obszaru (jest przywracany po budowie cache) */
+    int by = tryb_klasyczny ? 60 : DOCK_PAS_Y + 20;
     int ok = 1;
 
     dock_cache_proba = 1;
@@ -741,6 +753,331 @@ static void dock_rysuj_pozycje(int cache_idx, const char *tytul, const struct do
     }
 }
 
+static void dock_uruchom(int indeks);
+
+/* ====================================================================
+ * TRYB KLASYCZNY (Windows 95): pasek zadan + menu Start
+ * ==================================================================== */
+#define K95_TLO      0x00C0C0C0
+#define K95_JASNY    0x00DFDFDF
+#define K95_BIALY    0x00FFFFFF
+#define K95_CIEN     0x00808080
+#define K95_CZARNY   0x00000000
+#define K95_GRANAT   0x00000080
+
+#define TB_H         TASKBAR95_H
+#define TB_START_X   2
+#define TB_START_W   60
+#define TB_ZAD_X0    72
+#define TB_TRAY_W    56
+#define TB_MAX_ZAD   16
+
+#define SM_X         2
+#define SM_W         196
+#define SM_ITEM_H    24
+#define SM_BOK       24
+#define SM_SEP       8
+#define SM_ILE       (DOCK_APEK + 1)           /* aplikacje + "Zamknij system" */
+#define SM_H         (6 + DOCK_APEK * SM_ITEM_H + SM_SEP + SM_ITEM_H)
+#define SM_Y         (DOCK_Y - SM_H)
+#define SM_IKONA_S   640                        /* skala ikony w menu: 32 px * 0.625 = 20 px */
+
+static uint8_t sm_otwarte;
+static int sm_hover = -1;
+
+static const char *const nazwy_menu95[DOCK_APEK] = {
+    "Notatnik", "Konta", "Pliki", "Przegladarka", "Kalkulator",
+    "Gra", "Malowanie", "Menedzer zadan", "Duszki", "Terminal", "Ustawienia"
+};
+
+/* stala kolejnosc przyciskow okien na pasku zadan (kolejnosc otwierania) */
+static struct okno *tb_lista[TB_MAX_ZAD];
+static int tb_n;
+
+static void tb_sync(void)
+{
+    int j = 0;
+    for (int i = 0; i < tb_n; i++)
+        if (tb_lista[i] && tb_lista[i]->otwarte) tb_lista[j++] = tb_lista[i];
+    tb_n = j;
+    for (int i = 0; i < okno_liczba_okien(); i++) {
+        struct okno *o = okno_pobierz_okno(i);
+        int jest = 0;
+        if (!o || !o->otwarte) continue;
+        for (int k = 0; k < tb_n; k++)
+            if (tb_lista[k] == o) { jest = 1; break; }
+        if (!jest && tb_n < TB_MAX_ZAD) tb_lista[tb_n++] = o;
+    }
+}
+
+static int tb_szer_przycisku(int n)
+{
+    int avail = EKRAN_SZEROKOSC - TB_ZAD_X0 - TB_TRAY_W - 8;
+    int s;
+    if (n <= 0) return 0;
+    s = (avail - 2 * (n - 1)) / n;
+    if (s > 160) s = 160;
+    if (s < 24) s = 24;
+    return s;
+}
+
+static int tb_x_przycisku(int i, int s)
+{
+    return TB_ZAD_X0 + i * (s + 2);
+}
+
+/* ktory przycisk okna jest pod (x, y); -1 = zaden */
+static int tb_hit(int x, int y)
+{
+    int s = tb_szer_przycisku(tb_n);
+    if (y < DOCK_Y + 4 || y >= DOCK_Y + 26) return -1;
+    for (int i = 0; i < tb_n; i++) {
+        int bx = tb_x_przycisku(i, s);
+        if (x >= bx && x < bx + s) return i;
+    }
+    return -1;
+}
+
+static int tb_na_start(int x, int y)
+{
+    return x >= TB_START_X && x < TB_START_X + TB_START_W &&
+           y >= DOCK_Y + 4 && y < DOCK_Y + 26;
+}
+
+static void tb_tray(void)
+{
+    int tx = EKRAN_SZEROKOSC - TB_TRAY_W - 2;
+    int ty = DOCK_Y + 4;
+    const char *cz = pobierz_czas_paska();
+    char buf[6];
+    int n = 0;
+    while (cz[n] && n < 5) { buf[n] = cz[n]; n++; }
+    buf[n] = 0;
+    rysuj_prostokat(tx, ty, TB_TRAY_W, 22, K95_TLO);
+    rysuj_ramke_95(tx, ty, TB_TRAY_W, 22, 1);
+    rysuj_tekst_chicago(tx + 8, ty + 7, buf, K95_CZARNY);
+}
+
+void menu_start_odswiez_tray(void)
+{
+    if (!tryb_klasyczny) return;
+    tb_tray();
+    odswiez_fragment_widoku(EKRAN_SZEROKOSC - TB_TRAY_W - 4, DOCK_Y, TB_TRAY_W + 4, TB_H);
+}
+
+static void tb_rysuj(void)
+{
+    int y0 = DOCK_Y;
+    int s = tb_szer_przycisku(tb_n);
+
+    rysuj_prostokat(0, y0, EKRAN_SZEROKOSC, TB_H, K95_TLO);
+    rysuj_prostokat(0, y0, EKRAN_SZEROKOSC, 1, K95_JASNY);
+    rysuj_prostokat(0, y0 + 1, EKRAN_SZEROKOSC, 1, K95_BIALY);
+
+    /* przycisk Start: tylko napis, bez ikony */
+    {
+        int bx = TB_START_X;
+        int by = y0 + 4;
+        int wc = sm_otwarte ? 1 : 0;
+        rysuj_prostokat(bx, by, TB_START_W, 22, K95_TLO);
+        rysuj_ramke_95(bx, by, TB_START_W, 22, wc ? 2 : 0);
+        rysuj_tekst_chicago(bx + (TB_START_W - 5 * 8) / 2 + wc,
+                            by + 7 + wc, "Start", K95_CZARNY);
+        rysuj_tekst_chicago(bx + (TB_START_W - 5 * 8) / 2 + 1 + wc,
+                            by + 7 + wc, "Start", K95_CZARNY);
+    }
+
+    /* grawerowany separator */
+    rysuj_prostokat(TB_START_X + TB_START_W + 4, y0 + 4, 1, 22, K95_CIEN);
+    rysuj_prostokat(TB_START_X + TB_START_W + 5, y0 + 4, 1, 22, K95_BIALY);
+
+    /* przyciski okien */
+    for (int i = 0; i < tb_n; i++) {
+        struct okno *o = tb_lista[i];
+        int bx = tb_x_przycisku(i, s);
+        int by = y0 + 4;
+        int akt = (o == aktywne_okno && !o->zminimalizowane);
+        char buf[24];
+        int maxc = (s - 10) / 8;
+        int n = 0;
+        if (maxc > 20) maxc = 20;
+        rysuj_prostokat(bx, by, s, 22, akt ? K95_JASNY : K95_TLO);
+        rysuj_ramke_95(bx, by, s, 22, akt ? 2 : 0);
+        while (o->tytul && o->tytul[n] && n < maxc) { buf[n] = o->tytul[n]; n++; }
+        buf[n] = 0;
+        if (n > 0) {
+            int off = akt ? 1 : 0;
+            rysuj_tekst_chicago(bx + 5 + off, by + 7 + off, buf, K95_CZARNY);
+            if (akt) rysuj_tekst_chicago(bx + 6 + off, by + 7 + off, buf, K95_CZARNY);
+        }
+    }
+
+    tb_tray();
+}
+
+/* ---- menu Start ---- */
+static int sm_item_y(int i)
+{
+    return SM_Y + 3 + i * SM_ITEM_H + (i >= DOCK_APEK ? SM_SEP : 0);
+}
+
+static int sm_item_at(int x, int y)
+{
+    int x0 = SM_X + 3 + SM_BOK;
+    if (x < x0 || x >= SM_X + SM_W - 3) return -1;
+    for (int i = 0; i < SM_ILE; i++) {
+        int iy = sm_item_y(i);
+        if (y >= iy && y < iy + SM_ITEM_H) return i;
+    }
+    return -1;
+}
+
+static int sm_w_menu(int x, int y)
+{
+    return x >= SM_X && x < SM_X + SM_W && y >= SM_Y && y < SM_Y + SM_H;
+}
+
+static void sm_rysuj(void)
+{
+    int x = SM_X;
+    int y = SM_Y;
+    int x0 = SM_X + 3 + SM_BOK;
+    int wi = SM_W - 6 - SM_BOK;
+    const char *napis = "TARIXENOS";
+
+    if (!dock_cache_proba) dock_zbuduj_cache();
+
+    rysuj_prostokat(x, y, SM_W, SM_H, K95_TLO);
+    rysuj_ramke_95(x, y, SM_W, SM_H, 0);
+
+    /* granatowy pasek boczny */
+    rysuj_prostokat(x + 3, y + 3, SM_BOK, SM_H - 6, K95_GRANAT);
+    for (int i = 0; napis[i]; i++) {
+        char t[2];
+        t[0] = napis[i];
+        t[1] = 0;
+        rysuj_tekst_chicago(x + 3 + 8, y + SM_H - 10 - (int)(sizeof("TARIXENOS") - 1) * 12 + i * 12,
+                            t, K95_BIALY);
+    }
+
+    for (int i = 0; i < SM_ILE; i++) {
+        int iy = sm_item_y(i);
+        int hov = (i == sm_hover);
+        const char *nazwa = i < DOCK_APEK ? nazwy_menu95[i] : "Zamknij system...";
+        rysuj_prostokat(x0, iy, wi, SM_ITEM_H, hov ? K95_GRANAT : K95_TLO);
+        if (i < DOCK_APEK) {
+            if (dock_cache_ok) dock_blit(i, x0 + 4, iy + 2, SM_IKONA_S);
+        } else {
+            wypelnij_okrag(x0 + 14, iy + 12, 8, 0x00C00000);
+            wypelnij_okrag(x0 + 14, iy + 12, 5, 0x00FFFFFF);
+            rysuj_prostokat(x0 + 13, iy + 5, 2, 8, 0x00FFFFFF);
+            rysuj_prostokat(x0 + 13, iy + 5, 2, 7, 0x00C00000);
+        }
+        rysuj_tekst_chicago(x0 + 32, iy + 8, nazwa, hov ? K95_BIALY : K95_CZARNY);
+        if (i == DOCK_APEK - 1) {   /* separator przed "Zamknij system" */
+            int sy = iy + SM_ITEM_H + 3;
+            rysuj_prostokat(x0 + 2, sy, wi - 4, 1, K95_CIEN);
+            rysuj_prostokat(x0 + 2, sy + 1, wi - 4, 1, K95_BIALY);
+        }
+    }
+}
+
+static void sm_odswiez(void)
+{
+    odswiez_fragment_widoku(SM_X, SM_Y, SM_W, SM_H);
+}
+
+static void sm_zamknij(void)
+{
+    if (!sm_otwarte) return;
+    sm_otwarte = 0;
+    sm_hover = -1;
+    odtworz_fragment_tla(SM_X - 2, SM_Y - 2, SM_W + 4, SM_H + 4);
+    okno_odrysuj_wszystkie();
+}
+
+static void sm_otworz(void)
+{
+    sm_otwarte = 1;
+    sm_hover = -1;
+    narysuj_pasek_zadan();      /* wcisniety Start + menu (rysuje je menu_start_rysuj_dock) */
+    sm_odswiez();
+}
+
+/* aplikacja z menu Start: przywroc / ustaw fokus na istniejacym oknie albo uruchom nowe */
+static void sm_uruchom(int indeks)
+{
+    struct okno *cel = 0;
+    struct okno *zmin = 0;
+    for (int i = okno_liczba_okien() - 1; i >= 0; i--) {
+        struct okno *o = okno_pobierz_okno(i);
+        if (!o || !o->otwarte || dock_indeks_dla_tytulu(o->tytul) != indeks) continue;
+        if (o->zminimalizowane) {
+            if (!zmin) zmin = o;
+        } else if (!cel) {
+            cel = o;
+        }
+    }
+    if (cel) {
+        okno_ustaw_aktywne(cel);
+        okno_odrysuj_wszystkie();
+        return;
+    }
+    if (zmin) {
+        okno_przywroc(zmin);
+        return;
+    }
+    dock_uruchom(indeks);
+}
+
+static void klik_95(int x, int y)
+{
+    int na_start = tb_na_start(x, y);
+
+    if (sm_otwarte) {
+        if (sm_w_menu(x, y)) {
+            int it = sm_item_at(x, y);
+            if (it >= 0) {
+                sm_zamknij();
+                if (it >= DOCK_APEK) shutdown();
+                else sm_uruchom(it);
+            }
+            return;
+        }
+        sm_zamknij();
+        if (na_start) return;       /* klik w Start przy otwartym menu tylko je zamyka */
+    }
+
+    if (na_start) {
+        sm_otworz();
+        return;
+    }
+
+    tb_sync();
+    int i = tb_hit(x, y);
+    if (i >= 0) {
+        struct okno *o = tb_lista[i];
+        if (o->zminimalizowane) {
+            okno_przywroc(o);
+        } else if (o == aktywne_okno) {
+            okno_zminimalizuj(o);
+        } else {
+            okno_ustaw_aktywne(o);
+            okno_odrysuj_wszystkie();
+        }
+    }
+}
+
+/* Wywolywane z rysowanie.c po przelaczeniu trybu. */
+void menu_start_reset(void)
+{
+    menu_otwarte = 0;
+    sm_otwarte = 0;
+    sm_hover = -1;
+    dock_hover_aktywny = 0;
+    tb_n = 0;
+}
+
 void pasek_zadan_rysuj_ikone(int x, int y, const char *tytul)
 {
     int idx = dock_indeks_dla_tytulu(tytul);
@@ -750,6 +1087,12 @@ void pasek_zadan_rysuj_ikone(int x, int y, const char *tytul)
 struct okno *pasek_zadan_ikona_na_pozycji(int x, int y)
 {
     int idx;
+    if (tryb_klasyczny) {
+        tb_sync();
+        idx = tb_hit(x, y);
+        if (idx >= 0 && tb_lista[idx]->zminimalizowane) return tb_lista[idx];
+        return 0;
+    }
     if (!dock_trafienie(x, y, &idx) || idx < DOCK_APEK) return 0;
     return dock_okno_min(idx - DOCK_APEK);
 }
@@ -758,7 +1101,10 @@ int menu_start_czy_w_docku(int x, int y)
 {
     int idx;
     int lewy, szer;
-    int n = dock_licz_min();
+    int n;
+    if (tryb_klasyczny)
+        return y >= DOCK_Y || (sm_otwarte && sm_w_menu(x, y));
+    n = dock_licz_min();
     if (n > 16) n = 16;
     if (dock_trafienie(x, y, &idx)) return 1;
     dock_uloz(x, y, n, &lewy, &szer);
@@ -768,7 +1114,16 @@ int menu_start_czy_w_docku(int x, int y)
 void menu_start_rysuj_dock(void)
 {
     int lewy, szer;
-    int n = dock_licz_min();
+    int n;
+
+    if (tryb_klasyczny) {
+        tb_sync();
+        tb_rysuj();
+        if (sm_otwarte) sm_rysuj();
+        return;
+    }
+
+    n = dock_licz_min();
     if (n > 16) n = 16;
     if (!dock_cache_proba) dock_zbuduj_cache();
     dock_uloz(dock_mx, dock_my, n, &lewy, &szer);
@@ -805,9 +1160,24 @@ void menu_start_rysuj_dock(void)
  * Cala klatka jest skladana w buforze obraz (czysta scena + dock), a na ekran
  * trafia dopiero gotowy wynik, jednym odswiezeniem. Wczesniej tapeta byla
  * wysylana na ekran jeszcze przed narysowaniem docka (odtworz_fragment_tla),
- * przez co dock znikal na ulamek sekundy przy kazdym ruchu myszy. */
+ * przez co dock znikal na ulamek sekundy przy kazdym ruchu myszy.
+ *
+ * W trybie klasycznym: tylko podswietlanie pozycji otwartego menu Start. */
 void menu_start_dock_hover(int x, int y)
 {
+    if (tryb_klasyczny) {
+        dock_mx = x;
+        dock_my = y;
+        if (sm_otwarte) {
+            int h = sm_item_at(x, y);
+            if (h != sm_hover) {
+                sm_hover = h;
+                sm_rysuj();
+                sm_odswiez();
+            }
+        }
+        return;
+    }
     if (dock_hover_wylaczone) {
         dock_mx = x;
         dock_my = y;
@@ -917,6 +1287,8 @@ void menu_start_rysuj_przycisk(void)
 void menu_start(void)
 {
     menu_otwarte = 0;
+    sm_otwarte = 0;
+    sm_hover = -1;
     narysuj_pasek_zadan();
     odswiez_widok();
 }
@@ -953,6 +1325,11 @@ static void menu_start_wyczysc(void)
 
 void menu_start_przelacz(void)
 {
+    if (tryb_klasyczny) {
+        if (sm_otwarte) sm_zamknij();
+        else sm_otworz();
+        return;
+    }
     if (menu_otwarte) {
         menu_otwarte = 0;
         menu_start_wyczysc();
@@ -1027,6 +1404,11 @@ void menu_start_mouse_click(void)
     int y;
 
     mouse_pozycja(&x, &y);
+
+    if (tryb_klasyczny) {
+        klik_95(x, y);
+        return;
+    }
 
     int na_przycisku = (x >= 0 && x < PRZYCISK_SZEROKOSC && y >= 0 && y < PASEK_GORNY_WYSOKOSC);
 

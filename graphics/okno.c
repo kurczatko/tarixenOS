@@ -11,18 +11,23 @@
 #include <graphics/pulpit.h>
 #include <graphics/menu_start.h>
 
+/* tryb klasyczny (Windows 95) - definicja w rysowanie.c */
+extern int tryb_klasyczny;
+
 /* --- uklad gornego paska i docka (musi byc zgodny z menu_start.c i rysowanie.c) --- */
 #ifndef PASEK_GORNY_WYSOKOSC
-#define PASEK_GORNY_WYSOKOSC 24
+#define PASEK_GORNY_WYSOKOSC (tryb_klasyczny ? 0 : 24)
 #endif
 #define DOCK_WYSOKOSC_PX    60
 #define DOCK_MARGINES_DOLNY 10
 #define DOCK_MAG_GORA       28    /* miejsce nad dockiem na powiekszone ikony */
+#define TASKBAR95_H         28    /* wysokosc paska zadan w trybie klasycznym */
 /* gorna krawedz pasa, ktory przerysowujemy razem z dockiem */
-#define DOCK_PAS_Y          (EKRAN_WYSOKOSC - DOCK_MARGINES_DOLNY - DOCK_WYSOKOSC_PX - DOCK_MAG_GORA)
-/* gorna krawedz samego szkla docka */
-#define DOCK_SZKLO_Y        (DOCK_PAS_Y + DOCK_MAG_GORA)
-#define OKNA_DOL_MAKS       (DOCK_SZKLO_Y - 6)
+#define DOCK_PAS_Y          (tryb_klasyczny ? (EKRAN_WYSOKOSC - TASKBAR95_H) : \
+                             (EKRAN_WYSOKOSC - DOCK_MARGINES_DOLNY - DOCK_WYSOKOSC_PX - DOCK_MAG_GORA))
+/* gorna krawedz samego szkla docka (w trybie klasycznym: gorna krawedz paska zadan) */
+#define DOCK_SZKLO_Y        (tryb_klasyczny ? DOCK_PAS_Y : (DOCK_PAS_Y + DOCK_MAG_GORA))
+#define OKNA_DOL_MAKS       (tryb_klasyczny ? DOCK_SZKLO_Y : (DOCK_SZKLO_Y - 6))
 extern void menu_start_rysuj_dock(void);
 extern int menu_start_czy_w_docku(int x, int y);
 void okno_odrysuj_dolny_pas(void);
@@ -47,6 +52,17 @@ void okno_odrysuj_dolny_pas(void);
 #define BTN_X(i) (8 + 20 * (i))   /* 0 = czerwony, 1 = zolty, 2 = zielony */
 #define BTN_Y 6
 #define TYTUL_X 68
+
+/* paleta i wymiary trybu klasycznego (Windows 95) */
+#define K95_TLO      0x00C0C0C0
+#define K95_JASNY    0x00DFDFDF
+#define K95_BIALY    0x00FFFFFF
+#define K95_CIEN     0x00808080
+#define K95_CZARNY   0x00000000
+#define K95_GRANAT   0x00000080
+#define B95_W        16          /* przyciski w pasku tytulu: 16 x 14 */
+#define B95_H        14
+#define B95_Y        6
 
 /* 1 = dwa przebiegi rozmycia tresci okna (jak dawniej), 0 = jeden przebieg.
  * Drugi przebieg wplywa na ok. 12% koloru tresci, wiec praktycznie go nie widac,
@@ -150,10 +166,122 @@ static void pas_zaokraglony(int x, int y, int w, int h, int rg, int rd,
     }
 }
 
+/* ====================================================================
+ * TRYB KLASYCZNY: okno w stylu Windows 95
+ * ==================================================================== */
+
+/* plaski prostokat z przycinaniem do odswiezanego obszaru */
+static void k_prost(int x, int y, int w, int h, uint32_t kolor)
+{
+    wypelnij_pas(x, y, w, h, kolor, 100);
+}
+
+/* ramka 3D: styl 0 = wypukla, 1 = wklesla, 2 = wcisnieta */
+static void k_ramka(int x, int y, int w, int h, int styl)
+{
+    uint32_t zt, zb, wt, wb;
+    if (w < 4 || h < 4) return;
+    if (styl == 0) {
+        zt = K95_BIALY; zb = K95_CZARNY; wt = K95_JASNY; wb = K95_CIEN;
+    } else if (styl == 1) {
+        zt = K95_CIEN; zb = K95_BIALY; wt = K95_CZARNY; wb = K95_JASNY;
+    } else {
+        zt = K95_CZARNY; zb = K95_BIALY; wt = K95_CIEN; wb = K95_JASNY;
+    }
+    k_prost(x, y, w - 1, 1, zt);
+    k_prost(x, y, 1, h - 1, zt);
+    k_prost(x, y + h - 1, w, 1, zb);
+    k_prost(x + w - 1, y, 1, h, zb);
+    k_prost(x + 1, y + 1, w - 3, 1, wt);
+    k_prost(x + 1, y + 1, 1, h - 3, wt);
+    k_prost(x + 1, y + h - 2, w - 2, 1, wb);
+    k_prost(x + w - 2, y + 1, 1, h - 2, wb);
+}
+
+/* polozenie przycisku paska tytulu: i = 0 zamknij, 1 minimalizuj, 2 maksymalizuj */
+static int b95_x(const struct okno *okno, int i)
+{
+    if (i == 0) return okno->x + okno->szerokosc - 22;
+    if (i == 2) return okno->x + okno->szerokosc - 40;
+    return okno->x + okno->szerokosc - 56;
+}
+
+/* glif: 0 = X, 1 = minimalizuj, 2 = maksymalizuj, 3 = przywroc */
+static void k_przycisk_okna(int bx, int by, int glif)
+{
+    k_prost(bx, by, B95_W, B95_H, K95_TLO);
+    k_ramka(bx, by, B95_W, B95_H, 0);
+    if (glif == 0) {
+        for (int i = 0; i < 7; i++) {
+            k_prost(bx + 4 + i, by + 3 + i, 2, 1, K95_CZARNY);
+            k_prost(bx + 4 + i, by + 9 - i, 2, 1, K95_CZARNY);
+        }
+    } else if (glif == 1) {
+        k_prost(bx + 4, by + 9, 6, 2, K95_CZARNY);
+    } else if (glif == 2) {
+        k_prost(bx + 3, by + 3, 10, 2, K95_CZARNY);
+        k_prost(bx + 3, by + 5, 1, 5, K95_CZARNY);
+        k_prost(bx + 12, by + 5, 1, 5, K95_CZARNY);
+        k_prost(bx + 3, by + 9, 10, 1, K95_CZARNY);
+    } else {
+        k_prost(bx + 5, by + 3, 8, 1, K95_CZARNY);      /* tylne okienko */
+        k_prost(bx + 12, by + 3, 1, 5, K95_CZARNY);
+        k_prost(bx + 5, by + 3, 1, 2, K95_CZARNY);
+        k_prost(bx + 3, by + 5, 8, 2, K95_CZARNY);      /* przednie okienko */
+        k_prost(bx + 3, by + 7, 1, 3, K95_CZARNY);
+        k_prost(bx + 10, by + 7, 1, 3, K95_CZARNY);
+        k_prost(bx + 3, by + 9, 8, 1, K95_CZARNY);
+    }
+}
+
+static void narysuj_okno_95(struct okno *okno)
+{
+    int x = okno->x, y = okno->y;
+    int w = okno->szerokosc, h = okno->wysokosc;
+    int akt = (okno == aktywne_okno);
+    char tytul[40];
+    int maxc = (w - 68) / 8;
+    int n = 0;
+
+    k_prost(x, y, w, h, K95_TLO);
+    k_ramka(x, y, w, h, 0);
+
+    /* pasek tytulu */
+    k_prost(x + 4, y + 4, w - 8, 18, akt ? K95_GRANAT : K95_CIEN);
+    if (maxc > 38) maxc = 38;
+    while (okno->tytul && okno->tytul[n] && n < maxc) {
+        tytul[n] = okno->tytul[n];
+        n++;
+    }
+    tytul[n] = 0;
+    if (n > 0 && klip_przecina(x + 8, y + 8, n * 8 + 1, 10)) {
+        rysuj_tekst_chicago(x + 8, y + 9, tytul, K95_BIALY);
+        rysuj_tekst_chicago(x + 9, y + 9, tytul, K95_BIALY);     /* pogrubienie */
+    }
+
+    k_przycisk_okna(b95_x(okno, 1), y + B95_Y, 1);
+    k_przycisk_okna(b95_x(okno, 2), y + B95_Y, okno->zmaksymalizowane ? 3 : 2);
+    k_przycisk_okna(b95_x(okno, 0), y + B95_Y, 0);
+
+    /* obszar roboczy: wklesla ramka i biale tlo */
+    k_ramka(x + 6, y + 26, w - 12, h - 32, 1);
+    k_prost(x + 8, y + 28, w - 16, h - 36, K95_BIALY);
+
+    if (okno->rysuj_zawartosc && klip_przecina(x + 8, y + 30, w - 16, h - 38))
+        okno->rysuj_zawartosc(x + 8, y + 30, w - 16, h - 38);
+}
+
 static int w_przycisku(const struct okno *okno, int x, int y, int i)
 {
-    int px = okno->x + BTN_X(i);
-    int py = okno->y + BTN_Y;
+    int px;
+    int py;
+    if (tryb_klasyczny) {
+        px = b95_x(okno, i);
+        py = okno->y + B95_Y;
+        return x >= px && x < px + B95_W && y >= py && y < py + B95_H;
+    }
+    px = okno->x + BTN_X(i);
+    py = okno->y + BTN_Y;
     return x >= px && x < px + BTN_ROZMIAR && y >= py && y < py + BTN_ROZMIAR;
 }
 
@@ -164,6 +292,10 @@ static void narysuj_okno_bez_odswiezania(struct okno *okno)
     if (okno->pelnoekranowy) {
         if (okno->rysuj_zawartosc)
             okno->rysuj_zawartosc(okno->x, okno->y, okno->szerokosc, okno->wysokosc);
+        return;
+    }
+    if (tryb_klasyczny) {
+        narysuj_okno_95(okno);
         return;
     }
     {
@@ -453,7 +585,7 @@ void okno_zamknij(struct okno *okno)
 int okno_obsluz_klikniecie(int x, int y)
 {
     struct okno *trafione = 0;
-    /* dock jest ponad oknami: klik w dock nie trafia w okno pod nim */
+    /* dock / pasek zadan jest ponad oknami: klik w niego nie trafia w okno pod nim */
     if (menu_start_czy_w_docku(x, y)) return 0;
     for (int indeks = liczba_okien - 1; indeks >= 0; indeks--) {
         struct okno *kandydat = okna[indeks];
@@ -486,15 +618,15 @@ int okno_obsluz_klikniecie(int x, int y)
         return 1;
     }
 
-    if (w_przycisku(trafione, x, y, 0)) {          /* czerwony: zamknij */
+    if (w_przycisku(trafione, x, y, 0)) {          /* zamknij */
         okno_zamknij(trafione);
         return 1;
     }
-    if (w_przycisku(trafione, x, y, 1)) {          /* zolty: minimalizuj */
+    if (w_przycisku(trafione, x, y, 1)) {          /* minimalizuj */
         okno_zminimalizuj(trafione);
         return 1;
     }
-    if (w_przycisku(trafione, x, y, 2)) {          /* zielony: powieksz / przywroc */
+    if (w_przycisku(trafione, x, y, 2)) {          /* powieksz / przywroc */
         if (trafione->zmaksymalizowane) okno_przywroc_rozmiar(trafione);
         else okno_maksymalizuj(trafione);
         return 1;
@@ -628,6 +760,8 @@ void okno_zakoncz_przeciaganie(void)
  *
  * Liczba klatek jest dobierana do liczby okien lezacych pod animowanym
  * oknem: gdy nic go nie przeslania, jest pelne GENIE_KLATKI.
+ *
+ * W trybie klasycznym animacji nie ma (okno znika od razu).
  * ==================================================================== */
 
 #define GENIE_FP 1024
@@ -930,7 +1064,7 @@ void okno_zminimalizuj(struct okno *okno)
     if (!okno || !okno->otwarte || okno->zminimalizowane) return;
     if (okno->pelnoekranowy) return;
 
-    okno_genie_animuj(okno, 0);
+    if (!tryb_klasyczny) okno_genie_animuj(okno, 0);
 
     int zamkniety_x = okno->x;
     int zamkniety_y = okno->y;
@@ -955,7 +1089,7 @@ void okno_przywroc(struct okno *okno)
 {
     if (!okno || !okno->otwarte || !okno->zminimalizowane) return;
 
-    okno_genie_animuj(okno, 1);
+    if (!tryb_klasyczny) okno_genie_animuj(okno, 1);
 
     okno->zminimalizowane = 0;
     okno_przenies_na_wierzch(okno);
@@ -997,6 +1131,32 @@ void okno_przywroc_rozmiar(struct okno *okno)
     okno_przenies_na_wierzch(okno);
     pulp_zglosz_zmiane();
     okno_odrysuj_wszystkie();
+}
+
+/* Po przelaczeniu trybu (nowoczesny <-> klasyczny) zmienia sie dolna granica
+ * okien (dock vs pasek zadan). Maksymalizowane i pelnoekranowe okna dostaja
+ * nowa wysokosc, a pozostale sa podciagane tak, by nie lezaly pod dolnym paskiem. */
+void okno_dopasuj_do_trybu(void)
+{
+    for (int i = 0; i < liczba_okien; i++) {
+        struct okno *o = okna[i];
+        if (!o || !o->otwarte) continue;
+        if (o->zmaksymalizowane || o->pelnoekranowy) {
+            o->x = 0;
+            o->y = PASEK_GORNY_WYSOKOSC;
+            o->szerokosc = EKRAN_SZEROKOSC;
+            o->wysokosc = OKNA_DOL_MAKS - PASEK_GORNY_WYSOKOSC;
+        } else if (o->y + o->wysokosc > OKNA_DOL_MAKS) {
+            int ny = OKNA_DOL_MAKS - o->wysokosc;
+            if (ny < PASEK_GORNY_WYSOKOSC) ny = PASEK_GORNY_WYSOKOSC;
+            o->y = ny;
+        }
+        if (o->y_poprzednie + o->wysokosc_poprzednia > OKNA_DOL_MAKS) {
+            int ny = OKNA_DOL_MAKS - o->wysokosc_poprzednia;
+            if (ny < PASEK_GORNY_WYSOKOSC) ny = PASEK_GORNY_WYSOKOSC;
+            o->y_poprzednie = ny;
+        }
+    }
 }
 
 int okno_czy_zminimalizowane(const struct okno *okno)
