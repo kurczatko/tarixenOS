@@ -11,7 +11,7 @@
 #include <graphics/pulpit.h>
 #include <graphics/menu_start.h>
 
-/* tryb klasyczny (Windows 95) - definicja w rysowanie.c */
+/* tryb klasyczny (lata 90) - definicja w rysowanie.c */
 extern int tryb_klasyczny;
 
 /* --- uklad gornego paska i docka (musi byc zgodny z menu_start.c i rysowanie.c) --- */
@@ -53,7 +53,7 @@ void okno_odrysuj_dolny_pas(void);
 #define BTN_Y 6
 #define TYTUL_X 68
 
-/* paleta i wymiary trybu klasycznego (Windows 95) */
+/* paleta i wymiary trybu klasycznego (lata 90) */
 #define K95_TLO      0x00C0C0C0
 #define K95_JASNY    0x00DFDFDF
 #define K95_BIALY    0x00FFFFFF
@@ -167,7 +167,7 @@ static void pas_zaokraglony(int x, int y, int w, int h, int rg, int rd,
 }
 
 /* ====================================================================
- * TRYB KLASYCZNY: okno w stylu Windows 95
+ * TRYB KLASYCZNY: okno w stylu lata 90
  * ==================================================================== */
 
 /* plaski prostokat z przycinaniem do odswiezanego obszaru */

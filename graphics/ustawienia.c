@@ -11,7 +11,7 @@
 #include <graphics/rysowanie.h>
 #include <graphics/czcionka.h>
 
-/* tryb klasyczny (Windows 95) - zmienna i funkcje sa w rysowanie.c */
+/* tryb klasyczny (lata 90) - zmienna i funkcje sa w rysowanie.c */
 extern int tryb_klasyczny;
 extern void tryb_klasyczny_ustaw(int klasyczny);
 extern void rysuj_przycisk_95(int x, int y, int w, int h, const char *tekst, int wcisniety);
@@ -68,7 +68,7 @@ static const struct preset presety[LICZBA_PRESETOW] = {
 
 static const char *const nazwy_stylow[LICZBA_STYLI] = {
     "Nowoczesny (domyslny)",
-    "Klasyczny (Windows 95)"
+    "Klasyczny (lata 90)"
 };
 
 static struct okno okno_ust;

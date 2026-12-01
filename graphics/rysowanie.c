@@ -23,7 +23,7 @@
 int ekran_szerokosc = EKRAN_MAKS_SZEROKOSC;
 int ekran_wysokosc = EKRAN_MAKS_WYSOKOSC;
 
-/* 0 = tryb nowoczesny (domyslny), 1 = tryb klasyczny (Windows 95).
+/* 0 = tryb nowoczesny (domyslny), 1 = tryb klasyczny (lata 90).
  * Zapisywany w TRYB.CFG, zmieniany przez tryb_klasyczny_ustaw(). */
 int tryb_klasyczny = 0;
 
@@ -62,7 +62,7 @@ extern void pulp_rysuj_ikony_w_obszarze(int x, int y, int w, int h);
 #define KOLOR_SZKLO_GORNE 0x001E293B
 #define SZKLO_GORNE_ALFA  130
 
-/* paleta Windows 95 */
+/* paleta lata 90 */
 #define K95_TLO      0x00C0C0C0
 #define K95_JASNY    0x00DFDFDF
 #define K95_BIALY    0x00FFFFFF
@@ -329,7 +329,7 @@ static void szklo_gorne(int x, int w)
 }
 
 /* ====================================================================
- * Elementy 3D w stylu Windows 95 (uzywane tez przez inne pliki)
+ * Elementy 3D w stylu lata 90 (uzywane tez przez inne pliki)
  * styl: 0 = wypukly (przycisk), 1 = wklesly (pole), 2 = wcisniety przycisk
  * ==================================================================== */
 void rysuj_ramke_95(int x, int y, int w, int h, int styl)
@@ -1081,7 +1081,7 @@ static void narysuj_tapete_tlo(void)
 }
 
 /* ------------------------------------------------------------------ */
-/*  Tryb klasyczny (Windows 95): zapis w TRYB.CFG, przelaczanie        */
+/*  Tryb klasyczny (lata 90): zapis w TRYB.CFG, przelaczanie        */
 /* ------------------------------------------------------------------ */
 static void tryb_zapisz_konfig(void)
 {

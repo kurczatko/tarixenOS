@@ -22,7 +22,7 @@
 #include <graphics/terminal.h>
 #include <graphics/ustawienia.h>
 
-/* tryb klasyczny (Windows 95) - definicje w rysowanie.c */
+/* tryb klasyczny (lata 90) - definicje w rysowanie.c */
 extern int tryb_klasyczny;
 void rysuj_ramke_95(int x, int y, int w, int h, int styl);
 void rysuj_przycisk_95(int x, int y, int w, int h, const char *tekst, int wcisniety);
@@ -756,7 +756,7 @@ static void dock_rysuj_pozycje(int cache_idx, const char *tytul, const struct do
 static void dock_uruchom(int indeks);
 
 /* ====================================================================
- * TRYB KLASYCZNY (Windows 95): pasek zadan + menu Start
+ * TRYB KLASYCZNY (lata 90): pasek zadan + menu Start
  * ==================================================================== */
 #define K95_TLO      0x00C0C0C0
 #define K95_JASNY    0x00DFDFDF
