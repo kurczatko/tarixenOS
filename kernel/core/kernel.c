@@ -334,6 +334,19 @@ void __attribute__((section(".text.entry"))) kernel_main(void)
 
         kursor_tekstowy_tick();
 
+        {
+            static uint32_t last_browser_tick = 0;
+            uint32_t current_ticks = timer_ticks_get();
+            if (current_ticks != last_browser_tick) {
+                uint32_t diff = current_ticks - last_browser_tick;
+                last_browser_tick = current_ticks;
+                for (uint32_t i = 0; i < diff; i++) {
+                    browser_anim_tick();
+                }
+            }
+            browser_anim_redraw_if_dirty();
+        }
+
         uint8_t win = keyboard_windows_pressed();
         win |= usb_keyboard_windows_pressed();
         if (win) {
