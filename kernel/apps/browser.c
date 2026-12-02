@@ -183,6 +183,11 @@ static uint8_t browser_anim_dirty;
 static uint8_t *const img_sub_raw = (uint8_t *)BROWSER_SUB_RAW_ADRES;
 static uint32_t *const img_cache_base = (uint32_t *)BROWSER_IMG_CACHE_ADRES;
 static uint32_t *const img_anim_base = (uint32_t *)BROWSER_ANIM_ADRES;
+/* Klatki bezposrednio otwartego GIF-a zajmuja poczatek tego samego bufora. */
+static int browser_main_gif_frames;
+static int browser_main_gif_cur;
+static uint32_t browser_main_gif_elapsed;
+static uint16_t browser_main_gif_delay[IMG_ANIM_MAX_FRAMES];
 static char img_url[256];
 static char img_host[96];
 static char img_path[256];
@@ -740,6 +745,17 @@ void browser_anim_tick(void)
         }
         if (moved) browser_anim_dirty = 1;
     }
+    if (is_image_page && browser_main_gif_frames > 1) {
+        browser_main_gif_elapsed += BROWSER_ANIM_TICK_MS;
+        for (;;) {
+            uint32_t d = browser_main_gif_delay[browser_main_gif_cur];
+            if (d < 20) d = 100;
+            if (browser_main_gif_elapsed < d) break;
+            browser_main_gif_elapsed -= d;
+            browser_main_gif_cur = (browser_main_gif_cur + 1) % browser_main_gif_frames;
+            browser_anim_dirty = 1;
+        }
+    }
 }
 
 /* Przerysowuje okno, jesli ktoras animacja zmienila klatke. Wywolywac z petli glownej. */
@@ -793,7 +809,24 @@ static int browser_show_image(const uint8_t *buf, int length)
     uint32_t data_len = (uint32_t)(length - body);
     enum img_format fmt = img_detect(data, data_len);
 
-    int ok = img_decode(data, data_len, &img_bufs, browser_img_pixels,
+    browser_main_gif_frames = 0;
+    browser_main_gif_cur = 0;
+    browser_main_gif_elapsed = 0;
+    if (fmt == IMG_FMT_GIF) {
+        uint32_t room_px = BROWSER_ANIM_BYTES / 4u;
+        int frames = 0;
+        if (img_decode_gif_frames(data, data_len, &img_bufs, img_anim_base, room_px,
+                                  BROWSER_IMG_OUT_W, BROWSER_IMG_OUT_H,
+                                  IMG_ANIM_MAX_FRAMES, browser_main_gif_delay,
+                                  &browser_img_width, &browser_img_height, &frames)) {
+            browser_main_gif_frames = frames;
+            copy_bytes((uint8_t *)browser_img_pixels, (const uint8_t *)img_anim_base,
+                       (uint32_t)browser_img_width * (uint32_t)browser_img_height * 4u);
+        }
+    }
+
+    int ok = browser_main_gif_frames > 0 ||
+             img_decode(data, data_len, &img_bufs, browser_img_pixels,
                         BROWSER_IMG_OUT_W, BROWSER_IMG_OUT_H,
                         &browser_img_width, &browser_img_height);
     if (!ok) return 0;
@@ -1739,7 +1772,9 @@ static void browser_fetch(void)
             set_status("Przekierowanie; otworz nowy adres recznie");
             tab_clear_page();
         } else if (browser_show_image((const uint8_t *)buf, length)) {
-            set_status(img_ext[0] == 'g' ? "Obraz GIF (pierwsza klatka) - dwuklik zapisuje" :
+            set_status(img_ext[0] == 'g' ? (browser_main_gif_frames > 1
+                           ? "Animowany GIF - dwuklik zapisuje"
+                           : "GIF: odczytano 1 klatke - dwuklik zapisuje") :
                        img_ext[0] == 'p' ? "Obraz PNG - dwuklik zapisuje" :
                        img_ext[0] == 'j' ? "Obraz JPEG - dwuklik zapisuje" :
                                            "Obraz BMP - dwuklik zapisuje");
@@ -1925,7 +1960,11 @@ static void browser_draw(int x, int y, int width, int height)
             for (int ix = 0; ix < browser_img_width; ix++) {
                 int px = img_x + ix;
                 if (px >= x + width - 4) break;
-                uint32_t col = browser_img_pixels[iy * browser_img_width + ix];
+                uint32_t *frame = browser_main_gif_frames > 1
+                    ? img_anim_base + (uint32_t)browser_main_gif_cur *
+                      (uint32_t)browser_img_width * (uint32_t)browser_img_height
+                    : browser_img_pixels;
+                uint32_t col = frame[iy * browser_img_width + ix];
                 rysuj_piksel(px, py, col);
             }
         }

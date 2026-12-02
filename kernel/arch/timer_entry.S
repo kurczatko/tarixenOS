@@ -1,6 +1,6 @@
 .section .text
 .code32
-.extern proces_tick
+.extern timer_handler
 .extern current_process
 .global timer_entry
 
@@ -61,7 +61,7 @@ timer_entry:
     movl %eax, 56(%edx)                # regs.ss
 
 1:
-    call proces_tick
+    call timer_handler
 
     movl current_process, %edx
     testl %edx, %edx

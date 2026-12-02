@@ -538,6 +538,16 @@ static int decode_gif_frames(const uint8_t *f, uint32_t size, uint32_t *out, uin
             restore_pending = 1;
         }
 
+        const uint8_t *next_p = r.p;
+        if (r.block_left > 0) next_p += r.block_left;
+        while (next_p < end) {
+            uint32_t n = *next_p++;
+            if (n == 0) break;
+            if (next_p + n > end) { next_p = end; break; }
+            next_p += n;
+        }
+        p = next_p;
+
         /* Zlozenie klatki na plotnie */
         for (int y = 0; y < ih; y++) {
             int cy = top + y;
