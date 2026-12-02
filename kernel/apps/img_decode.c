@@ -920,7 +920,7 @@ static int decode_png(const uint8_t *f, uint32_t size)
                 pi->trns_n = (int)n;
                 pi->has_trns = 1;
             } else if (pi->ctype == 0 && len >= 2) {
-                pi->trns[0] = be16(d);
+                pi->trns[0] = be16(d); 
                 pi->has_trns = 1;
             } else if (pi->ctype == 2 && len >= 6) {
                 pi->trns[0] = be16(d); pi->trns[1] = be16(d + 2); pi->trns[2] = be16(d + 4);
