@@ -313,10 +313,11 @@ void __attribute__((section(".text.entry"))) kernel_main(void)
     kprint("system doszedl do glownej petli");
 
     static uint32_t usb_reinit_counter = 0;
-
     while(1) {
         char tekst_czasu[9];
         if (zegar_pobierz(tekst_czasu)) ustaw_czas_paska(tekst_czasu);
+        browser_anim_tick();
+        browser_anim_redraw_if_dirty();
         driver_manager_poll_all();
         mouse_poll();
         usb_poll();

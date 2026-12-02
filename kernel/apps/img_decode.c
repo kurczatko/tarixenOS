@@ -271,7 +271,16 @@ static uint32_t gif_lzw(struct gif_reader *r, int min_code, uint8_t *out, uint32
         r->bitcnt -= code_size;
 
         if (code == clear) { code_size = min_code + 1; next = clear + 2; prev = -1; continue; }
-        if (code == eoi) break;
+        if (code == eoi) {
+            /* Pomin pozostale bajty aktualnego podbloku i wszystkie kolejne
+             * podbloki danych, az do bajtu 0 terminujacego blok obrazu. */
+            if (r->block_left) r->p += r->block_left;
+            r->block_left = 0;
+            const uint8_t *after = gif_skip_blocks(r->p, r->end);
+            if (after) r->p = after;
+            r->done = 1;
+            break;
+        }
 
         if (prev < 0) {
             if (code >= clear) return pos;
@@ -303,6 +312,13 @@ static uint32_t gif_lzw(struct gif_reader *r, int min_code, uint8_t *out, uint32
             if (next == (1u << code_size) && code_size < 12) code_size++;
         }
         prev = (int)code;
+    }
+    if (!r->done) {
+        if (r->block_left) r->p += r->block_left;
+        r->block_left = 0;
+        const uint8_t *after = gif_skip_blocks(r->p, r->end);
+        if (after) r->p = after;
+        r->done = 1;
     }
     return pos;
 }
@@ -373,6 +389,7 @@ static int decode_gif(const uint8_t *f, uint32_t size)
         struct gif_reader r = { p, end, 0, 0, 0, 0 };
         uint32_t total = (uint32_t)iw * (uint32_t)ih;
         uint32_t got = gif_lzw(&r, min_code, B->gif_index, total);
+        p = r.p;
         if (got == 0) return 0;
         for (uint32_t i = got; i < total; i++) B->gif_index[i] = 0;
 
@@ -466,7 +483,15 @@ static int decode_gif_frames(const uint8_t *f, uint32_t size, uint32_t *out, uin
 
     int gce_disposal = 0, gce_transparent = -1, gce_delay = 0;
     int count = 0;
+    int restore_pending = 0;
+    uint32_t canvas_px = (uint32_t)cw * (uint32_t)ch;
+    uint32_t *restore = (uint32_t *)B->work_a;
+    if (canvas_px * 4u > B->work_a_max) restore = 0;
     while (p < end && count < max_frames) {
+        if (restore_pending && restore) {
+            for (uint32_t i = 0; i < canvas_px; i++) canvas[i] = restore[i];
+            restore_pending = 0;
+        }
         uint8_t block = *p++;
         if (block == 0x3B) break;
         if (block == 0x21) {
@@ -505,7 +530,13 @@ static int decode_gif_frames(const uint8_t *f, uint32_t size, uint32_t *out, uin
         struct gif_reader r = { p, end, 0, 0, 0, 0 };
         uint32_t total = (uint32_t)iw * (uint32_t)ih;
         uint32_t got = gif_lzw(&r, min_code, B->gif_index, total);
+        p = r.p;
         for (uint32_t i = got; i < total; i++) B->gif_index[i] = 0;
+
+        if (gce_disposal == 3 && restore) {
+            for (uint32_t i = 0; i < canvas_px; i++) restore[i] = canvas[i];
+            restore_pending = 1;
+        }
 
         /* Zlozenie klatki na plotnie */
         for (int y = 0; y < ih; y++) {
@@ -526,8 +557,9 @@ static int decode_gif_frames(const uint8_t *f, uint32_t size, uint32_t *out, uin
         delay_ms[count] = (uint16_t)(gce_delay >= 2 ? gce_delay * 10 : 100);
         count++;
 
-        /* Disposal 2/3: wyczysc prostokat klatki na bialo przed nastepna klatka */
-        if (gce_disposal == 2 || gce_disposal == 3) {
+        /* Disposal 2: przywroc prostokat klatki do tla. Disposal 3: przywroc
+         * stan plotna zapisany przed biezaca klatka. */
+        if (gce_disposal == 2) {
             for (int y = 0; y < ih; y++) {
                 int cy = top + y;
                 if (cy < 0 || cy >= ch) continue;
