@@ -316,8 +316,8 @@ void __attribute__((section(".text.entry"))) kernel_main(void)
     while(1) {
         char tekst_czasu[9];
         if (zegar_pobierz(tekst_czasu)) ustaw_czas_paska(tekst_czasu);
-        browser_anim_tick();
-        browser_anim_redraw_if_dirty();
+        /* browser_anim_tick() NIE jest tu wolane - animacje taktuje
+         * wylacznie blok oparty na timerze ponizej (100 Hz = 10 ms/tick). */
         driver_manager_poll_all();
         mouse_poll();
         usb_poll();
@@ -336,10 +336,16 @@ void __attribute__((section(".text.entry"))) kernel_main(void)
 
         {
             static uint32_t last_browser_tick = 0;
+            static int last_tick_init = 0;
             uint32_t current_ticks = timer_ticks_get();
+            if (!last_tick_init) {
+                last_browser_tick = current_ticks;
+                last_tick_init = 1;
+            }
             if (current_ticks != last_browser_tick) {
                 uint32_t diff = current_ticks - last_browser_tick;
                 last_browser_tick = current_ticks;
+                if (diff > 50) diff = 50; /* nie nadrabiaj po dlugim bloku (np. pobieranie) */
                 for (uint32_t i = 0; i < diff; i++) {
                     browser_anim_tick();
                 }

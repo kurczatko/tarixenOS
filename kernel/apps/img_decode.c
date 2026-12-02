@@ -251,6 +251,8 @@ static const uint8_t *gif_skip_blocks(const uint8_t *p, const uint8_t *end)
     return 0;
 }
 
+/* Po zakonczeniu gif_lzw() r->p wskazuje na pierwszy bajt PO bloku danych
+ * obrazu (za bajtem terminujacym 0x00), czyli na kolejny blok GIF-a. */
 static uint32_t gif_lzw(struct gif_reader *r, int min_code, uint8_t *out, uint32_t out_n)
 {
     if (min_code < 2 || min_code > 8) return 0;
@@ -530,6 +532,10 @@ static int decode_gif_frames(const uint8_t *f, uint32_t size, uint32_t *out, uin
         struct gif_reader r = { p, end, 0, 0, 0, 0 };
         uint32_t total = (uint32_t)iw * (uint32_t)ih;
         uint32_t got = gif_lzw(&r, min_code, B->gif_index, total);
+        /* gif_lzw() juz przeskoczyl wszystkie podbloki danych obrazu, wiec
+         * r.p wskazuje na nastepny blok (0x21 / 0x2C / 0x3B). Nie wolno
+         * pomijac podblokow drugi raz - to wlasnie powodowalo, ze animowane
+         * GIF-y mialy tylko pierwsza klatke. */
         p = r.p;
         for (uint32_t i = got; i < total; i++) B->gif_index[i] = 0;
 
@@ -537,16 +543,6 @@ static int decode_gif_frames(const uint8_t *f, uint32_t size, uint32_t *out, uin
             for (uint32_t i = 0; i < canvas_px; i++) restore[i] = canvas[i];
             restore_pending = 1;
         }
-
-        const uint8_t *next_p = r.p;
-        if (r.block_left > 0) next_p += r.block_left;
-        while (next_p < end) {
-            uint32_t n = *next_p++;
-            if (n == 0) break;
-            if (next_p + n > end) { next_p = end; break; }
-            next_p += n;
-        }
-        p = next_p;
 
         /* Zlozenie klatki na plotnie */
         for (int y = 0; y < ih; y++) {
