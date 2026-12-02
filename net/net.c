@@ -517,15 +517,63 @@ void net_tcp_close(struct net_tcp_connection *connection)
     connection->connected = 0;
 }
 
-int net_http_get(const char *host, uint16_t port, const char *path, char *response, uint32_t capacity)
+/* ------------------------------------------------------------------ */
+/*  HTTP: GET i POST                                                  */
+/* ------------------------------------------------------------------ */
+
+static uint32_t req_append(char *buf, uint32_t cap, uint32_t len, const char *s)
+{
+    while (*s && len + 1 < cap) buf[len++] = *s++;
+    return len;
+}
+
+static uint32_t cstr_length(const char *s)
+{
+    uint32_t n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
+int net_http_request(const char *method, const char *host, uint16_t port, const char *path,
+                     const uint8_t *body, uint16_t body_length, char *response, uint32_t capacity)
 {
     uint8_t remote_ip[4];
     uint8_t remote_mac[6];
     uint16_t local_port = ephemeral_port++;
     uint8_t *tcp;
     uint16_t payload_length;
-    if (!configured || !host || !path || !response || capacity < 2) return -1;
+    static char request[1400];
+    if (!configured || !method || !host || !path || !response || capacity < 2) return -1;
     if (!port) return -1;
+    if (body_length && !body) return -1;
+
+    /* Zbuduj zadanie przed polaczeniem, zeby za dlugie dane odrzucic od razu. */
+    if (cstr_length(method) + cstr_length(path) + cstr_length(host) + body_length + 200 > sizeof(request))
+        return -5;
+    uint32_t request_length = 0;
+    request_length = req_append(request, sizeof(request), request_length, method);
+    request_length = req_append(request, sizeof(request), request_length, " ");
+    request_length = req_append(request, sizeof(request), request_length, path);
+    request_length = req_append(request, sizeof(request), request_length, " HTTP/1.0\r\nHost: ");
+    request_length = req_append(request, sizeof(request), request_length, host);
+    request_length = req_append(request, sizeof(request), request_length,
+                                "\r\nUser-Agent: TarixenOS/10\r\nConnection: close\r\n");
+    if (body_length) {
+        char digits[8], number[8];
+        int nd = 0;
+        uint32_t v = body_length;
+        while (v) { digits[nd++] = (char)('0' + v % 10); v /= 10; }
+        for (int k = 0; k < nd; k++) number[k] = digits[nd - 1 - k];
+        number[nd] = 0;
+        request_length = req_append(request, sizeof(request), request_length,
+                                    "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: ");
+        request_length = req_append(request, sizeof(request), request_length, number);
+        request_length = req_append(request, sizeof(request), request_length, "\r\n");
+    }
+    request_length = req_append(request, sizeof(request), request_length, "\r\n");
+    for (uint16_t i = 0; i < body_length && request_length + 1 < sizeof(request); i++)
+        request[request_length++] = (char)body[i];
+
     if (!dns_resolve(host, remote_ip)) return -2;
     if (!resolve_next_hop(remote_ip, remote_mac)) return -3;
 
@@ -535,16 +583,6 @@ int net_http_get(const char *host, uint16_t port, const char *path, char *respon
     uint32_t remote_sequence = read32(tcp + 4) + 1;
     tcp_sequence++;
     make_tcp_packet(frame, remote_mac, remote_ip, local_port, port, tcp_sequence, remote_sequence, 0x10, 0, 0);
-
-    char request[384];
-    uint32_t request_length = 0;
-    const char *prefix = "GET "; while (*prefix) request[request_length++] = *prefix++;
-    while (*path && request_length < sizeof(request) - 180) request[request_length++] = *path++;
-    const char *middle = " HTTP/1.0\r\nHost: "; while (*middle) request[request_length++] = *middle++;
-    while (*host && request_length < sizeof(request) - 100) request[request_length++] = *host++;
-    const char *suffix = "\r\nUser-Agent: TarixenOS/10\r\nConnection: close\r\n\r\n";
-    while (*suffix && request_length < sizeof(request)) request[request_length++] = *suffix++;
-    if (request_length >= sizeof(request)) return -5;
 
     make_tcp_packet(frame, remote_mac, remote_ip, local_port, port, tcp_sequence, remote_sequence,
                     0x18, (const uint8_t *)request, (uint16_t)request_length);
@@ -578,4 +616,15 @@ int net_http_get(const char *host, uint16_t port, const char *path, char *respon
     }
     response[used] = 0;
     return (int)used;
+}
+
+int net_http_get(const char *host, uint16_t port, const char *path, char *response, uint32_t capacity)
+{
+    return net_http_request("GET", host, port, path, 0, 0, response, capacity);
+}
+
+int net_http_post(const char *host, uint16_t port, const char *path,
+                  const uint8_t *body, uint16_t body_length, char *response, uint32_t capacity)
+{
+    return net_http_request("POST", host, port, path, body, body_length, response, capacity);
 }

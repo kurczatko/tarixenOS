@@ -108,6 +108,8 @@ struct ElemReg {
     int obj;
     int has_code;
     char code[INLINE_MAX];
+    int has_change;
+    char change_code[INLINE_MAX];
 };
 
 /* ------------------------------------------------------------------ */
@@ -134,6 +136,9 @@ int g_load_fns[MAX_LOAD_FNS];
 int g_load_count;
 int g_win_obj;
 int g_doc_obj;
+int g_loc_obj;
+Value g_fn_listen;
+Value g_fn_submit;
 char g_pend_buf[PENDING_BUF];
 int g_pend_off[MAX_PENDING];
 int g_pend_len[MAX_PENDING];
@@ -435,7 +440,7 @@ const char *elem_id_of(int obj)
     return v.type == V_STRING ? get_str(v.str) : 0;
 }
 
-/* Wlasciwosc obiektu z obsluga .value pol formularza i length napisow. */
+/* Wlasciwosc obiektu z obsluga .value pol formularza, location.href i length napisow. */
 Value member_get(Value ov, const char *name)
 {
     if (ov.type == V_STRING) {
@@ -443,6 +448,11 @@ Value member_get(Value ov, const char *name)
         return undef();
     }
     if (ov.type != V_OBJECT) return undef();
+    if (ov.obj == g_loc_obj && str_eq(name, "href")) {
+        char lbuf[256];
+        if (js_host_get_location(lbuf, sizeof(lbuf)))
+            return vstr(intern_str(lbuf, str_len(lbuf)));
+    }
     if (str_eq(name, "value")) {
         const char *eid = elem_id_of(ov.obj);
         if (eid) {
@@ -936,7 +946,7 @@ const char *arg_str(Value *args, int nac, int i)
 }
 
 /* Funkcje natywne: 0 alert, 1 console.log, 2 getElementById, 3 querySelector,
- * 4 addEventListener. */
+ * 4 addEventListener, 5 location.assign/replace + window.open, 6 element.submit(). */
 Value native_call(int id, Value self, Value *args, int nac)
 {
     switch (id) {
@@ -966,7 +976,17 @@ Value native_call(int id, Value self, Value *args, int nac)
                     g_load_fns[g_load_count++] = args[1].func;
             } else if (elem_id_of(self.obj) && str_eq(evt, "click")) {
                 obj_set(self.obj, "onclick", args[1]);
+            } else if (elem_id_of(self.obj) && str_eq(evt, "change")) {
+                obj_set(self.obj, "onchange", args[1]);
             }
+            return undef();
+        }
+        case 5:
+            js_host_navigate(arg_str(args, nac, 0));
+            return undef();
+        case 6: {
+            const char *eid = (self.type == V_OBJECT) ? elem_id_of(self.obj) : 0;
+            if (eid) js_host_submit_form(eid);
             return undef();
         }
     }
@@ -1091,19 +1111,35 @@ Value eval_node(int idx)
             Value v = eval_node(n->b);
             int t_idx = n->a;
             if (g_nodes[t_idx].kind == N_ID) {
-                scope_set(g_nodes[t_idx].name, v);
+                if (str_eq(g_nodes[t_idx].name, "location")) {
+                    char nb[256];
+                    int nn = 0;
+                    append_val(nb, &nn, v);
+                    nb[nn] = 0;
+                    js_host_navigate(nb);
+                } else {
+                    scope_set(g_nodes[t_idx].name, v);
+                }
             } else if (g_nodes[t_idx].kind == N_MEMBER) {
                 Value ov = eval_node(g_nodes[t_idx].a);
                 if (ov.type == V_OBJECT) {
+                    const char *pname = g_nodes[t_idx].name;
                     const char *eid = elem_id_of(ov.obj);
-                    if (eid && str_eq(g_nodes[t_idx].name, "value")) {
+                    if ((ov.obj == g_loc_obj && str_eq(pname, "href")) ||
+                        ((ov.obj == g_win_obj || ov.obj == g_doc_obj) && str_eq(pname, "location"))) {
+                        char nb[256];
+                        int nn = 0;
+                        append_val(nb, &nn, v);
+                        nb[nn] = 0;
+                        js_host_navigate(nb);
+                    } else if (eid && str_eq(pname, "value")) {
                         char buf[256];
                         int bn = 0;
                         append_val(buf, &bn, v);
                         buf[bn] = 0;
                         js_host_set_field_value(eid, buf);
                     } else {
-                        obj_set(ov.obj, g_nodes[t_idx].name, v);
+                        obj_set(ov.obj, pname, v);
                     }
                 }
             }
@@ -1135,7 +1171,7 @@ void run_program(const char *src, int len)
     g_returning = 0;
 }
 
-/* Kod atrybutu onclick: wykonywany w zakresie z this = element.
+/* Kod atrybutu onclick/onchange: wykonywany w zakresie z this = element.
  * Wezly parsowane dla tego kodu sa zwalniane, jesli nie powstaly nowe funkcje. */
 void run_inline(const char *code, int len, Value self)
 {
@@ -1178,19 +1214,28 @@ void js_init(void)
     g_values[0] = undef();
 
     scope_push();
+    g_fn_listen = make_native(4);
+    g_fn_submit = make_native(6);
     g_win_obj = new_object();
     g_doc_obj = new_object();
+    g_loc_obj = new_object();
     int con = new_object();
     obj_set(con, "log", make_native(1));
+    obj_set(g_loc_obj, "assign", make_native(5));
+    obj_set(g_loc_obj, "replace", make_native(5));
     obj_set(g_doc_obj, "getElementById", make_native(2));
     obj_set(g_doc_obj, "querySelector", make_native(3));
-    obj_set(g_doc_obj, "addEventListener", make_native(4));
+    obj_set(g_doc_obj, "addEventListener", g_fn_listen);
+    obj_set(g_doc_obj, "location", vobj(g_loc_obj));
     obj_set(g_win_obj, "document", vobj(g_doc_obj));
     obj_set(g_win_obj, "alert", make_native(0));
     obj_set(g_win_obj, "console", vobj(con));
-    obj_set(g_win_obj, "addEventListener", make_native(4));
+    obj_set(g_win_obj, "addEventListener", g_fn_listen);
+    obj_set(g_win_obj, "location", vobj(g_loc_obj));
+    obj_set(g_win_obj, "open", make_native(5));
     scope_bind("window", vobj(g_win_obj));
     scope_bind("document", vobj(g_doc_obj));
+    scope_bind("location", vobj(g_loc_obj));
     scope_bind("alert", make_native(0));
     scope_bind("console", vobj(con));
 }
@@ -1243,9 +1288,12 @@ void js_register_element(const char *tag, const char *id, int page_index)
     e->obj = o;
     e->has_code = 0;
     e->code[0] = 0;
+    e->has_change = 0;
+    e->change_code[0] = 0;
     obj_set(o, "__id", vstr(intern_str(id, str_len(id))));
     obj_set(o, "tagName", vstr(intern_str(tag, str_len(tag))));
-    obj_set(o, "addEventListener", make_native(4));
+    obj_set(o, "addEventListener", g_fn_listen);
+    obj_set(o, "submit", g_fn_submit);
 }
 
 void js_register_inline_handler(const char *tag, const char *id, int page_index,
@@ -1261,6 +1309,21 @@ void js_register_inline_handler(const char *tag, const char *id, int page_index,
     }
     g_elems[e].code[n] = 0;
     g_elems[e].has_code = n > 0;
+}
+
+void js_register_inline_change(const char *tag, const char *id, int page_index,
+                               const char *code, int length)
+{
+    js_register_element(tag, id, page_index);
+    int e = find_elem(id);
+    if (e < 0) return;
+    int n = 0;
+    while (n < length && n < INLINE_MAX - 1) {
+        g_elems[e].change_code[n] = code[n];
+        n++;
+    }
+    g_elems[e].change_code[n] = 0;
+    g_elems[e].has_change = n > 0;
 }
 
 int js_find_element_by_id(const char *id, char *tag_out, int tag_cap, int *page_index_out)
@@ -1286,5 +1349,22 @@ void js_dispatch_click(const char *element_id)
         call_function(h.func, self, 0, 0);
     } else if (g_elems[e].has_code) {
         run_inline(g_elems[e].code, str_len(g_elems[e].code), self);
+    }
+}
+
+void js_dispatch_change(const char *element_id)
+{
+    int e = find_elem(element_id);
+    if (e < 0) return;
+    g_steps = 0;
+    g_abort = 0;
+    g_depth = 0;
+    g_returning = 0;
+    Value self = vobj(g_elems[e].obj);
+    Value h = obj_get(g_elems[e].obj, "onchange");
+    if (h.type == V_FUNCTION) {
+        call_function(h.func, self, 0, 0);
+    } else if (g_elems[e].has_change) {
+        run_inline(g_elems[e].change_code, str_len(g_elems[e].change_code), self);
     }
 }

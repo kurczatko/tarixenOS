@@ -30,6 +30,13 @@
 #define BROWSER_ONCLICK_MAX 200
 #define BROWSER_BUTTON_LABEL_MAX 30
 
+/* Formularze i listy wysuwane. */
+#define BROWSER_FORMS_MAX     8
+#define BROWSER_SELECT_OPTS   16
+#define BROWSER_OPT_LABEL     32
+#define BROWSER_OPT_VALUE     64
+#define BROWSER_SELECT_ROW_H  12
+
 #define BROWSER_TABS_MAX      8
 #define BROWSER_TAB_BAR_H     34
 #define BROWSER_TAB_AREA_W    692
@@ -100,15 +107,27 @@ struct browser_field {
     int y;
     int width;
     int height;
-    uint8_t type;          /* 0 = pole tekstowe, 1 = przycisk wysylajacy formularz, 2 = zwykly przycisk */
+    uint8_t type;          /* 0 = pole tekstowe, 1 = przycisk wysylajacy formularz, 2 = zwykly przycisk,
+                              3 = lista wysuwana (select), 4 = pole ukryte (hidden) */
     uint8_t focused;
     uint8_t in_form;       /* pole lezy wewnatrz <form> */
+    uint8_t form_idx;      /* indeks w forms[]; 255 = brak formularza */
     char value[128];
+    char name[32];         /* atrybut name: nazwa parametru wysylanego do serwera */
+    char id[32];           /* atrybut id (lub automatyczny) - dla JS */
     int cursor;
-    char action[256];
-    uint8_t method_get;
     uint32_t page_start;
     uint32_t page_width;
+    int opt_count;         /* tylko select */
+    int sel;
+    char opt_label[BROWSER_SELECT_OPTS][BROWSER_OPT_LABEL];
+    char opt_value[BROWSER_SELECT_OPTS][BROWSER_OPT_VALUE];
+};
+
+struct browser_form {
+    char id[32];
+    char action[256];
+    uint8_t method_get;
 };
 
 /* Obraz osadzony w tekscie: jedna klatka (frames == 1) albo animacja GIF. */
@@ -124,7 +143,7 @@ struct img_slot {
 /* Karta przegladarki: zapamietuje ostatnia odpowiedz HTTP, z ktorej strona
  * jest odtwarzana przy przelaczeniu. Karta z obrazem (is_image) pobiera obraz ponownie. */
 struct browser_tab {
-    char address[128];
+    char address[256];
     char title[BROWSER_TITLE_MAX];
     char response[BROWSER_RESPONSE_MAX];
     int response_length;
@@ -134,7 +153,7 @@ struct browser_tab {
 };
 
 struct okno browser_window;
-static char address[128] = "http://contemporary-home-computing.org/";
+static char address[256] = "http://contemporary-home-computing.org/";
 static char response[BROWSER_RESPONSE_MAX];
 static char page[BROWSER_PAGE_MAX];
 static uint32_t page_colors[BROWSER_PAGE_MAX];
@@ -164,14 +183,33 @@ static uint8_t current_form_method_get;
 /* Czy parser jest aktualnie wewnatrz <form>. */
 static uint8_t page_in_form;
 
+/* Formularze strony. */
+static struct browser_form forms[BROWSER_FORMS_MAX];
+static int form_count;
+static int current_form_idx = -1;
+
+/* Lista wysuwana: ktory select jest otwarty i gdzie narysowano liste (do klikniec). */
+static int open_select = -1;
+static int select_list_x, select_list_y, select_list_w, select_list_h;
+
+/* Akcje zlecone przez JS (wykonywane dopiero po powrocie z silnika JS). */
+static char js_nav_url[256];
+static uint8_t js_nav_pending;
+static int js_submit_form = -1;
+
+/* Dane POST dla nastepnego browser_fetch. */
+static char post_body[768];
+static uint32_t post_len;
+static uint8_t fetch_is_post;
+
 static char page_title[BROWSER_TITLE_MAX];
 static struct browser_tab tabs[BROWSER_TABS_MAX];
 static int tab_count = 1;
 static int active_tab = 0;
 static int browser_response_length;
 
-static char js_elem_id[32][64];
-static int js_elem_page[32];
+static char js_elem_id[48][64];
+static int js_elem_page[48];
 static int js_elem_count;
 
 /* Obrazy w tekscie strony. */
@@ -239,13 +277,20 @@ static int response_location_is_https(void);
 /*  Funkcje pomocnicze                                                */
 /* ------------------------------------------------------------------ */
 
+static int exact_eq(const char *a, const char *b)
+{
+    while (*a && *a == *b) { a++; b++; }
+    return *a == *b;
+}
+
+/* Rejestr elementow JS: deduplikacja po id (nie po pozycji w tekscie). */
 static void js_note_element(const char *tag, const char *id, int page_index)
 {
     if (!id || !id[0]) return;
     for (int i = 0; i < js_elem_count; i++) {
-        if (js_elem_page[i] == page_index) return;
+        if (exact_eq(js_elem_id[i], id)) return;
     }
-    if (js_elem_count >= 32) return;
+    if (js_elem_count >= 48) return;
     int n = 0;
     while (id[n] && n < 63) { js_elem_id[js_elem_count][n] = id[n]; n++; }
     js_elem_id[js_elem_count][n] = 0;
@@ -254,9 +299,10 @@ static void js_note_element(const char *tag, const char *id, int page_index)
     js_register_element(tag, id, page_index);
 }
 
+/* Zwraca najglebiej zagniezdzony (ostatnio zarejestrowany) element z danej pozycji. */
 static const char *js_find_id_by_page(int page_index)
 {
-    for (int i = 0; i < js_elem_count; i++) {
+    for (int i = js_elem_count - 1; i >= 0; i--) {
         if (js_elem_page[i] == page_index) return js_elem_id[i];
     }
     return 0;
@@ -565,9 +611,12 @@ static int find_attr(const char *s, int start, int end, const char *name, char *
     return -1;
 }
 
-static void create_field(uint8_t type, const char *value, int width, const char *action, uint8_t method_get, int page_start, uint32_t page_width)
+/* Tworzy pole formularza (tekst, przycisk, select, hidden). Zwraca wskaznik albo 0. */
+static struct browser_field *create_field(uint8_t type, const char *value, int width,
+                                          const char *name, const char *id,
+                                          int page_start, uint32_t page_width)
 {
-    if (field_count >= BROWSER_FIELDS_MAX) return;
+    if (field_count >= BROWSER_FIELDS_MAX) return 0;
     struct browser_field *f = &fields[field_count++];
     f->x = 0;
     f->y = 0;
@@ -576,14 +625,28 @@ static void create_field(uint8_t type, const char *value, int width, const char 
     f->type = type;
     f->focused = 0;
     f->in_form = page_in_form;
-    f->cursor = 0;
+    f->form_idx = (page_in_form && current_form_idx >= 0) ? (uint8_t)current_form_idx : 255;
     f->page_start = (uint32_t)page_start;
     f->page_width = page_width;
-    copy_text(f->action, sizeof(f->action), action ? action : current_form_action);
-    f->method_get = method_get ? current_form_method_get : 1;
+    f->opt_count = 0;
+    f->sel = 0;
+    copy_text(f->name, sizeof(f->name), name ? name : "");
+    copy_text(f->id, sizeof(f->id), id ? id : "");
     copy_text(f->value, sizeof(f->value), value ? value : "");
     f->cursor = 0;
     while (f->value[f->cursor]) f->cursor++;
+    return f;
+}
+
+/* Wstawia znacznik pola i spacje zajmujace jego szerokosc w tekscie strony. */
+static void append_field_cells(int *output, int width, const struct browser_style *st,
+                               uint32_t line_y, uint32_t line_h)
+{
+    append_page_character(FIELD_MARKER, output, st->color, st->background, st->bold,
+                          st->rozmiar, st->text_align, line_y, line_h);
+    for (int w = 1; w < width; w++)
+        append_page_character(' ', output, st->color, st->background, st->bold,
+                              st->rozmiar, st->text_align, line_y, line_h);
 }
 
 /* ------------------------------------------------------------------ */
@@ -866,34 +929,75 @@ static void browser_save_image(void)
     set_status(msg);
 }
 
-/* Hooki dla silnika JS: odczyt i zapis wartosci pola tekstowego o podanym id. */
+/* ------------------------------------------------------------------ */
+/*  Hooki dla silnika JS                                              */
+/* ------------------------------------------------------------------ */
+
+/* Pole formularza o danym id (id z HTML albo automatyczne dla elementow z onclick). */
+static struct browser_field *field_by_id(const char *id)
+{
+    if (!id || !id[0]) return 0;
+    for (uint32_t fi = 0; fi < field_count; fi++)
+        if (fields[fi].id[0] && exact_eq(fields[fi].id, id)) return &fields[fi];
+    return 0;
+}
+
+/* Odczyt wartosci pola (tekst, select, hidden) o podanym id. */
 int js_host_get_field_value(const char *id, char *out, int cap)
 {
-    int page = -1;
-    if (js_find_element_by_id(id, 0, 0, &page) < 0) return 0;
-    for (uint32_t fi = 0; fi < field_count; fi++) {
-        if (fields[fi].page_start == (uint32_t)page && fields[fi].type == 0) {
-            copy_text(out, (uint32_t)cap, fields[fi].value);
+    struct browser_field *f = field_by_id(id);
+    if (!f || f->type == 1 || f->type == 2) return 0;
+    copy_text(out, (uint32_t)cap, f->value);
+    return 1;
+}
+
+/* Zapis wartosci pola; dla select wybiera opcje o takiej wartosci. */
+int js_host_set_field_value(const char *id, const char *value)
+{
+    struct browser_field *f = field_by_id(id);
+    if (!f || f->type == 1 || f->type == 2) return 0;
+    if (f->type == 3) {
+        for (int k = 0; k < f->opt_count; k++) {
+            if (exact_eq(f->opt_value[k], value)) {
+                f->sel = k;
+                copy_text(f->value, sizeof(f->value), f->opt_value[k]);
+                break;
+            }
+        }
+    } else {
+        copy_text(f->value, sizeof(f->value), value);
+        f->cursor = 0;
+        while (f->value[f->cursor]) f->cursor++;
+    }
+    if (browser_opened && browser_window.otwarte) okno_narysuj(&browser_window);
+    return 1;
+}
+
+/* location.href = ..., location.assign(), window.open(): wykonane po powrocie z JS. */
+void js_host_navigate(const char *url)
+{
+    copy_text(js_nav_url, sizeof(js_nav_url), url);
+    js_nav_pending = js_nav_url[0] ? 1 : 0;
+    js_submit_form = -1;                      /* wygrywa ostatnia akcja */
+}
+
+/* form.submit(): wyslanie formularza o danym id po powrocie z JS. */
+int js_host_submit_form(const char *form_id)
+{
+    for (int i = 0; i < form_count; i++) {
+        if (forms[i].id[0] && exact_eq(forms[i].id, form_id)) {
+            js_submit_form = i;
+            js_nav_pending = 0;
             return 1;
         }
     }
     return 0;
 }
 
-int js_host_set_field_value(const char *id, const char *value)
+int js_host_get_location(char *out, int cap)
 {
-    int page = -1;
-    if (js_find_element_by_id(id, 0, 0, &page) < 0) return 0;
-    for (uint32_t fi = 0; fi < field_count; fi++) {
-        if (fields[fi].page_start == (uint32_t)page && fields[fi].type == 0) {
-            copy_text(fields[fi].value, sizeof(fields[fi].value), value);
-            fields[fi].cursor = 0;
-            while (fields[fi].value[fields[fi].cursor]) fields[fi].cursor++;
-            if (browser_opened && browser_window.otwarte) okno_narysuj(&browser_window);
-            return 1;
-        }
-    }
-    return 0;
+    copy_text(out, (uint32_t)cap, address);
+    return 1;
 }
 
 /* Sekundy od polnocy z zegara systemowego. zegar_pobierz zwraca 1 tylko przy zmianie
@@ -962,6 +1066,11 @@ static void page_from_response(int response_length)
     page_scroll_y = 0;
     current_form_action[0] = 0;
     current_form_method_get = 1;
+    form_count = 0;
+    current_form_idx = -1;
+    open_select = -1;
+    js_nav_pending = 0;
+    js_submit_form = -1;
     uint32_t current_line_y = 0;
     uint32_t current_line_height = 8;
     int char_x = 0;
@@ -1099,6 +1208,7 @@ static void page_from_response(int response_length)
                     current_form_action[0] = 0;
                     current_form_method_get = 1;
                     page_in_form = 0;
+                    current_form_idx = -1;
                 }
                 for (int depth = style_depth - 1; depth >= 0; depth--) {
                     if (text_equal_nocase(tag_stack[depth], tag)) {
@@ -1188,6 +1298,9 @@ static void page_from_response(int response_length)
                 char action_value[256] = {0}; int action_length = 0;
                 char method_value[16] = {0}; int method_length = 0;
                 char onclick_value[BROWSER_ONCLICK_MAX]; int onclick_len = 0;
+                char onchange_value[BROWSER_ONCLICK_MAX]; int onchange_len = 0;
+                char name_value[32] = {0};
+                char elem_id[64]; elem_id[0] = 0;
                 int attribute = name_end;
                 while (attribute < tag_end) {
                     while (attribute < tag_end && (response[attribute] == ' ' || response[attribute] == '\t' || response[attribute] == '/')) attribute++;
@@ -1225,6 +1338,19 @@ static void page_from_response(int response_length)
                             for (int k = 0; k < val_len; k++) onclick_value[k] = response[vs + k];
                             onclick_value[val_len] = 0;
                             onclick_len = val_len;
+                        }
+                    } else if (slice_match_nocase(response, attribute_start, attribute_length, "onchange")) {
+                        if (val_len > 0 && val_len < (int)sizeof(onchange_value)) {
+                            for (int k = 0; k < val_len; k++) onchange_value[k] = response[vs + k];
+                            onchange_value[val_len] = 0;
+                            onchange_len = val_len;
+                        }
+                    } else if (slice_match_nocase(response, attribute_start, attribute_length, "name") &&
+                               (text_equal_nocase(tag, "input") || text_equal_nocase(tag, "button") ||
+                                text_equal_nocase(tag, "select") || text_equal_nocase(tag, "textarea"))) {
+                        if (val_len > 0 && val_len < (int)sizeof(name_value)) {
+                            for (int k = 0; k < val_len; k++) name_value[k] = response[vs + k];
+                            name_value[val_len] = 0;
                         }
                     } else if (slice_match_nocase(response, attribute_start, attribute_length, "color") ||
                                slice_match_nocase(response, attribute_start, attribute_length, "bgcolor")) {
@@ -1271,8 +1397,8 @@ static void page_from_response(int response_length)
                     }
                 }
 
-                /* Element z id albo z onclick: rejestrujemy go w silniku JS. */
-                if ((id_start >= 0 && id_length > 0 && id_length < 64) || onclick_len > 0) {
+                /* Element z id, onclick albo onchange: rejestrujemy go w silniku JS. */
+                if ((id_start >= 0 && id_length > 0 && id_length < 64) || onclick_len > 0 || onchange_len > 0) {
                     char id_buf[64];
                     if (id_start >= 0 && id_length > 0 && id_length < 64) {
                         for (int k = 0; k < id_length; k++) id_buf[k] = response[id_start + k];
@@ -1291,16 +1417,85 @@ static void page_from_response(int response_length)
                         while (dn > 0) id_buf[p++] = dg[--dn];
                         id_buf[p] = 0;
                     }
+                    copy_text(elem_id, sizeof(elem_id), id_buf);
                     js_note_element(tag, id_buf, output);
                     if (onclick_len > 0)
                         js_register_inline_handler(tag, id_buf, output, onclick_value, onclick_len);
+                    if (onchange_len > 0)
+                        js_register_inline_change(tag, id_buf, output, onchange_value, onchange_len);
                 }
 
                 if (text_equal_nocase(tag, "form") && !closing) {
-                    if (action_length > 0) copy_text(current_form_action, sizeof(current_form_action), action_value);
-                    else current_form_action[0] = 0;
-                    current_form_method_get = (method_length > 0 && text_equal_nocase(method_value, "post")) ? 0 : 1;
-                    page_in_form = 1;
+                    if (form_count < BROWSER_FORMS_MAX) {
+                        struct browser_form *fm = &forms[form_count];
+                        copy_text(fm->id, sizeof(fm->id), elem_id);
+                        copy_text(fm->action, sizeof(fm->action), action_length > 0 ? action_value : "");
+                        fm->method_get = (method_length > 0 && text_equal_nocase(method_value, "post")) ? 0 : 1;
+                        current_form_idx = form_count++;
+                    } else {
+                        current_form_idx = -1;
+                    }
+                    page_in_form = current_form_idx >= 0;
+                }
+
+                /* Lista wysuwana: <select> z <option>. */
+                if (text_equal_nocase(tag, "select")) {
+                    int end_at = -1;
+                    for (int k = tag_end + 1; k + 8 <= response_length; k++) {
+                        if (response[k] == '<' && response[k + 1] == '/' &&
+                            slice_equal_nocase(response, k + 2, 6, "select")) { end_at = k; break; }
+                    }
+                    int limit = end_at >= 0 ? end_at : response_length;
+                    struct browser_field *sf = create_field(3, "", 10, name_value, elem_id, output, 10);
+                    if (sf) {
+                        int maxlen = 0;
+                        int k = tag_end + 1;
+                        while (k < limit && sf->opt_count < BROWSER_SELECT_OPTS) {
+                            while (k < limit && !(response[k] == '<' && k + 7 < response_length &&
+                                                  slice_equal_nocase(response, k + 1, 6, "option") &&
+                                                  (response[k + 7] == ' ' || response[k + 7] == '>' ||
+                                                   response[k + 7] == '\t' || response[k + 7] == '\n' ||
+                                                   response[k + 7] == '/'))) k++;
+                            if (k >= limit) break;
+                            int os = k + 7;
+                            int oe = os;
+                            while (oe < limit && response[oe] != '>') oe++;
+                            int oi = sf->opt_count;
+                            char vbuf[BROWSER_OPT_VALUE];
+                            char seltmp[4];
+                            int has_val = find_attr(response, os, oe, "value", vbuf, (int)sizeof(vbuf)) >= 0;
+                            int is_sel = find_attr(response, os, oe, "selected", seltmp, (int)sizeof(seltmp)) >= 0;
+                            char *lab = sf->opt_label[oi];
+                            int ln = 0, last_sp = 1;
+                            int m = oe + 1;
+                            while (m < limit && response[m] != '<') {
+                                char ch = response[m++];
+                                if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r') {
+                                    if (!last_sp && ln < BROWSER_OPT_LABEL - 1) { lab[ln++] = ' '; last_sp = 1; }
+                                    continue;
+                                }
+                                if (ln < BROWSER_OPT_LABEL - 1) lab[ln++] = ch;
+                                last_sp = 0;
+                            }
+                            while (ln > 0 && lab[ln - 1] == ' ') ln--;
+                            lab[ln] = 0;
+                            copy_text(sf->opt_value[oi], BROWSER_OPT_VALUE, has_val ? vbuf : lab);
+                            if (is_sel) sf->sel = oi;
+                            if (ln > maxlen) maxlen = ln;
+                            sf->opt_count++;
+                            k = m;
+                        }
+                        if (sf->opt_count > 0) copy_text(sf->value, sizeof(sf->value), sf->opt_value[sf->sel]);
+                        int sw = maxlen + 3;
+                        if (sw < 8) sw = 8;
+                        if (sw > 30) sw = 30;
+                        sf->width = sw;
+                        sf->page_width = (uint32_t)sw;
+                        append_field_cells(&output, sw, &current_style, current_line_y, current_line_height);
+                    }
+                    int e = end_at >= 0 ? end_at : response_length;
+                    while (e < response_length && response[e] != '>') e++;
+                    skip_to = e;
                 }
 
                 if (text_equal_nocase(tag, "input") || text_equal_nocase(tag, "button")) {
@@ -1348,14 +1543,16 @@ static void page_from_response(int response_length)
                         uint8_t ftype = (wants_submit && page_in_form) ? 1 : 2;
                         int btn_width = val_length > 0 ? val_length + 4 : 10;
                         if (btn_width > 30) btn_width = 30;
-                        create_field(ftype, val_value, btn_width, action_value, current_form_method_get, output, (uint32_t)btn_width);
+                        create_field(ftype, val_value, btn_width, name_value, elem_id, output, (uint32_t)btn_width);
                         append_page_character(FIELD_MARKER, &output, current_style.color, current_style.background, current_style.bold, current_style.rozmiar, current_style.text_align, current_line_y, current_line_height);
                         for (int w = 1; w < btn_width; w++) {
                             if (output + 1 < BROWSER_PAGE_MAX) { page[output] = ' '; page_colors[output] = current_style.color; page_backgrounds[output] = current_style.background; page_bold[output] = current_style.bold; page_rozmiar[output] = current_style.rozmiar; page_line_y[output] = current_line_y; page_line_height[output] = current_line_height; output++; }
                         }
+                    } else if (text_equal_nocase(type_value, "hidden")) {
+                        create_field(4, val_value, 0, name_value, elem_id, output, 0);
                     } else {
                         int txt_width = 20;
-                        create_field(0, val_value, txt_width, action_value, current_form_method_get, output, (uint32_t)txt_width);
+                        create_field(0, val_value, txt_width, name_value, elem_id, output, (uint32_t)txt_width);
                         append_page_character(FIELD_MARKER, &output, current_style.color, current_style.background, current_style.bold, current_style.rozmiar, current_style.text_align, current_line_y, current_line_height);
                         for (int w = 1; w < txt_width; w++) {
                             if (output + 1 < BROWSER_PAGE_MAX) { page[output] = ' '; page_colors[output] = current_style.color; page_backgrounds[output] = current_style.background; page_bold[output] = current_style.bold; page_rozmiar[output] = current_style.rozmiar; page_line_y[output] = current_line_y; page_line_height[output] = current_line_height; output++; }
@@ -1436,6 +1633,10 @@ static void page_from_response(int response_length)
 
     /* Dopiero teraz, gdy caly dokument jest znany, uruchamiamy skrypty. */
     js_run_pending();
+
+    /* Skrypty ladowania nie moga wymusic nawigacji (unikamy petli). */
+    js_nav_pending = 0;
+    js_submit_form = -1;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1641,6 +1842,9 @@ static void tab_clear_page(void)
     img_slot_count = 0;
     img_cache_used = 0;
     img_anim_used = 0;
+    form_count = 0;
+    current_form_idx = -1;
+    open_select = -1;
 }
 
 static void tab_load(int index)
@@ -1740,18 +1944,27 @@ static void browser_fetch(void)
     int parsed = extract_host_path(host, sizeof(host), path, sizeof(path), &port);
     int length;
     int stored = 0;
+    int is_post = fetch_is_post;
+    fetch_is_post = 0;
     if (parsed == 0) { set_status("Nieprawidlowy adres"); okno_narysuj(&browser_window); return; }
+    if (is_post && browser_use_https) {
+        set_status("POST przez HTTPS: brak obslugi w https_net");
+        okno_narysuj(&browser_window);
+        return;
+    }
     if (!net_ready()) { net_init(); if (!net_ready()) { set_status("Brak sieci: sterownik/DHCP niedostepne"); okno_narysuj(&browser_window); return; } }
 
     int want_img = path_is_image(path);
     char *buf = want_img ? (char *)img_raw : response;
     uint32_t cap = want_img ? (uint32_t)BROWSER_IMG_RAW_MAX : (uint32_t)sizeof(response);
 
-    set_status(want_img ? "Pobieranie obrazu... czekaj" : "Laczenie... czekaj");
+    set_status(want_img ? "Pobieranie obrazu... czekaj" : (is_post ? "Wysylanie formularza... czekaj" : "Laczenie... czekaj"));
     okno_narysuj(&browser_window);
 
     if (browser_use_https) {
         length = https_net_get(host, port, path, buf, cap);
+    } else if (is_post) {
+        length = net_http_post(host, port, path, (const uint8_t *)post_body, (uint16_t)post_len, buf, cap);
     } else {
         length = net_http_get(host, port, path, buf, cap);
     }
@@ -1762,6 +1975,7 @@ static void browser_fetch(void)
             if (length == -2) set_status("Blad DNS");
             else if (length == -3) set_status("Nie mozna znalezc bramy ARP");
             else if (length == -4) set_status("Polaczenie TCP nieudane");
+            else if (length == -5) set_status("Zadanie zbyt dlugie");
             else set_status("Blad pobierania strony");
         }
         page[0] = 0;
@@ -1807,87 +2021,123 @@ static void browser_fetch(void)
 /*  Formularze, rysowanie, zdarzenia                                  */
 /* ------------------------------------------------------------------ */
 
-static void browser_submit_form(struct browser_field *f)
+static const char form_hex[] = "0123456789ABCDEF";
+
+/* Dopisuje wartosc zakodowana procentowo (application/x-www-form-urlencoded). */
+static void url_encode_append(char *dst, uint32_t cap, uint32_t *len, const char *src)
 {
-    char url[512];
-    uint32_t u = 0;
-    int first = 1;
-    const char *action = f->action[0] ? f->action : address;
-    char resolved[256];
+    for (uint32_t k = 0; src[k]; k++) {
+        unsigned char ch = (unsigned char)src[k];
+        int safe = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
+                   ch == '-' || ch == '_' || ch == '.' || ch == '~';
+        if (safe) {
+            if (*len + 1 < cap) dst[(*len)++] = (char)ch;
+        } else if (ch == ' ') {
+            if (*len + 1 < cap) dst[(*len)++] = '+';
+        } else if (*len + 3 < cap) {
+            dst[(*len)++] = '%';
+            dst[(*len)++] = form_hex[ch >> 4];
+            dst[(*len)++] = form_hex[ch & 15];
+        }
+    }
+    dst[*len] = 0;
+}
 
-    if (starts_with(action, "http://") || starts_with(action, "https://")) {
-        copy_text(resolved, sizeof(resolved), action);
-    } else if (action[0] == '/') {
-        const char *base = address;
-        uint32_t host_length = 0;
-        uint16_t port = 0;
-        browser_use_https = starts_with(base, "https://");
-        if (browser_use_https) base += 8;
-        else if (starts_with(base, "http://")) base += 7;
-        while (base[host_length] && base[host_length] != '/' && base[host_length] != ':' && host_length < 96) host_length++;
-        const char *after_host = base + host_length;
-        port = browser_use_https ? 443 : 80;
-        if (*after_host == ':') {
-            after_host++;
-            uint32_t port_value = 0;
-            while (*after_host >= '0' && *after_host <= '9') {
-                port_value = port_value * 10 + (uint32_t)(*after_host - '0');
-                after_host++;
-            }
-            if (port_value > 0 && port_value <= 65535) port = (uint16_t)port_value;
+/* name=value&name2=value2 dla jednego formularza. Przycisk submit trafia do danych
+ * tylko wtedy, gdy to on zostal kliknieto. Pola bez name sa pomijane (jak w HTML). */
+static uint32_t build_form_data(int form_idx, struct browser_field *clicked, char *out, uint32_t cap)
+{
+    uint32_t n = 0;
+    out[0] = 0;
+    for (uint32_t fi = 0; fi < field_count; fi++) {
+        struct browser_field *f = &fields[fi];
+        if (f->form_idx != (uint8_t)form_idx || !f->name[0]) continue;
+        if (f->type == 2) continue;
+        if (f->type == 1 && f != clicked) continue;
+        if (n && n + 1 < cap) out[n++] = '&';
+        url_encode_append(out, cap, &n, f->name);
+        if (n + 1 < cap) out[n++] = '=';
+        url_encode_append(out, cap, &n, f->value);
+    }
+    out[n] = 0;
+    return n;
+}
+
+static void browser_submit_form_idx(int form_idx, struct browser_field *clicked)
+{
+    if (form_idx < 0 || form_idx >= form_count) {
+        set_status("Brak formularza do wyslania");
+        okno_narysuj(&browser_window);
+        return;
+    }
+    struct browser_form *fm = &forms[form_idx];
+    char target[sizeof(address)];
+
+    if (fm->action[0]) {
+        if (!url_resolve(fm->action, target, (int)sizeof(target))) {
+            set_status("Nieprawidlowy adres formularza");
+            okno_narysuj(&browser_window);
+            return;
         }
-        copy_text(resolved, sizeof(resolved), browser_use_https ? "https://" : "http://");
-        u = browser_use_https ? 8 : 7;
-        for (uint32_t i = 0; i < host_length; i++) resolved[u++] = base[i];
-        if (port != (browser_use_https ? 443 : 80)) {
-            resolved[u++] = ':';
-            char port_buf[6];
-            int pn = 0;
-            uint32_t pv = port;
-            if (pv == 0) port_buf[pn++] = '0';
-            while (pv) { port_buf[pn++] = (char)('0' + pv % 10); pv /= 10; }
-            for (int k = pn - 1; k >= 0; k--) resolved[u++] = port_buf[k];
-        }
-        resolved[u] = 0;
-        copy_text(resolved + u, sizeof(resolved) - u, action);
     } else {
-        copy_text(resolved, sizeof(resolved), address);
+        copy_text(target, sizeof(target), address);
+    }
+    for (int k = 0; target[k]; k++) {
+        if (target[k] == '#' || (fm->method_get && target[k] == '?')) { target[k] = 0; break; }
     }
 
-    if (f->method_get) {
-        uint32_t rlen = 0;
-        while (resolved[rlen]) rlen++;
-        copy_bytes(url, resolved, rlen < sizeof(url) ? rlen : (uint32_t)sizeof(url) - 1);
-        if (rlen >= sizeof(url)) rlen = sizeof(url) - 1;
-        url[rlen] = 0;
-        if (rlen + 1 < sizeof(url)) { url[rlen++] = '?'; url[rlen] = 0; }
-        for (uint32_t fi = 0; fi < field_count; fi++) {
-            struct browser_field *ff = &fields[fi];
-            if (ff->type != 0 || !ff->in_form) continue;
-            char encoded[256];
-            uint32_t e = 0;
-            for (uint32_t k = 0; ff->value[k] && e + 1 < sizeof(encoded); k++) {
-                char ch = ff->value[k];
-                if (ch == ' ') encoded[e++] = '+';
-                else encoded[e++] = ch;
-            }
-            encoded[e] = 0;
-            if (!first && rlen + 1 < sizeof(url)) url[rlen++] = '&';
-            first = 0;
-            const char *name = "pole";
-            uint32_t nlen = 0;
-            while (name[nlen] && rlen + 1 < sizeof(url)) url[rlen++] = name[nlen++];
-            if (rlen + 1 < sizeof(url)) url[rlen++] = '=';
-            uint32_t ellen = 0;
-            while (encoded[ellen] && rlen + 1 < sizeof(url)) url[rlen++] = encoded[ellen++];
-            url[rlen] = 0;
-        }
-        copy_text(address, sizeof(address), url);
-    } else {
-        copy_text(address, sizeof(address), resolved);
+    uint32_t dlen = build_form_data(form_idx, clicked, post_body, sizeof(post_body));
+    if (dlen + 4 >= sizeof(post_body)) {
+        set_status("Za dlugie dane formularza");
+        okno_narysuj(&browser_window);
+        return;
     }
+    uint32_t tlen = 0;
+    while (target[tlen]) tlen++;
+
+    if (fm->method_get) {
+        if (dlen) {
+            if (tlen + 1 + dlen >= sizeof(address)) {
+                set_status("Za dlugie dane formularza (GET)");
+                okno_narysuj(&browser_window);
+                return;
+            }
+            target[tlen++] = '?';
+            for (uint32_t k = 0; k < dlen; k++) target[tlen++] = post_body[k];
+            target[tlen] = 0;
+        }
+        fetch_is_post = 0;
+    } else {
+        post_len = dlen;
+        fetch_is_post = 1;
+    }
+    copy_text(address, sizeof(address), target);
     address_focused = 0;
     browser_fetch();
+}
+
+/* Wykonuje nawigacje / wysylanie zlecone przez JS (po powrocie z silnika). */
+static void browser_run_js_actions(void)
+{
+    if (js_submit_form >= 0) {
+        int fi = js_submit_form;
+        js_submit_form = -1;
+        js_nav_pending = 0;
+        browser_submit_form_idx(fi, 0);
+        return;
+    }
+    if (js_nav_pending) {
+        js_nav_pending = 0;
+        if (!copy_resolved_link(js_nav_url)) {
+            set_status("Nieprawidlowy adres (JS)");
+            okno_narysuj(&browser_window);
+            return;
+        }
+        address_focused = 0;
+        focused_field = -1;
+        for (uint32_t fi = 0; fi < field_count; fi++) fields[fi].focused = 0;
+        browser_fetch();
+    }
 }
 
 static void browser_draw(int x, int y, int width, int height)
@@ -1990,7 +2240,7 @@ static void browser_draw(int x, int y, int width, int height)
             if (c == FIELD_MARKER) {
                 int fw = 20;
                 for (uint32_t fi = 0; fi < field_count; fi++) {
-                    if (fields[fi].page_start == (uint32_t)idx) {
+                    if (fields[fi].page_start == (uint32_t)idx && fields[fi].type != 4) {
                         fw = fields[fi].page_width > 0 ? (int)fields[fi].page_width : 20;
                         if (fw > 40) fw = 40;
                         break;
@@ -2040,7 +2290,7 @@ static void browser_draw(int x, int y, int width, int height)
             if (c == FIELD_MARKER) {
                 int fw = 20;
                 for (uint32_t fi = 0; fi < field_count; fi++) {
-                    if (fields[fi].page_start == (uint32_t)i) {
+                    if (fields[fi].page_start == (uint32_t)i && fields[fi].type != 4) {
                         fw = fields[fi].page_width > 0 ? (int)fields[fi].page_width : 20;
                         if (fw > 40) fw = 40;
                         break;
@@ -2067,7 +2317,7 @@ static void browser_draw(int x, int y, int width, int height)
         if (c == FIELD_MARKER) {
             struct browser_field *f = (struct browser_field *)0;
             for (uint32_t fi = 0; fi < field_count; fi++) {
-                if (fields[fi].page_start == (uint32_t)i) { f = &fields[fi]; break; }
+                if (fields[fi].page_start == (uint32_t)i && fields[fi].type != 4) { f = &fields[fi]; break; }
             }
             if (f) {
                 int fw = f->page_width > 0 ? (int)f->page_width : 20;
@@ -2086,6 +2336,17 @@ static void browser_draw(int x, int y, int width, int height)
                         if (cx > box_x + box_w - 8) cx = box_x + box_w - 8;
                         rysuj_prostokat(cx, box_y + 3, 2, 6, 0x00000000);
                     }
+                } else if (f->type == 3) {
+                    rysuj_prostokat(box_x, box_y, box_w, box_h, 0x00334155);
+                    rysuj_prostokat(box_x + 1, box_y + 1, box_w - 2, box_h - 2, 0x00FFFFFF);
+                    char lab[BROWSER_OPT_LABEL];
+                    copy_text(lab, sizeof(lab), f->opt_count > 0 ? f->opt_label[f->sel] : "");
+                    int maxc = fw - 2;
+                    if (maxc < 1) maxc = 1;
+                    for (int q = 0; lab[q]; q++) if (q >= maxc) { lab[q] = 0; break; }
+                    rysuj_tekst_chicago(box_x + 4, box_y + 2, lab, 0x00000000);
+                    rysuj_prostokat(box_x + box_w - 12, box_y + 1, 11, box_h - 2, 0x00E2E8F0);
+                    rysuj_tekst_chicago(box_x + box_w - 10, box_y + 2, "v", 0x00334155);
                 } else {
                     uint32_t bg = f->type == 1 ? 0x003B82F6 : 0x00E2E8F0;
                     uint32_t fg = f->type == 1 ? 0x00FFFFFF : 0x00000000;
@@ -2132,6 +2393,32 @@ static void browser_draw(int x, int y, int width, int height)
             rysuj_prostokat(character_x, character_y, znak_szerokosc(page_rozmiar[i]), page_line_height[i], page_backgrounds[i]);
         rysuj_znak_styl(character_x, character_y, c, page_colors[i], page_rozmiar[i], page_bold[i] ? 1 : 0);
         char_x += znak_szerokosc(page_rozmiar[i]);
+    }
+
+    /* Otwarta lista wysuwana rysowana na wierzchu (pod polem albo nad nim, gdy brak miejsca). */
+    if (open_select >= 0 && open_select < (int)field_count && fields[open_select].type == 3) {
+        struct browser_field *sf = &fields[open_select];
+        int ow = sf->width;
+        for (int r = 0; r < sf->opt_count; r++) {
+            int l = 0;
+            while (sf->opt_label[r][l]) l++;
+            if (l * 8 + 10 > ow) ow = l * 8 + 10;
+        }
+        if (ow < 80) ow = 80;
+        int oh = sf->opt_count * BROWSER_SELECT_ROW_H + 2;
+        int ox = sf->x;
+        int oy = sf->y + sf->height;
+        if (ox + ow > x + width - 4) ow = x + width - 4 - ox;
+        if (oy + oh > y + height - 4) oy = sf->y - oh;
+        if (oy < y + 48) oy = y + 48;
+        select_list_x = ox; select_list_y = oy; select_list_w = ow; select_list_h = oh;
+        rysuj_prostokat(ox, oy, ow, oh, 0x00334155);
+        rysuj_prostokat(ox + 1, oy + 1, ow - 2, oh - 2, 0x00FFFFFF);
+        for (int r = 0; r < sf->opt_count; r++) {
+            int ry = oy + 1 + r * BROWSER_SELECT_ROW_H;
+            if (r == sf->sel) rysuj_prostokat(ox + 1, ry, ow - 2, BROWSER_SELECT_ROW_H, 0x00BFDBFE);
+            rysuj_tekst_chicago(ox + 4, ry + 2, sf->opt_label[r], 0x00000000);
+        }
     }
 #undef MAX_DRAW_LINES
 }
@@ -2182,7 +2469,7 @@ static int browser_link_at(int x, int y)
         if (page[i] == FIELD_MARKER) {
                 int fw = 20;
                 for (uint32_t fi = 0; fi < field_count; fi++) {
-                    if (fields[fi].page_start == (uint32_t)i) {
+                    if (fields[fi].page_start == (uint32_t)i && fields[fi].type != 4) {
                         fw = fields[fi].page_width > 0 ? (int)fields[fi].page_width : 20;
                         if (fw > 40) fw = 40;
                         break;
@@ -2208,6 +2495,7 @@ void browser_scroll_wheel(int delta)
 {
     int total_height = 0;
     if (!browser_opened || !browser_window.otwarte || !okno_czy_aktywne(&browser_window) || !delta) return;
+    open_select = -1;
     for (int i = 0; page[i]; i++) {
         int bottom = page_line_y[i] + page_line_height[i];
         if (bottom > total_height) total_height = bottom;
@@ -2222,6 +2510,26 @@ void browser_scroll_wheel(int delta)
 
 static void browser_click(int x, int y)
 {
+    /* otwarta lista wysuwana: klik w liste wybiera pozycje, klik gdziekolwiek zamyka liste */
+    if (open_select >= 0) {
+        struct browser_field *sf = &fields[open_select];
+        int in_list = x >= select_list_x && x < select_list_x + select_list_w &&
+                      y >= select_list_y && y < select_list_y + select_list_h;
+        open_select = -1;
+        if (in_list) {
+            int row = (y - select_list_y - 1) / BROWSER_SELECT_ROW_H;
+            if (row >= 0 && row < sf->opt_count) {
+                int changed = row != sf->sel;
+                sf->sel = row;
+                copy_text(sf->value, sizeof(sf->value), sf->opt_value[row]);
+                if (changed && sf->id[0]) js_dispatch_change(sf->id);
+                if (js_submit_form >= 0 || js_nav_pending) { browser_run_js_actions(); return; }
+            }
+        }
+        okno_narysuj(&browser_window);
+        return;
+    }
+
     /* obraz glowny: pojedynczy klik nic nie robi, dwuklik zapisuje plik */
     if (is_image_page && y >= BROWSER_IMG_AREA_Y) {
         if (browser_image_double_click()) browser_save_image();
@@ -2260,12 +2568,18 @@ static void browser_click(int x, int y)
         } else {
             focused_field = -1;
         }
+        if (f->type == 3 && f->opt_count > 0) open_select = field;
         okno_narysuj(&browser_window);
 
-        const char *jid = js_find_id_by_page(f->page_start);
+        const char *jid = f->id[0] ? f->id : js_find_id_by_page(f->page_start);
         if (jid) js_dispatch_click(jid);
 
-        if (f->type == 1) browser_submit_form(f);
+        if (js_submit_form >= 0 || js_nav_pending) {      /* JS sam zdecydowal, co wyslac */
+            open_select = -1;
+            browser_run_js_actions();
+            return;
+        }
+        if (f->type == 1) browser_submit_form_idx(f->form_idx == 255 ? -1 : f->form_idx, f);
         else okno_narysuj(&browser_window);
         return;
     }
@@ -2274,6 +2588,7 @@ static void browser_click(int x, int y)
     if (link >= 0) {
         const char *jid = js_find_id_by_page(links[link].start);
         if (jid) js_dispatch_click(jid);
+        if (js_submit_form >= 0 || js_nav_pending) { browser_run_js_actions(); return; }
         if (!copy_resolved_link(links[link].url)) {
             set_status("Nieprawidlowy adres linku");
             okno_narysuj(&browser_window);
@@ -2311,6 +2626,8 @@ void browser_handle_keyboard_znak(char character)
 {
     if (!browser_opened || !browser_window.otwarte || !okno_czy_aktywne(&browser_window)) return;
 
+    open_select = -1;
+
     if (character == '\t') {
         if (tab_count > 1) {
             tab_switch((active_tab + 1) % tab_count);
@@ -2328,7 +2645,7 @@ void browser_handle_keyboard_znak(char character)
             }
         } else if (character == '\n' || character == '\r') {
             /* Enter w polu wysyla formularz tylko gdy pole lezy w <form> */
-            if (f->in_form) browser_submit_form(f);
+            if (f->in_form) browser_submit_form_idx(f->form_idx == 255 ? -1 : f->form_idx, 0);
             okno_narysuj(&browser_window);
             return;
         } else if (character >= 32 && character <= 126 && f->cursor + 1 < (int)sizeof(f->value)) {

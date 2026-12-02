@@ -6,6 +6,8 @@
 int net_init(void);
 int net_ready(void);
 int net_http_get(const char *host, uint16_t port, const char *path, char *response, uint32_t capacity);
+int net_http_post(const char *host, uint16_t port, const char *path,
+                  const uint8_t *body, uint16_t body_length, char *response, uint32_t capacity);
 
 struct net_tcp_connection {
     uint8_t remote_ip[4];

@@ -31,18 +31,25 @@ void js_register_element(const char *tag, const char *id, int page_index);
 /* Rejestracja atrybutu onclick="..." dla elementu (tworzy element jesli trzeba). */
 void js_register_inline_handler(const char *tag, const char *id, int page_index,
                                 const char *code, int length);
+/* Rejestracja atrybutu onchange="..." dla elementu (tworzy element jesli trzeba). */
+void js_register_inline_change(const char *tag, const char *id, int page_index,
+                              const char *code, int length);
 
 /* Szuka elementu po id. Zwraca indeks >= 0 albo -1. */
 int js_find_element_by_id(const char *id, char *tag_out, int tag_cap, int *page_index_out);
 
 /* Wywoluje handler klikniecia elementu (onclick albo atrybut onclick). */
 void js_dispatch_click(const char *element_id);
+void js_dispatch_change(const char *element_id);
 
 /* Hooki zaimplementowane przez przegladarke. */
 void js_host_alert(const char *msg);
 void js_host_log(const char *msg);
 int  js_host_get_field_value(const char *id, char *out, int cap);
 int  js_host_set_field_value(const char *id, const char *value);
+int  js_host_get_location(char *out, int cap);
+void js_host_navigate(const char *url);
+int  js_host_submit_form(const char *form_id);
 
 #ifdef __cplusplus
 }
