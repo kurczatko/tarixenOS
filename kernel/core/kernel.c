@@ -23,6 +23,8 @@
 #include <drivers/storage/floppy.h>
 #include <drivers/storage/plyty.h>
 #include <drivers/storage/nvme.h>
+#include <drivers/sound/pcspeaker.h>
+#include <sounds/dzwiek_startowy.h>
 #include <drivers/karty_graficzne/intel_uhd.h>
 #include <drivers/karty_graficzne/gma_x4500.h>
 #include <drivers/karty_graficzne/radeon_hd_8370d.h>
@@ -217,6 +219,7 @@ void __attribute__((section(".text.entry"))) kernel_main(void)
 
     init_fs();
 
+    driver_manager_register("pcspeaker", pcspk_init, 0, 0, 4);
     driver_manager_register("floppy", floppy_init, 0, 0, 4);
     driver_manager_register("plyty", plyty_init, 0, 0, 4);
     driver_manager_register("nvme", nvme_init, 0, 0, 4);
@@ -309,6 +312,8 @@ void __attribute__((section(".text.entry"))) kernel_main(void)
     }
     kprint("i");
     ustaw_status_internetu(net_ready());
+
+    dzwiek_startowy();
 
     kprint("system doszedl do glownej petli");
 
