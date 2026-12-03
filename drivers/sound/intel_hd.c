@@ -3,6 +3,9 @@
 * prosze nie kraść
 * 2026
 * kurczatkojestslodkie@gmail.com
+*
+* nie mozna narzekac bo w porownaniu do audigy2
+* to chociaz ma dokumentacje
 */
 
 #include <drivers/sound/intel_hd.h>
@@ -17,7 +20,9 @@ typedef signed short int16_t;
 typedef signed int int32_t;
 typedef unsigned int uintptr_t;
 
-static void outl(uint16_t port, uint32_t val) {
+/* ===================== porty I/O ===================== */
+
+static inline void outl(uint16_t port, uint32_t val) {
     __asm__ volatile("outl %0, %1" : : "a"(val), "Nd"(port));
 }
 
@@ -31,14 +36,17 @@ static inline uint8_t inb(uint16_t port) {
     return v;
 }
 
-static uint32_t inl(uint16_t port) {
+static inline uint32_t inl(uint16_t port) {
     uint32_t ret;
     __asm__ volatile("inl %1, %0" : "=a"(ret) : "Nd"(port));
     return ret;
 }
 
+/* ===================== PCI ===================== */
+
 #define PCI_CONFIG_ADDRESS 0xCF8
 #define PCI_CONFIG_DATA    0xCFC
+#define PCI_CLASS_HDA      0x0403   /* klasa 0x04 (multimedia), podklasa 0x03 (HDA) */
 
 static uint32_t pci_read_32(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset) {
     uint32_t address = (1U << 31) | ((uint32_t)bus << 16) | ((uint32_t)slot << 11) |
@@ -54,24 +62,78 @@ static void pci_write_32(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset
     outl(PCI_CONFIG_DATA, value);
 }
 
-static void hda_pit_sleep_ms(uint32_t ms) {
+/* ===================== opóźnienia (przybliżone) ===================== */
+/* Pętla zależy od częstotliwości CPU*/
+
+#define HDA_DELAY_LOOPS 10000u
+
+static void hda_delay_ms(uint32_t ms) {
     for (uint32_t i = 0; i < ms; i++) {
-        for (int j = 0; j < 10000; j++);
+        for (volatile uint32_t j = 0; j < HDA_DELAY_LOOPS; j++);
     }
 }
 
-#define HDA_GCAP     0x00
-#define HDA_VMIN     0x02
-#define HDA_VMAJ     0x03
-#define HDA_OUTPAY   0x04
-#define HDA_INPAY    0x06
-#define HDA_GCTL     0x08
-#define HDA_WAKEEN   0x0C
-#define HDA_STATESTS 0x0E
-#define HDA_GSTS     0x10
-#define HDA_IC       0x60
-#define HDA_IR       0x64
-#define HDA_ICS      0x68
+/* ===================== rejestry kontrolera HDA ===================== */
+
+#define HDA_GCAP       0x00
+#define HDA_VMIN       0x02
+#define HDA_VMAJ       0x03
+#define HDA_OUTPAY     0x04
+#define HDA_INPAY      0x06
+#define HDA_GCTL       0x08
+#define HDA_WAKEEN     0x0C
+#define HDA_STATESTS   0x0E
+#define HDA_GSTS       0x10
+#define HDA_INTCTL     0x20
+#define HDA_IC         0x60
+#define HDA_IR         0x64
+#define HDA_ICS        0x68
+
+#define HDA_GCTL_CRST  (1u << 0)
+#define HDA_ICS_ICB    (1u << 0)   /* immediate command busy */
+#define HDA_ICS_IRV    (1u << 1)   /* immediate response valid (RW1C) */
+
+/* rejestry deskryptora strumienia (wyjściowego) — offsety względem sd */
+#define HDA_SD_CTL     0x00
+#define HDA_SD_LPIB    0x04
+#define HDA_SD_CBL     0x08
+#define HDA_SD_LVI     0x0C
+#define HDA_SD_FIFOS   0x10
+#define HDA_SD_FMT     0x12
+#define HDA_SD_BDPL    0x18
+#define HDA_SD_BDPU    0x1C
+
+#define HDA_SD_CTL_SRST (1u << 0)
+#define HDA_SD_CTL_RUN  (1u << 1)
+
+#define HDA_STREAM_TAG  1u                 /* tag 0 jest zarezerwowany */
+#define HDA_FMT_VALUE   0x0011u            /* 48 kHz, 16 bit, 2 kanały */
+
+/* ton testowy: 4800 ramek (100 ms), okres 100 ramek -> 480 Hz, całkowita liczba okresów */
+#define HDA_TONE_FRAMES  4800u
+#define HDA_TONE_PERIOD  100u
+#define HDA_TONE_AMP     12000u
+
+/* typy widgetów (bity 23:20 parametru 0x09) */
+#define HDA_WT_OUT       0x0
+#define HDA_WT_IN        0x1
+#define HDA_WT_MIXER     0x2
+#define HDA_WT_SELECTOR  0x3
+#define HDA_WT_PIN       0x4
+
+#define HDA_PIN_OUT_EN   0x40u
+#define HDA_PIN_HP_EN    0x80u
+
+/* ===================== makra komend ===================== */
+/* 12-bitowa komenda: cad[31:28] nid[27:20] verb[19:8] payload[7:0] */
+#define HDA_CMD12(cad, nid, verb, payload) \
+    (((uint32_t)(cad) << 28) | ((uint32_t)(nid) << 20) | \
+     ((uint32_t)(verb) << 8) | ((uint32_t)(payload) & 0xFFu))
+
+/* 4-bitowa komenda z 16-bitowym payloadem: verb[19:16] payload[15:0] */
+#define HDA_CMD4(cad, nid, verb, payload) \
+    (((uint32_t)(cad) << 28) | ((uint32_t)(nid) << 20) | \
+     ((uint32_t)(verb) << 16) | ((uint32_t)(payload) & 0xFFFFu))
 
 struct hda_bdl_entry {
     uint32_t address_low;
@@ -80,146 +142,497 @@ struct hda_bdl_entry {
     uint32_t ioc;
 } __attribute__((packed));
 
-static volatile uint8_t *hda_base = 0;
+struct hda_path {
+    uint8_t dac;             /* konwerter DAC */
+    uint8_t mid;             /* węzeł pośredni (mixer/selector) lub 0 */
+    uint8_t pin_sel;         /* indeks wejścia pinu prowadzący do mid/dac */
+    uint8_t mid_sel;         /* indeks wejścia selektora mid prowadzący do dac */
+    uint8_t mid_is_selector;
+};
 
-static uint32_t hda_read32(uint32_t reg) {
+/* ===================== stan sterownika ===================== */
+
+static volatile uint8_t *hda_base = 0;    /* MMIO kontrolera */
+static volatile uint8_t *hda_sd = 0;      /* deskryptor strumienia wyjściowego */
+static uint8_t hda_ready = 0;
+static uint8_t hda_cad = 0;               /* adres kodeka */
+static uint8_t hda_afg = 0;               /* Audio Function Group */
+static uint8_t hda_pin = 0;              /* wybrany pin wyjściowy */
+static uint8_t hda_pin_hp = 0;
+static struct hda_path hda_out;
+static uint32_t hda_dac_amp = 0;          /* parametry wzmocnienia (0x12) */
+static uint32_t hda_pin_amp = 0;
+static uint8_t hda_hw_vol = 0;            /* 1 = głośność w kodeku */
+static uint8_t hda_volume = 50;           /* 0..100 */
+static uint8_t hda_muted = 0;
+
+static uint32_t hda_tone[HDA_TONE_FRAMES] __attribute__((aligned(128)));
+static struct hda_bdl_entry hda_bdl[1] __attribute__((aligned(128)));
+
+/* ===================== dostęp do MMIO ===================== */
+
+static inline uint32_t hda_read32(uint32_t reg) {
     return *(volatile uint32_t *)(hda_base + reg);
 }
 
-static void hda_write32(uint32_t reg, uint32_t val) {
+static inline uint16_t hda_read16(uint32_t reg) {
+    return *(volatile uint16_t *)(hda_base + reg);
+}
+
+static inline void hda_write32(uint32_t reg, uint32_t val) {
     *(volatile uint32_t *)(hda_base + reg) = val;
 }
 
-static void hda_write16(uint32_t reg, uint16_t val) {
+static inline void hda_write16(uint32_t reg, uint16_t val) {
     *(volatile uint16_t *)(hda_base + reg) = val;
 }
 
-static uint32_t hda_send_verb(uint32_t verb) {
-    while (hda_read32(HDA_ICS) & 1);
-    hda_write32(HDA_IR, verb);
-    hda_write16(HDA_ICS, (*(volatile uint16_t *)(hda_base + HDA_ICS) & ~2) | 1);
-    
-    int timeout = 100000;
-    while (timeout--) {
-        if (!(hda_read32(HDA_ICS) & 1)) {
-            return hda_read32(HDA_IR);
-        }
-    }
-    return 0xFFFFFFFF;
+static inline uint32_t sd_read32(uint32_t off) {
+    return *(volatile uint32_t *)(hda_sd + off);
 }
 
-void init_intel_hda(void) {
-    kprint("intel hda sie wlaczylo");
-    uint8_t bus, slot, func;
-    uint32_t bar0 = 0;
-    
-    for (bus = 0; bus < 255; bus++) {
-        for (slot = 0; slot < 32; slot++) {
-            for (func = 0; func < 8; func++) {
-                uint32_t class_rev = pci_read_32(bus, slot, func, 0x08);
-                if ((class_rev >> 16) == 0x0403) {
-                    bar0 = pci_read_32(bus, slot, func, 0x10);
-                    uint32_t cmd = pci_read_32(bus, slot, func, 0x04);
-                    pci_write_32(bus, slot, func, 0x04, cmd | 0x06);
-                    goto found;
-                }
+static inline void sd_write32(uint32_t off, uint32_t val) {
+    *(volatile uint32_t *)(hda_sd + off) = val;
+}
+
+static inline void sd_write16(uint32_t off, uint16_t val) {
+    *(volatile uint16_t *)(hda_sd + off) = val;
+}
+
+/* ===================== komendy do kodeka ===================== */
+
+/* Immediate Command: wysyła komendę i zwraca odpowiedź (0xFFFFFFFF przy błędzie). */
+static uint32_t hda_send_verb(uint32_t cmd) {
+    int timeout = 100000;
+
+    while ((hda_read16(HDA_ICS) & HDA_ICS_ICB) && --timeout);
+    if (timeout <= 0) return 0xFFFFFFFF;
+
+    hda_write16(HDA_ICS, HDA_ICS_IRV);     /* wyczyść poprzednie IRV (RW1C) */
+    hda_write32(HDA_IR, cmd);
+    hda_write16(HDA_ICS, HDA_ICS_ICB);     /* wyślij */
+
+    timeout = 100000;
+    while (!(hda_read16(HDA_ICS) & HDA_ICS_IRV) && --timeout);
+    if (timeout <= 0) return 0xFFFFFFFF;
+
+    {
+        uint32_t resp = hda_read32(HDA_IR);
+        hda_write16(HDA_ICS, HDA_ICS_IRV); /* potwierdź odbiór */
+        return resp;
+    }
+}
+
+/* GET_PARAMETER (0xF00) */
+static uint32_t hda_param(uint8_t nid, uint8_t param) {
+    return hda_send_verb(HDA_CMD12(hda_cad, nid, 0xF00, param));
+}
+
+static uint32_t hda_wcaps(uint8_t nid) {
+    return hda_param(nid, 0x09);
+}
+
+static uint8_t hda_widget_type(uint8_t nid) {
+    return (uint8_t)((hda_wcaps(nid) >> 20) & 0x0F);
+}
+
+/* Lista połączeń (0xF02, short form: 4 wpisy po 8 bitów w każdym dword). */
+static int hda_conn_list(uint8_t nid, uint8_t *out, int max) {
+    uint32_t len = hda_param(nid, 0x0E);
+    int n = (int)(len & 0x7F);
+    int cnt = 0;
+
+    for (int i = 0; i < n && cnt < max; i += 4) {
+        uint32_t v = hda_send_verb(HDA_CMD12(hda_cad, nid, 0xF02, i));
+        for (int j = 0; j < 4 && i + j < n && cnt < max; j++) {
+            out[cnt++] = (uint8_t)((v >> (8 * j)) & 0xFF);
+        }
+    }
+    return cnt;
+}
+
+/* Parametry wzmocnienia wyjścia (0x12). Gdy widget nie ma własnych (bit 2 w 0x09),
+   używamy domyślnych z AFG. */
+static uint32_t hda_amp_caps(uint8_t nid) {
+    uint32_t caps;
+
+    if (hda_wcaps(nid) & (1u << 2)) {
+        caps = hda_param(nid, 0x12);
+    } else {
+        caps = hda_param(hda_afg, 0x12);
+    }
+    if (caps == 0xFFFFFFFF) return 0;
+    return caps;
+}
+
+static uint32_t hda_amp_steps(uint32_t caps) {
+    return (caps >> 8) & 0x7F;
+}
+
+/* ===================== ścieżka audio ===================== */
+
+/* Szuka DAC połączonego z pinem: bezpośrednio lub przez jeden mixer/selector. */
+static int hda_find_path(uint8_t pin, struct hda_path *p) {
+    uint8_t list[16];
+    int n = hda_conn_list(pin, list, 16);
+
+    for (int i = 0; i < n; i++) {
+        if (hda_widget_type(list[i]) == HDA_WT_OUT) {
+            p->dac = list[i];
+            p->mid = 0;
+            p->pin_sel = (uint8_t)i;
+            p->mid_sel = 0;
+            p->mid_is_selector = 0;
+            return 1;
+        }
+    }
+
+    for (int i = 0; i < n; i++) {
+        uint8_t mid = list[i];
+        uint8_t t = hda_widget_type(mid);
+        uint8_t sub[16];
+        int m;
+
+        if (t != HDA_WT_MIXER && t != HDA_WT_SELECTOR) continue;
+
+        m = hda_conn_list(mid, sub, 16);
+        for (int j = 0; j < m; j++) {
+            if (hda_widget_type(sub[j]) == HDA_WT_OUT) {
+                p->dac = sub[j];
+                p->mid = mid;
+                p->pin_sel = (uint8_t)i;
+                p->mid_sel = (uint8_t)j;
+                p->mid_is_selector = (t == HDA_WT_SELECTOR);
+                return 1;
             }
         }
     }
-    return;
+    return 0;
+}
 
-found:
-    hda_base = (volatile uint8_t *)(bar0 & 0xFFFFFFF0);
-    
-    hda_write32(HDA_GCTL, hda_read32(HDA_GCTL) & ~1);
-    while (hda_read32(HDA_GCTL) & 1);
-    
-    hda_write32(HDA_GCTL, hda_read32(HDA_GCTL) | 1);
-    while (!(hda_read32(HDA_GCTL) & 1));
-    
-    hda_pit_sleep_ms(10);
-    
-    uint32_t statests = hda_read32(HDA_STATESTS);
-    (void)statests;
+static void hda_power_up(uint8_t nid) {
+    hda_send_verb(HDA_CMD12(hda_cad, nid, 0x705, 0));   /* D0 */
+}
 
-    uint32_t codec_address = 0;
-    for (int i = 0; i < 4; i++) {
-        if (statests & (1 << i)) {
-            codec_address = i;
+/* ===================== kontroler i kodek ===================== */
+
+static int hda_find_controller(void) {
+    for (int bus = 0; bus < 256; bus++) {
+        for (int slot = 0; slot < 32; slot++) {
+            for (int func = 0; func < 8; func++) {
+                uint32_t id, class_rev, bar0, bar1, cmd;
+
+                id = pci_read_32((uint8_t)bus, (uint8_t)slot, (uint8_t)func, 0x00);
+                if ((id & 0xFFFF) == 0xFFFF) continue;
+
+                class_rev = pci_read_32((uint8_t)bus, (uint8_t)slot, (uint8_t)func, 0x08);
+                if ((class_rev >> 16) != PCI_CLASS_HDA) continue;
+
+                bar0 = pci_read_32((uint8_t)bus, (uint8_t)slot, (uint8_t)func, 0x10);
+                if ((bar0 & 0x6) == 0x4) {          /* BAR 64-bit */
+                    bar1 = pci_read_32((uint8_t)bus, (uint8_t)slot, (uint8_t)func, 0x14);
+                    if (bar1) {
+                        kprint("intel hda: BAR powyzej 4GB nieobslugiwany");
+                        return 0;
+                    }
+                }
+
+                /* włącz memory space i bus mastering; status (górne 16 bitów) zerujemy */
+                cmd = pci_read_32((uint8_t)bus, (uint8_t)slot, (uint8_t)func, 0x04);
+                pci_write_32((uint8_t)bus, (uint8_t)slot, (uint8_t)func, 0x04,
+                             (cmd & 0xFFFF) | 0x0006);
+
+                hda_base = (volatile uint8_t *)(uintptr_t)(bar0 & 0xFFFFFFF0);
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int hda_reset(void) {
+    int t;
+
+    hda_write32(HDA_GCTL, hda_read32(HDA_GCTL) & ~HDA_GCTL_CRST);
+    for (t = 0; t < 1000 && (hda_read32(HDA_GCTL) & HDA_GCTL_CRST); t++)
+        hda_delay_ms(1);
+    if (hda_read32(HDA_GCTL) & HDA_GCTL_CRST) return 0;
+
+    hda_delay_ms(1);
+    hda_write32(HDA_GCTL, hda_read32(HDA_GCTL) | HDA_GCTL_CRST);
+    for (t = 0; t < 1000 && !(hda_read32(HDA_GCTL) & HDA_GCTL_CRST); t++)
+        hda_delay_ms(1);
+    if (!(hda_read32(HDA_GCTL) & HDA_GCTL_CRST)) return 0;
+
+    hda_delay_ms(5);    /* czas na inicjalizację kodeków */
+    return 1;
+}
+
+static int hda_detect_codec(void) {
+    for (int t = 0; t < 50; t++) {
+        uint16_t st = hda_read16(HDA_STATESTS) & 0x7FFF;
+        if (st) {
+            int i;
+            for (i = 0; i < 15; i++) {
+                if (st & (1u << i)) break;
+            }
+            hda_write16(HDA_STATESTS, st);      /* RW1C — wyczyść wykryte bity */
+            hda_cad = (uint8_t)i;
+            return 1;
+        }
+        hda_delay_ms(1);
+    }
+    return 0;
+}
+
+/* Przechodzi drzewo węzłów: root -> AFG -> piny wyjściowe -> DAC. */
+static int hda_enumerate(void) {
+    uint32_t root = hda_param(0, 0x04);
+    uint8_t fg_start = (uint8_t)((root >> 16) & 0xFF);
+    uint8_t fg_count = (uint8_t)(root & 0xFF);
+    int best_rank = 0;
+
+    hda_afg = 0;
+    for (int i = 0; i < fg_count; i++) {
+        uint8_t nid = (uint8_t)(fg_start + i);
+        if ((hda_param(nid, 0x05) & 0xFF) == 0x01) {   /* 0x01 = Audio Function Group */
+            hda_afg = nid;
             break;
         }
     }
+    if (!hda_afg) return 0;
 
-    uint32_t widget_dac = 0;
-    uint32_t widget_pin = 0;
+    hda_power_up(hda_afg);
+    hda_delay_ms(10);
 
-    for (uint32_t nid = 0x02; nid < 0x20; nid++) {
-        uint32_t param = hda_send_verb((codec_address << 28) | (nid << 20) | (0xF00 << 8) | 0x04);
-        uint32_t audio_widget_cap = hda_send_verb((codec_address << 28) | (nid << 20) | (0xF00 << 8) | 0x09);
-        
-        if ((param & 0x00F00000) == 0x00000000) {
-            if ((audio_widget_cap & (1 << 8))) {
-                widget_dac = nid;
-            }
-        } else if ((param & 0x00F00000) == 0x00400000) {
-            uint32_t config = hda_send_verb((codec_address << 28) | (nid << 20) | (0xF09 << 8));
-            if (((config >> 24) & 0x0F) == 0) {
-                widget_pin = nid;
-            }
+    {
+        uint32_t sub = hda_param(hda_afg, 0x04);
+        uint8_t w_start = (uint8_t)((sub >> 16) & 0xFF);
+        uint8_t w_count = (uint8_t)(sub & 0xFF);
+
+        for (int i = 0; i < w_count; i++) {
+            uint8_t nid = (uint8_t)(w_start + i);
+            uint32_t pin_caps, cfg;
+            uint8_t port, dev, rank;
+            struct hda_path p;
+
+            if (hda_widget_type(nid) != HDA_WT_PIN) continue;
+
+            pin_caps = hda_param(nid, 0x0C);
+            if (!(pin_caps & (1u << 4))) continue;          /* brak wyjścia */
+
+            cfg = hda_send_verb(HDA_CMD12(hda_cad, nid, 0xF1C, 0));
+            port = (uint8_t)((cfg >> 30) & 0x3);
+            if (port == 1) continue;                        /* brak fizycznego złącza */
+
+            dev = (uint8_t)((cfg >> 20) & 0x0F);
+            rank = (dev == 2) ? 3 : (dev == 1) ? 2 : 1;     /* HP > speaker > line out */
+            if (rank <= best_rank) continue;
+            if (!hda_find_path(nid, &p)) continue;
+
+            best_rank = rank;
+            hda_pin = nid;
+            hda_out = p;
+            hda_pin_hp = (dev == 2);
         }
     }
 
-    if (widget_dac && widget_pin) {
-        hda_send_verb((codec_address << 28) | (widget_pin << 20) | (0x707 << 8) | 0x40);
-        hda_send_verb((codec_address << 28) | (widget_pin << 20) | (0x706 << 8) | 0x00);
-        hda_send_verb((codec_address << 28) | (widget_dac << 20) | (0x706 << 8) | 0x02);
-        hda_send_verb((codec_address << 28) | (widget_pin << 20) | (0x708 << 8) | (widget_dac & 0xFF));
-    }
+    if (!hda_pin) return 0;
 
-    static uint32_t audio_buffer[22050] __attribute__((aligned(128)));
-    for (int i = 0; i < 22050; i++) {
-        int16_t sample = (i % 40 < 20) ? 10000 : -10000;
-        audio_buffer[i] = ((uint32_t)(uint16_t)sample << 16) | (uint16_t)sample;
-    }
+    hda_power_up(hda_out.dac);
+    hda_power_up(hda_pin);
+    if (hda_out.mid) hda_power_up(hda_out.mid);
 
-    static struct hda_bdl_entry bdl_entry __attribute__((aligned(128)));
-    bdl_entry.address_low = (uint32_t)(uintptr_t)&audio_buffer[0];
-    bdl_entry.address_high = 0;
-    bdl_entry.length = sizeof(audio_buffer);
-    bdl_entry.ioc = 1;
-
-    uint32_t gcap = hda_read32(HDA_GCAP);
-    uint32_t num_iss = (gcap >> 8) & 0x0F;
-    uint32_t stream_offset = 0x80 + (num_iss * 0x20);
-    volatile uint8_t *stream_base = hda_base + stream_offset;
-
-    *(volatile uint32_t *)(stream_base + 0x00) &= ~(1 << 1);
-    while (*(volatile uint32_t *)(stream_base + 0x00) & (1 << 1));
-
-    *(volatile uint32_t *)(stream_base + 0x00) |= (1 << 0);
-    while (!(*(volatile uint32_t *)(stream_base + 0x00) & (1 << 0)));
-
-    *(volatile uint32_t *)(stream_base + 0x00) &= ~(1 << 0);
-    while (*(volatile uint32_t *)(stream_base + 0x00) & (1 << 0));
-
-    *(volatile uint32_t *)(stream_base + 0x08) = sizeof(audio_buffer);
-    *(volatile uint16_t *)(stream_base + 0x0C) = 0;
-    *(volatile uint16_t *)(stream_base + 0x12) = 0x4010;
-
-    *(volatile uint32_t *)(stream_base + 0x18) = (uint32_t)(uintptr_t)&bdl_entry;
-    *(volatile uint32_t *)(stream_base + 0x1C) = 0;
-
-    *(volatile uint32_t *)(stream_base + 0x00) |= (1 << 1);
-
-    hda_pit_sleep_ms(5000);
-
-    *(volatile uint32_t *)(stream_base + 0x00) &= ~(1 << 1);
+    hda_dac_amp = hda_amp_caps(hda_out.dac);
+    hda_pin_amp = hda_amp_caps(hda_pin);
+    hda_hw_vol = (hda_amp_steps(hda_dac_amp) > 0) || (hda_amp_steps(hda_pin_amp) > 0);
+    return 1;
 }
 
-void intel_hda_beep(void)
-{
-    uint8_t val = inb(0x61);
-    outb(0x61, (uint8_t)(val | 3));
-    for (volatile int i = 0; i < 200000; i++);
-    outb(0x61, val);
+/* ===================== strumień DMA ===================== */
+
+static void hda_stream_init(void) {
+    uint32_t iss = (hda_read32(HDA_GCAP) >> 8) & 0x0F;
+    int t;
+
+    /* pierwszy strumień wyjściowy zaraz po strumieniach wejściowych */
+    hda_sd = hda_base + 0x80 + iss * 0x20;
+
+    sd_write32(HDA_SD_CTL, sd_read32(HDA_SD_CTL) | HDA_SD_CTL_SRST);
+    for (t = 0; t < 1000 && !(sd_read32(HDA_SD_CTL) & HDA_SD_CTL_SRST); t++)
+        hda_delay_ms(1);
+    sd_write32(HDA_SD_CTL, sd_read32(HDA_SD_CTL) & ~HDA_SD_CTL_SRST);
+    for (t = 0; t < 1000 && (sd_read32(HDA_SD_CTL) & HDA_SD_CTL_SRST); t++)
+        hda_delay_ms(1);
+
+    hda_bdl[0].address_low = (uint32_t)(uintptr_t)hda_tone;
+    hda_bdl[0].address_high = 0;
+    hda_bdl[0].length = sizeof(hda_tone);
+    hda_bdl[0].ioc = 1;
+
+    sd_write32(HDA_SD_BDPL, (uint32_t)(uintptr_t)hda_bdl);
+    sd_write32(HDA_SD_BDPU, 0);
+    sd_write32(HDA_SD_CBL, sizeof(hda_tone));
+    sd_write16(HDA_SD_LVI, 0);                  /* jeden wpis BDL, bufor zapętla się */
+    sd_write16(HDA_SD_FMT, HDA_FMT_VALUE);
+
+    /* tag strumienia w bitach 23:20 CTL */
+    sd_write32(HDA_SD_CTL, (sd_read32(HDA_SD_CTL) & ~(0xFu << 20)) |
+                           ((uint32_t)HDA_STREAM_TAG << 20));
+}
+
+static void hda_stream_run(uint8_t on) {
+    uint32_t ctl = sd_read32(HDA_SD_CTL);
+    int t;
+
+    ctl = (ctl & ~(0xFu << 20)) | ((uint32_t)HDA_STREAM_TAG << 20);
+    if (on) ctl |= HDA_SD_CTL_RUN;
+    else    ctl &= ~HDA_SD_CTL_RUN;
+    sd_write32(HDA_SD_CTL, ctl);
+
+    if (!on) {
+        for (t = 0; t < 1000 && (sd_read32(HDA_SD_CTL) & HDA_SD_CTL_RUN); t++)
+            hda_delay_ms(1);
+    }
+}
+
+/* Generuje ton trójkątny 480 Hz (stereo, L = R). amp = 0 oznacza ciszę. */
+static void hda_build_tone(uint32_t amp) {
+    const int32_t A = (int32_t)amp;
+    const int32_t half = (int32_t)(HDA_TONE_PERIOD / 2);
+
+    for (uint32_t i = 0; i < HDA_TONE_FRAMES; i++) {
+        int32_t p = (int32_t)(i % HDA_TONE_PERIOD);
+        int32_t v;
+        uint16_t s;
+
+        if (p < half) v = -A + (2 * A * p) / half;
+        else          v =  A - (2 * A * (p - half)) / half;
+
+        s = (uint16_t)(int16_t)v;
+        hda_tone[i] = (uint32_t)s | ((uint32_t)s << 16);   /* L w młodszych, R w starszych */
+    }
+}
+
+/* ===================== konfiguracja kodeka ===================== */
+
+static void hda_codec_setup(void) {
+    /* format i strumień dla DAC — muszą zgadzać się ze strumieniem */
+    hda_send_verb(HDA_CMD4(hda_cad, hda_out.dac, 0x2, HDA_FMT_VALUE));
+    hda_send_verb(HDA_CMD12(hda_cad, hda_out.dac, 0x706, HDA_STREAM_TAG << 4));
+
+    if (hda_out.mid && hda_out.mid_is_selector) {
+        hda_send_verb(HDA_CMD12(hda_cad, hda_out.mid, 0x701, hda_out.mid_sel));
+    }
+    hda_send_verb(HDA_CMD12(hda_cad, hda_pin, 0x701, hda_out.pin_sel));
+
+    hda_send_verb(HDA_CMD12(hda_cad, hda_pin, 0x707,
+                            HDA_PIN_OUT_EN | (hda_pin_hp ? HDA_PIN_HP_EN : 0)));
+    hda_send_verb(HDA_CMD12(hda_cad, hda_pin, 0x70C, 0x02));   /* EAPD */
+}
+
+/* ===================== głośność ===================== */
+
+/* Ustawia wzmocnienie wyjściowe (obie kolumny) i mute dla danego węzła. */
+static void hda_set_amp(uint8_t nid, uint32_t caps, uint8_t vol, uint8_t mute) {
+    uint32_t steps = hda_amp_steps(caps);
+    uint32_t gain;
+    uint32_t payload;
+
+    if (!steps) return;
+
+    gain = (steps * vol + 50) / 100;
+    payload = (1u << 15) |                   /* output amp */
+              (1u << 13) | (1u << 12) |      /* lewy + prawy */
+              (mute ? (1u << 7) : 0) |
+              (gain & 0x7F);
+
+    hda_send_verb(HDA_CMD4(hda_cad, nid, 0x3, payload));
+}
+
+static void hda_apply_volume(void) {
+    if (hda_hw_vol) {
+        hda_set_amp(hda_out.dac, hda_dac_amp, hda_volume, hda_muted);
+        hda_set_amp(hda_pin, hda_pin_amp, hda_volume, hda_muted);
+    } else {
+        /* programowa głośność: skalujemy próbki tonu */
+        uint32_t amp = hda_muted ? 0 : (HDA_TONE_AMP * hda_volume) / 100;
+        hda_build_tone(amp);
+    }
+}
+
+/* ===================== API publiczne ===================== */
+
+void init_intel_hda(void) {
+    kprint("intel hda sie wlaczylo");
+
+    if (!hda_find_controller()) {
+        kprint("intel hda: nie znaleziono kontrolera");
+        return;
+    }
+    if (!hda_reset()) {
+        kprint("intel hda: blad resetu kontrolera");
+        return;
+    }
+    if (!hda_detect_codec()) {
+        kprint("intel hda: nie wykryto kodeka");
+        return;
+    }
+    if (!hda_enumerate()) {
+        kprint("intel hda: nie znaleziono wyjscia audio");
+        return;
+    }
+
+    hda_build_tone(HDA_TONE_AMP);
+    hda_stream_init();
+    hda_codec_setup();
+    hda_ready = 1;
+    hda_apply_volume();
+
+    if (hda_hw_vol) {
+        kprint("intel hda: gotowe (glosnosc sprzetowa)");
+    } else {
+        kprint("intel hda: gotowe (glosnosc programowa)");
+    }
+}
+
+/* Ustawia głośność 0..100 (wartości powyżej 100 są przycinane). */
+void intel_hda_set_volume(uint8_t percent) {
+    if (percent > 100) percent = 100;
+    hda_volume = percent;
+    if (hda_ready) hda_apply_volume();
+}
+
+uint8_t intel_hda_get_volume(void) {
+    return hda_volume;
+}
+
+void intel_hda_volume_up(uint8_t step) {
+    uint32_t v = (uint32_t)hda_volume + step;
+    intel_hda_set_volume(v > 100 ? 100 : (uint8_t)v);
+}
+
+void intel_hda_volume_down(uint8_t step) {
+    intel_hda_set_volume(hda_volume > step ? (uint8_t)(hda_volume - step) : 0);
+}
+
+void intel_hda_set_mute(uint8_t mute) {
+    hda_muted = mute ? 1 : 0;
+    if (hda_ready) hda_apply_volume();
+}
+
+uint8_t intel_hda_get_mute(void) {
+    return hda_muted;
+}
+
+/* Odtwarza ton testowy przez zadany czas (ms). Wymaga udanego init_intel_hda(). */
+void intel_hda_play_tone(uint32_t ms) {
+    if (!hda_ready) return;
+    hda_stream_run(1);
+    hda_delay_ms(ms);
+    hda_stream_run(0);
+}
+
+void intel_hda_beep(void) {
+    intel_hda_play_tone(200);
 }
