@@ -1312,6 +1312,106 @@ zwraca 1 gdy lacze sieciowe jest aktywne (link up po autonegocjacji), 0 w przeci
 int i210_link_up(void);
 ```
 
+## sterownik sieciowy Intel Ethernet I217 - drivers/network/i217.cpp
+
+sterownik w języku C++ dla rodziny kontrolerów sieciowych Intel Ethernet Connection I217, I218 oraz I219 (PCH LAN, PCI Vendor 0x8086, identyfikatory urządzeń: 0x153A, 0x153B, 0x155A, 0x155B, 0x156F, 0x1570, 0x15B7, 0x15B8, 0x15BC, 0x15BD). Sterownik realizuje pełną inicjalizację sprzętową, mapowanie rejestrów MMIO BAR0, konfigurację magistrali PCI Bus Master, reset kontrolera, odczyt adresu MAC z rejestrów RAL/RAH, zarządzanie pierścieniami deskryptorów RX/TX (16-bajtowe deskryptory, buforowanie, polling, weryfikacja bitów DD - Descriptor Done), monitorowanie stanu łącza (Link Up), zarządzanie MTU, oraz zliczanie statystyk (pakiety wysłane/odebrane, błędy, porzucone ramki) w skrocie nic ciekawego. Sterownik jest w pełni zintegrowany ze stosem sieciowym jądra (`net/net.c`) oraz przeglądarką (`kernel/apps/browser.c` / pakiety HTTP).
+
+### i217_init
+
+Inicjalizuje sterownik karty Intel I217: wyszukuje urządzenie na magistrali PCI, konfiguruje dostęp Bus Master, mapuje przestrzeń MMIO BAR0, resetuje kontroler, konfiguruje tryb dupleksu i łącza, odczytuje adres MAC, inicjalizuje struktury pierścieni RX/TX oraz aktywuje jednostki transmisyjne i odbiorcze.
+
+```
+int i217_init(void)
+```
+
+Zwraca 1 przy pomyślnej inicjalizacji, 0 w przypadku braku urządzenia lub błędu.
+
+### i217_is_ready
+
+Sprawdza, czy sterownik jest w pełni zainicjalizowany i gotowy do obsługi ruchu sieciowego.
+
+```
+int i217_is_ready(void)
+```
+
+Zwraca 1, gdy gotowy, 0 w przeciwnym razie.
+
+### i217_get_mac
+
+Pobiera unikalny 6-bajtowy adres MAC karty Intel I217 do wskazanego bufora.
+
+```
+int i217_get_mac(uint8_t mac[6])
+```
+
+Zwraca 1 przy sukcesie, 0 gdy sterownik nie jest gotowy.
+
+### i217_send
+
+Wysyła ramkę Ethernet przez kontroler Intel I217. Kopiuje dane do bieżącego deskryptora TX w pierścieniu, ustawia znaczniki EOP/IFCS/RS, aktualizuje rejestr TDT i oczekuje na potwierdzenie transmisyjne (bit DD).
+
+```
+int i217_send(const void *frame, uint16_t length)
+```
+
+Zwraca 1 przy pomyślnym wysłaniu ramki, 0 w przypadku błędu lub timeoutu.
+
+### i217_receive
+
+Odbiera ramkę Ethernet z pierścienia odbiorczego RX kontrolera Intel I217 w trybie pollingu. Sprawdza bit DD deskryptora, kopiuje dane do bufora odbiorczego i aktualizuje wskaźnik RDT.
+
+```
+int i217_receive(void *frame, uint16_t capacity)
+```
+
+Zwraca długość odebranej ramki w bajtach, lub 0 jeśli brak nowych ramek.
+
+### i217_shutdown
+
+Wyłącza kontroler Intel I217, maskuje przerwania i zatrzymuje moduły RX oraz TX.
+
+```
+void i217_shutdown(void)
+```
+
+### i217_stats_get / i217_stats_reset
+
+Pobiera aktualne statystyki pracy sterownika lub zeruje liczniki.
+
+```
+int i217_stats_get(uint32_t *tx_packets, uint32_t *rx_packets,
+                   uint32_t *tx_errors, uint32_t *rx_errors,
+                   uint32_t *tx_dropped, uint32_t *rx_dropped);
+void i217_stats_reset(void);
+```
+
+### i217_set_mtu / i217_get_mtu
+
+Ustawia lub pobiera maksymalną jednostkę transmisji (MTU) dla interfejsu sieciowego.
+
+```
+int i217_set_mtu(uint16_t mtu);
+uint16_t i217_get_mtu(void);
+```
+
+### i217_link_up
+
+Sprawdza fizyczny status łącza sieciowego (Link Up).
+
+```
+int i217_link_up(void);
+```
+
+Zwraca 1, gdy łącze jest aktywne, 0 w przeciwnym razie.
+
+### i217_last_error
+
+Zwraca kod ostatniego błędu inicjalizacji lub pracy kontrolera.
+
+```
+int i217_last_error(void);
+```
+
 ## konta uzytkownikow - user_land/konta.c
 
 ### konta_start
