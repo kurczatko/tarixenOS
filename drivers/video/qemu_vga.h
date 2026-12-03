@@ -3,6 +3,11 @@
 
 #include <include/printf/types.h>
 
+#ifndef _UINTPTR_T_DEFINED
+#define _UINTPTR_T_DEFINED
+typedef unsigned long uintptr_t;
+#endif
+
 #define QEMU_VGA_VENDOR_ID 0x1AB8
 #define QEMU_STD_VGA_VENDOR_ID 0x8086
 #define QEMU_VGA_FB_WIDTH 1024
@@ -12,6 +17,15 @@
 #define QEMU_VGA_MAX_TRIANGLES 8192
 #define QEMU_VGA_MAX_TEXTURES 32
 #define QEMU_VGA_TEX_SIZE 64
+
+#define QEMU_VGA_REG_CTRL 0x00U
+#define QEMU_VGA_REG_MODE 0x04U
+#define QEMU_VGA_REG_STATUS 0x08U
+#define QEMU_VGA_REG_2D_FILL 0x10U
+#define QEMU_VGA_REG_2D_COPY 0x14U
+
+#define QEMU_VGA_CTRL_ENABLE 0x00000001U
+#define QEMU_VGA_MODE_GRAPHICS 0x00000001U
 
 #define QEMU_VGA_REG_3D_CMD 0x200U
 #define QEMU_VGA_REG_3D_STATUS 0x204U
