@@ -1,6 +1,8 @@
 #ifndef INTEL_HDA_H
 #define INTEL_HDA_H
 
+#include <stdint.h>
+
 void init_intel_hda(void);
 void intel_hda_beep(void);
 void init_intel_hda(void);
