@@ -8134,6 +8134,41 @@ Nagłówek `drivers/karty_graficzne/radeon_hd_6870.h` jest dołączany w `kernel
 - kod w C (C++ tylko z pozwolenia, nie w miejscach krytycznych)
 - komentarze tylko tam gdzie kod jest mniej czytelny
 
+## sterownik sieciowy realtek rtl8111 - drivers/network/rtl8111.c
+
+Plik `drivers/network/rtl8111.c` oraz nagłówek `drivers/network/rtl8111.h` implementują sterownik PCIe Gigabit Ethernet dla karty Realtek RTL8111 / RTL8168 
+
+### Architektura i Inicjalizacja
+1. **Skanowanie PCI**: Przeszukiwanie szyny PCI w poszukiwaniu urządzenia o Vendor ID `0x10EC` oraz Device IDs `0x8168`, `0x8161`, `0x8136`, `0x8169`, `0x8111`.
+2. **MMIO i Bus Master**: Odczyt bazowego adresu pamięci MMIO (BAR2/BAR0) oraz włączenie bitów `Bus Master`, `Memory Space` i `I/O Space` w rejestrze poleceń PCI.
+3. **Reset i MAC**: Wykonanie miękkiego resetu sterownika (`CMD_RST`), odczyt unikalnego 6-bajtowego adresu MAC z rejestrów `ID0..ID5`.
+4. **Ringi Deskryptorów**: Alokacja i konfiguracja ringów deskryptorów RX oraz TX (64 pozycje, wyrównanie do 256 bajtów, bity `OWN`, `EOR`, `FS`, `LS`).
+5. **Konfiguracja DMA i RCR/TCR**: Konfiguracja C+ Command Register (offload, multi-read/write), bufora RMS (16KB), filtrów RCR (Broadcast, Multicast, Physical Match, Promiscuous/AAP) oraz TCR.
+
+### Dostępne Funkcje Sterownika
+
+| Funkcja | Opis |
+|---------|------|
+| `rtl8111_init()` | Inicjalizuje sterownik, wykrywa kartę PCI, mapuje MMIO, konfigurowane ringi RX/TX oraz włącza nadawanie i odbiornik. Zwraca 1 przy sukcesie, 0 przy błędzie. |
+| `rtl8111_is_ready()` | Zwraca 1, gdy sterownik jest w pełni zainicjalizowany i gotowy do pracy. |
+| `rtl8111_get_mac(mac)` | Kopiuje 6-bajtowy adres MAC karty do podanej tablicy. Zwraca 1/0. |
+| `rtl8111_send(frame, length)` | Wysyła ramkę Ethernet przez ring TX (obsługa własności deskryptora, odświeżanie pollu). Zwraca 1 przy sukcesie, 0 gdy ring zajęty, -1 przy błędzie argumentów. |
+| `rtl8111_receive(frame, capacity)` | Odbiera ramkę Ethernet z ringu RX w trybie polling. Zwraca długość odebranej ramki, 0 gdy brak pakietów, -1 przy błędzie. |
+| `rtl8111_link_up()` | Sprawdzanie statusu połączenia fizycznego (Link Status). |
+| `rtl8111_speed_mbps()` | Zwraca prędkość łącza w Mb/s (1000 Mb/s dla Gigabit Ethernet). |
+| `rtl8111_duplex_full()` | Zwraca 1, gdy łącze pracuje w trybie pełnego dupleksu (Full Duplex). |
+| `rtl8111_autonegotiate()` | Inicjuje proces autonegocjacji parametrów łącza z przełącznikiem/routerem. |
+| `rtl8111_reset_link()` | Resetuje link sieciowy i aktualizuje liczniki zmian stanu. |
+| `rtl8111_loopback_test(frame, length)` | Wykonuje test pętli zwrotnej (loopback) dla podanej ramki testowej. |
+| `rtl8111_set_multicast(addresses, count)` | Programuje tablicę adresów multicast (MAR0-MAR1) w kontrolerze. |
+| `rtl8111_stats_get(out)` | Wypełnia strukturę `rtl8111_stats` licznikami pakietów, bajtów, błędów i resetów. |
+
+### Integracja ze Stosem Sieciowym i Przeglądarką
+Sterownik jest w pełni zintegrowany ze stosem TCP/IP w pliku `net/net.c`. W funkcji `net_init()` sterownik `rtl8111` jest sprawdzany i rejestrowany w głównej gałęzi inicjalizacji interfejsów sieciowych. Po pomyślnym wykryciu karty wskaźniki `net_send_fn` i `net_receive_fn` zostają ustawione na `rtl8111_send` oraz `rtl8111_receive`.
+Przeglądarka internetowa (`kernel/apps/browser.c`) oraz aplikacje klientskie korzystają z funkcji `net_ready()` oraz `net_http_get()`, co gwarantuje, że cały ruch sieciowy i pobieranie stron WWW odbywają się automatycznie za pośrednictwem karty RTL8111.
+
+---
+
 ## sterownik sieciowy realtek rtl8111e
 
 plik `drivers/internet/rtl8111e.cpp` i naglowek `drivers/internet/rtl8111e.h` implementuja pelny sterownik PCIe Gigabit Ethernet dla kart Realtek RTL8111E (rodzina RTL8168/RTL8111, vendor 0x10EC, urzadzenie 0x8168). Kod jest napisany w C++, eksportuje interfejs C (`extern "C"`), jest wolny od wyjatkow i RTTI i kompilowany automatycznie przez makefile (wildcard `$(wildcard drivers/internet/*.cpp)`).
