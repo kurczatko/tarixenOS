@@ -5,6 +5,49 @@
 * kurczatkojestslodkie@gmail.com
 */
 
+#include <drivers/baterie/bateria.h>
+#include <graphics/rysowanie.h>
+#include <graphics/czcionka.h>
+
+/* Adres SMBus baterii inteligentnej (SBS). */
+#define SBS_ADDR 0xB0
+
+/* Komendy SBS (Smart Battery System). */
+#define SBS_TEMPERATURA      0x08
+#define SBS_NAPIECIE         0x09
+#define SBS_PRAD             0x0A
+#define SBS_STATUS           0x0D
+#define SBS_CYKLE            0x0E
+#define SBS_POZOSTALA        0x0F
+#define SBS_PROJEKTOWA_POJ   0x10
+#define SBS_PELNA            0x11
+#define SBS_PROJEKTOWE_NAPIE 0x12
+#define SBS_NUMER_SERYJNY    0x13
+#define SBS_PRODUCENT        0x14
+#define SBS_MODEL            0x15
+#define SBS_CHEMIA           0x16
+#define SBS_RSOC             0x17
+#define SBS_CZAS_DO_PUSTEJ   0x18
+#define SBS_CZAS_DO_PELNEJ   0x19
+
+#define SBS_UNKNOWN_TIME 0xFFFF
+
+/* Maski flag statusu SBS (BatteryStatus). */
+#define BS_ERROR_MASK       0x8000
+#define BS_OVER_TEMP        0x4000
+#define BS_TERMINATE_CHARGE 0x2000
+#define BS_FULLY_CHARGED    0x1000
+#define BS_DISCHARGING      0x0800
+#define BS_FULLY_DISCHARGED 0x0400
+#define BS_TERMINATE_DISCH  0x0200
+#define BS_INITIALIZED      0x0100
+
+/* Wymiary i polozenie ikony baterii na pasku. */
+#define BATERIA_IKONA_W 26
+#define BATERIA_IKONA_H 16
+#define BATERIA_IKONA_X 300
+#define BATERIA_IKONA_Y 10
+
 typedef int (*smb_read_word_fn)(uint8_t addr, uint8_t cmd, uint16_t *out);
 typedef int (*smb_read_block_fn)(uint8_t addr, uint8_t cmd, uint8_t *buf, uint8_t max, uint8_t *len);
 
@@ -280,7 +323,7 @@ uint8_t Bateria::czy_krytyczny(void)                { return dane.procent <= pro
 
 void Bateria::zarejestruj_callback(void (*funkcja)(enum stan_baterii)) { zmiana_stanu = funkcja; }
 void Bateria::usun_callback(void)                                      { zmiana_stanu = 0; }
-
+extern "C" {
 
 int bateria_init(void)                    { return bateria_g.inicjalizuj(); }
 void bateria_odswiez(void)                { bateria_g.odswiez(); }
@@ -304,8 +347,6 @@ void bateria_zarejestruj_callback(void (*f)(enum stan_baterii)) { bateria_g.zare
 void bateria_usun_callback(void)                                { bateria_g.usun_callback(); }
 void bateria_poll(void)                                         { bateria_odswiez(); }
 
-
-extern "C" {
 }
 
 
@@ -355,7 +396,7 @@ static void bateria_ui_draw_icon(int x, int y, uint8_t procent, uint8_t ladowark
     rysuj_prostokat(x, y + BATERIA_IKONA_H - 1, BATERIA_IKONA_W, 1, 0x00FFFFFF);
 }
 
-void bateria_ui_rysuj_pasek(void)
+extern "C" void bateria_ui_rysuj_pasek(void)
 {
     char liczba[12];
     char tekst[16];
