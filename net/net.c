@@ -15,6 +15,7 @@
 #include <drivers/network/ne1000_isa.h>
 #include <drivers/network/3c509.h>
 #include <drivers/network/pcnet.h>
+#include <drivers/network/hp_pclan.h>
 #include <drivers/internet/rtl8168b.h>
 #include <drivers/internet/rtl8188ce.h>
 #include <drivers/internet/rtl8111e.h>
@@ -303,6 +304,9 @@ int net_init(void)
     } else if (pcnet_init() && pcnet_get_mac(mac_address)) {
         net_send_fn = pcnet_send;
         net_receive_fn = pcnet_receive;
+    } else if (hp_pclan_init() && hp_pclan_get_mac(mac_address)) {
+        net_send_fn = hp_pclan_send;
+        net_receive_fn = hp_pclan_receive;
     } else {
         return 0;
     }
