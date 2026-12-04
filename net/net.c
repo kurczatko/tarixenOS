@@ -12,6 +12,7 @@
 #include <drivers/network/rtl8139.h>
 #include <drivers/network/ne2000.h>
 #include <drivers/network/ne2000_isa.h>
+#include <drivers/network/ne2100.h>
 #include <drivers/network/ne1000_isa.h>
 #include <drivers/network/3c509.h>
 #include <drivers/network/pcnet.h>
@@ -289,6 +290,9 @@ int net_init(void)
     } else if (rtl8139_init() && rtl8139_get_mac(mac_address)) {
         net_send_fn = rtl8139_send;
         net_receive_fn = rtl8139_receive;
+    } else if (ne2100_init() && ne2100_get_mac(mac_address)) {
+        net_send_fn = ne2100_send;
+        net_receive_fn = ne2100_receive;
     } else if (ne2000_isa_init() && ne2000_isa_get_mac(mac_address)) {
         net_send_fn = ne2000_isa_send;
         net_receive_fn = ne2000_isa_receive;
