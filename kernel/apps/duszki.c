@@ -5,7 +5,7 @@
 * kurczatkojestslodkie@gmail.com
 */
 
-#include "duszki.h"
+#include <include/kernel/apps/duszki.h>
 #include <drivers/input/keyboard.h>
 #include <drivers/input/mouse.h>
 #include <graphics/rysowanie.h>
