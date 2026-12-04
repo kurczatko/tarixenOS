@@ -9,7 +9,7 @@
 
 #include <drivers/hid/kamerki/quanta_acer_hd.h>
 
-typedef unsigned int uintptr_t;
+
 
 static QuantaACERHD g_quanta_storage;
 

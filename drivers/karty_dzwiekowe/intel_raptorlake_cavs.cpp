@@ -7,7 +7,7 @@
 
 #include <drivers/karty_dzwiekowe/intel_raptorlake_cavs.h>
 
-typedef unsigned int uintptr_t;
+
 
 static IntelRaptorLakeCAVS g_instance_storage;
 

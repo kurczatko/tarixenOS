@@ -7,7 +7,7 @@
 
 #include <drivers/kontrolery/intel_rst_vmd.h>
 
-typedef unsigned int uintptr_t;
+
 
 static IntelRSTVMD g_instance_storage;
 

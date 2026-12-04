@@ -8,7 +8,7 @@
 #include <drivers/karty_dzwiekowe/alc1150.h>
 
 
-typedef unsigned int uintptr_t;
+
 
 static inline uint8_t inb(uint16_t port)
 {

@@ -7,7 +7,7 @@
 
 #include <drivers/kontrolery/thunderbolt4.h>
 
-typedef unsigned int uintptr_t;
+
 
 static Thunderbolt4 g_tb4_storage;
 
