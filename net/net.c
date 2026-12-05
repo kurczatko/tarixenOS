@@ -30,6 +30,7 @@
 #include <drivers/network/i217.h>
 #include <drivers/network/intel_82599es.h>
 #include <drivers/network/3c905b.h>
+#include <drivers/network/3c900.h>
 
 extern int intel_82578dc_driver_init(void);
 extern int intel_82578dc_driver_detected(void);
@@ -261,6 +262,9 @@ int net_init(void)
     } else if (i217_init() && i217_get_mac(mac_address)) {
         net_send_fn = i217_send;
         net_receive_fn = i217_receive;
+    } else if (_3c900_init() && _3c900_get_mac(mac_address)) {
+        net_send_fn = _3c900_send;
+        net_receive_fn = _3c900_receive;
     } else if (_3c905b_init() && _3c905b_get_mac(mac_address)) {
         net_send_fn = _3c905b_send;
         net_receive_fn = _3c905b_receive;
