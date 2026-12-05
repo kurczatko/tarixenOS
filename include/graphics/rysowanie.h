@@ -3,6 +3,10 @@
 
 #include <include/printf/types.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 struct okno;
 
 #define PASEK_ICON_START_X 80
@@ -77,5 +81,9 @@ int quickcam_ui_icon_at(int x, int y);
 int quickcam_ui_mouse_click(int x, int y);
 void quickcam_ui_toggle(void);
 void kamera_ui_toggle(void);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif
