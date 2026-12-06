@@ -272,19 +272,58 @@ uint32_t syscall_handler(void)
         case SYSCALL_OKNO_STWÓRZ: {
             if (!wskaznik_uzytkownika_prawidlowy((const void *)edi))
                 return 0xFFFFFFFF;
+            if ((int)edx <= 0 || (int)esi <= 0 || edx > 16384U || esi > 16384U)
+                return 0xFFFFFFFF;
             int slot = znajdz_wolny_slot_okna();
             if (slot < 0) return 0xFFFFFFFF;
             struct proces *proc = proces_aktualny();
             if (!proc) return 0xFFFFFFFF;
+            if (okno_liczba_okien() >= 8) return 0xFFFFFFFF;
+            char *title = proc->okno_tytuly[slot];
+            const char *user_title = (const char *)edi;
+            uint32_t i;
+            for (i = 0; i + 1U < MAX_DLUGOSC_TYTULU_OKNA; i++) {
+                uint32_t address = edi + i;
+                if (address < edi || !wskaznik_uzytkownika_prawidlowy((const void *)address))
+                    return 0xFFFFFFFF;
+                title[i] = user_title[i];
+                if (!title[i]) break;
+            }
+            title[MAX_DLUGOSC_TYTULU_OKNA - 1U] = 0;
             struct okno *okno = &proc->okna[slot];
-            okno_stworz(okno, (int)ebx, (int)ecx, (int)edx, (int)esi, (const char *)edi, 0);
+            okno_stworz(okno, (int)ebx, (int)ecx, (int)edx, (int)esi, title, 0);
             proc->okna_uzyte[slot] = 1;
             return slot;
         }
         case SYSCALL_OKNO_RYSUJ: {
             struct okno *okno = pobierz_okno_procesu((int)ebx);
             if (!okno) return 0xFFFFFFFF;
+            if (!okno->otwarte) {
+                struct proces *proc = proces_aktualny();
+                if (proc && ebx < MAX_OKNA_PROCESU) proc->okna_uzyte[ebx] = 0;
+                return 0xFFFFFFFF;
+            }
             okno_narysuj(okno);
+            return 0;
+        }
+        case SYSCALL_OKNO_POBIERZ_STAN: {
+            struct okno *okno = pobierz_okno_procesu((int)ebx);
+            if (!okno) return 0xFFFFFFFF;
+            if (!okno->otwarte) {
+                struct proces *proc = proces_aktualny();
+                if (proc && ebx < MAX_OKNA_PROCESU) proc->okna_uzyte[ebx] = 0;
+                return 0xFFFFFFFF;
+            }
+            if (!wskaznik_uzytkownika_prawidlowy((const void *)ecx) ||
+                ecx > USER_MEM_END - 5U * sizeof(uint32_t))
+                return 0xFFFFFFFF;
+            uint32_t *state = (uint32_t *)ecx;
+            state[0] = (uint32_t)okno->x;
+            state[1] = (uint32_t)okno->y;
+            state[2] = (uint32_t)okno->szerokosc;
+            state[3] = (uint32_t)okno->wysokosc;
+            state[4] = (okno->zminimalizowane ? 1U : 0U) |
+                       (okno->zmaksymalizowane ? 2U : 0U);
             return 0;
         }
         case SYSCALL_OKNO_ZAMKNIJ: {

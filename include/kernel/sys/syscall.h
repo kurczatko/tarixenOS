@@ -45,6 +45,7 @@
 #define SYSCALL_PROCES_URUCHOM_ELF 42
 
 #define SYSCALL_SHUTDOWN 43
+#define SYSCALL_OKNO_POBIERZ_STAN 44
 
 void syscall_install(void);
 struct rejestry {

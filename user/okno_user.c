@@ -82,39 +82,6 @@ static int okno_obszar_ramka(int x, int y, okno_user_t *okno, int *kierunek) {
     return 0;
 }
 
-static void rysuj_ramke_okna(okno_user_t *okno) {
-    uint32_t kolor_ramki = KOLOR_RAMKI;
-    uint32_t kolor_paska = (okno == aktywne_okno) ? KOLOR_PASKA_AKTYWNE : KOLOR_PASKA;
-    uint32_t kolor_tlo = KOLOR_OKNA;
-
-    int x = okno->x;
-    int y = okno->y;
-    int w = okno->szerokosc;
-    int h = okno->wysokosc;
-    int g = RAMKA_GRUBOSC;
-
-    rysuj_prostokat_ekran_user(x - g, y - g, w + 2 * g, h + 2 * g, kolor_ramki);
-    rysuj_prostokat_ekran_user(x, y, w, h, kolor_tlo);
-    rysuj_prostokat_ekran_user(x, y, w, PASKA_WYSOKOSC, kolor_paska);
-
-    if (okno->tytul) {
-        rysuj_tekst_ekran_user(x + 8, y + 4, okno->tytul, KOLOR_BIALY);
-    }
-
-    int btn_min = okno_przycisk_min(x, y, w);
-    int btn_max = okno_przycisk_max(x, y, w);
-    int btn_close = okno_przycisk_zamknij(x, y, w);
-    int btn_y = y + (PASKA_WYSOKOSC - PRZYCISK_ROZMIAR) / 2;
-
-    rysuj_prostokat_ekran_user(btn_min, btn_y, PRZYCISK_ROZMIAR, PRZYCISK_ROZMIAR, KOLOR_PRZYCISK_MIN);
-    rysuj_prostokat_ekran_user(btn_max, btn_y, PRZYCISK_ROZMIAR, PRZYCISK_ROZMIAR, KOLOR_PRZYCISK_MAX);
-    rysuj_prostokat_ekran_user(btn_close, btn_y, PRZYCISK_ROZMIAR, PRZYCISK_ROZMIAR, KOLOR_PRZYCISK_ZAMKNIJ);
-
-    rysuj_tekst_ekran_user(btn_min + 4, btn_y + 2, "_", KOLOR_BIALY);
-    rysuj_tekst_ekran_user(btn_max + 4, btn_y + 2, okno->zmaksymalizowane ? "#" : "[ ]", KOLOR_BIALY);
-    rysuj_tekst_ekran_user(btn_close + 4, btn_y + 2, "X", KOLOR_BIALY);
-}
-
 static void rysuj_ramke_przeciaganie(int x, int y, int w, int h) {
     if (ramka_widoczna) {
         rysuj_prostokat_ekran_user(ramka_x, ramka_y, ramka_x + ramka_x + w, ramka_y + ramka_y + h, KOLOR_SZARY);
@@ -127,6 +94,10 @@ static void rysuj_ramke_przeciaganie(int x, int y, int w, int h) {
 
 okno_handle_t okno_stworz_user(okno_user_t *okno, int x, int y, int w, int h, const char *tytul, void (*rysuj_zawartosc)(int x, int y, int w, int h)) {
     okno_handle_t handle = (okno_handle_t)libc_syscall5(SYSCALL_OKNO_STWORZ, (uint32_t)x, (uint32_t)y, (uint32_t)w, (uint32_t)h, (uint32_t)tytul);
+    if (handle < 0) {
+        okno->otwarte = 0;
+        return handle;
+    }
     
     okno->handle = handle;
     okno->x = x;
@@ -161,17 +132,46 @@ okno_handle_t okno_stworz_user(okno_user_t *okno, int x, int y, int w, int h, co
     return handle;
 }
 
+static int okno_synchronizuj_stan_user(okno_user_t *okno) {
+    uint32_t state[5];
+    uint32_t ret = libc_syscall5(SYSCALL_OKNO_POBIERZ_STAN,
+                                 (uint32_t)okno->handle, (uint32_t)state, 0, 0, 0);
+    if (ret == 0xFFFFFFFFU) {
+        okno->otwarte = 0;
+        okno_usun_z_listy(okno);
+        if (aktywne_okno == okno)
+            aktywne_okno = okna_liczba ? okna_lista[okna_liczba - 1] : 0;
+        if (obecne_okno == okno) obecne_okno = 0;
+        return 0;
+    }
+    okno->x = (int)state[0];
+    okno->y = (int)state[1];
+    okno->szerokosc = (int)state[2];
+    okno->wysokosc = (int)state[3];
+    okno->zminimalizowane = (uint8_t)(state[4] & 1U);
+    okno->zmaksymalizowane = (uint8_t)((state[4] >> 1) & 1U);
+    return 1;
+}
+
 void okno_rysuj_user(okno_user_t *okno) {
-    if (!okno->otwarte || okno->zminimalizowane) return;
-    
-    libc_syscall3(SYSCALL_OKNO_RYSUJ, (uint32_t)okno->handle, 0, 0);
-    rysuj_ramke_okna(okno);
+    if (!okno->otwarte) return;
+    if (!okno_synchronizuj_stan_user(okno)) return;
+    if (okno->zminimalizowane) return;
+
+    if (libc_syscall3(SYSCALL_OKNO_RYSUJ, (uint32_t)okno->handle, 0, 0) == 0xFFFFFFFFU) {
+        okno->otwarte = 0;
+        okno_usun_z_listy(okno);
+        if (aktywne_okno == okno)
+            aktywne_okno = okna_liczba ? okna_lista[okna_liczba - 1] : 0;
+        if (obecne_okno == okno) obecne_okno = 0;
+        return;
+    }
     
     if (okno->rysuj_zawartosc) {
-        int cx = okno->x + RAMKA_GRUBOSC;
-        int cy = okno->y + PASKA_WYSOKOSC + RAMKA_GRUBOSC;
-        int cw = okno->szerokosc - 2 * RAMKA_GRUBOSC;
-        int ch = okno->wysokosc - PASKA_WYSOKOSC - 2 * RAMKA_GRUBOSC;
+        int cx = okno->x + 8;
+        int cy = okno->y + 30;
+        int cw = okno->szerokosc - 16;
+        int ch = okno->wysokosc - 38;
         okno->rysuj_zawartosc(cx, cy, cw, ch);
     }
 }
@@ -190,6 +190,7 @@ void okno_zamknij_user(okno_user_t *okno) {
 }
 
 int okno_czy_otwarte_user(okno_user_t *okno) {
+    if (okno->otwarte) okno_synchronizuj_stan_user(okno);
     return okno->otwarte;
 }
 

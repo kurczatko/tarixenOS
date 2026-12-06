@@ -13,6 +13,7 @@ extern "C" {
 
 #define MAX_PROCESSES 64
 #define MAX_OKNA_PROCESU 8
+#define MAX_DLUGOSC_TYTULU_OKNA 64
 #define SMP_MAX_CPUS 8
 
 #define NR_PRIORITIES 140
@@ -90,6 +91,7 @@ struct proces {
     struct okno *window;
     uint32_t arg;
     struct okno okna[MAX_OKNA_PROCESU];
+    char okno_tytuly[MAX_OKNA_PROCESU][MAX_DLUGOSC_TYTULU_OKNA];
     uint8_t okna_uzyte[MAX_OKNA_PROCESU];
 
     sched_class_t sched_class;
