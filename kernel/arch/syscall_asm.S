@@ -35,6 +35,7 @@ syscall_asm_handler:
     movl 4(%esp), %eax
     movl %eax, biezace_rejestry + 20
     call syscall_handler
+    movl %eax, 24(%esp)
     pop %ebp
     pop %edi
     pop %esi

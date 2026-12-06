@@ -11,6 +11,9 @@ __attribute__((aligned(4096))) static uint32_t page_directory[1024];
 __attribute__((aligned(4096))) static uint32_t page_table_low[1024];
 __attribute__((aligned(4096))) static uint32_t page_table_low2[1024];
 __attribute__((aligned(4096))) static uint32_t page_table_low3[1024];
+__attribute__((aligned(4096))) static uint32_t page_table_low4[1024];
+__attribute__((aligned(4096))) static uint32_t page_table_kernel[6][1024];
+__attribute__((aligned(4096))) static uint32_t page_table_elf[5][1024];
 __attribute__((aligned(4096))) static uint32_t page_table_fb[1024];
 
 #define FRAME_ALLOC_START 0x00200000
@@ -60,14 +63,14 @@ void paging_init(void)
         page_table_low[i] = 0;
         page_table_low2[i] = 0;
         page_table_low3[i] = 0;
+        page_table_low4[i] = 0;
+        for (int p = 0; p < 6; p++) page_table_kernel[p][i] = 0;
+        for (int p = 0; p < 5; p++) page_table_elf[p][i] = 0;
         page_table_fb[i] = 0;
     }
 
     for (uint32_t addr = 0; addr < 4u * 1024u * 1024u; addr += PAGE_SIZE) {
         uint32_t flags = PAGE_PRESENT | PAGE_READWRITE;
-        if (addr >= USER_MEM_START && addr < USER_MEM_END) {
-            flags |= PAGE_USER;
-        }
         map_page(page_table_low, addr, addr, flags);
     }
 
@@ -79,9 +82,24 @@ void paging_init(void)
         map_page(page_table_low3, addr, addr, PAGE_PRESENT | PAGE_READWRITE);
     }
 
+    for (uint32_t addr = 12u * 1024u * 1024u; addr < 16u * 1024u * 1024u; addr += PAGE_SIZE) {
+        map_page(page_table_low4, addr, addr, PAGE_PRESENT | PAGE_READWRITE);
+    }
+
+    for (uint32_t addr = 16u * 1024u * 1024u; addr < 40u * 1024u * 1024u; addr += PAGE_SIZE) {
+        uint32_t table = (addr >> 22) - 4U;
+        map_page(page_table_kernel[table], addr, addr, PAGE_PRESENT | PAGE_READWRITE);
+    }
+
     page_directory[0] = ((uint32_t)page_table_low | PAGE_PRESENT | PAGE_READWRITE);
     page_directory[1] = ((uint32_t)page_table_low2 | PAGE_PRESENT | PAGE_READWRITE);
     page_directory[2] = ((uint32_t)page_table_low3 | PAGE_PRESENT | PAGE_READWRITE);
+    page_directory[3] = ((uint32_t)page_table_low4 | PAGE_PRESENT | PAGE_READWRITE);
+    for (uint32_t i = 0; i < 6; i++)
+        page_directory[4U + i] = ((uint32_t)page_table_kernel[i] | PAGE_PRESENT | PAGE_READWRITE);
+
+    for (uint32_t i = 0; i < 5; i++)
+        page_directory[248U + i] = ((uint32_t)page_table_elf[i] | PAGE_PRESENT | PAGE_READWRITE);
 
     page_directory[0xFD000000 >> 22] = ((uint32_t)page_table_fb | PAGE_PRESENT | PAGE_READWRITE);
     for (int i = 0; i < 1024; i++) {

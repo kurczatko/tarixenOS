@@ -1,6 +1,7 @@
 .section .text
 .code32
 .extern timer_handler
+.extern proces_bootstrap_bind
 .extern current_process
 .global timer_entry
 
@@ -61,6 +62,12 @@ timer_entry:
     movl %eax, 56(%edx)                # regs.ss
 
 1:
+    cmpl $0, current_process
+    jne 3f
+    pushl %esp
+    call proces_bootstrap_bind
+    addl $4, %esp
+3:
     call timer_handler
 
     movl current_process, %edx

@@ -83,6 +83,8 @@ struct proces {
     uint32_t *page_directory;
     uint32_t kernel_stack;
     uint32_t user_stack;
+    uint32_t heap_start;
+    uint32_t heap_break;
     uint32_t entry_point;
     char name[32];
     struct okno *window;
@@ -128,6 +130,7 @@ void proces_init(void);
 struct proces *proces_stworz(uint32_t entry_point, const char *name, uint32_t arg);
 void proces_zakoncz(uint32_t pid);
 void proces_tick(void);
+void proces_bootstrap_bind(uint32_t *interrupt_frame);
 struct proces *proces_aktualny(void);
 void proces_yield(void);
 uint32_t proces_pobierz_pid(void);

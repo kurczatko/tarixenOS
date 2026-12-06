@@ -9,7 +9,7 @@ namespace detail {
 constexpr size_t HEAP_BLOCK_ALIGN = 8U;
 constexpr size_t HEAP_DEFAULT_SIZE = 65536U;
 
-struct heap_block {
+struct __attribute__((aligned(8))) heap_block {
     size_t   size;
     bool     free;
     heap_block* next;
@@ -24,6 +24,7 @@ static size_t   g_heap_size = 0U;
 static size_t   g_heap_used = 0U;
 static heap_block* g_heap_first = nullptr;
 static heap_block* g_heap_free_list = nullptr;
+static volatile uint32_t g_heap_init_state = 0U;
 
 static volatile uint32_t g_heap_lock = 0U;
 
@@ -51,8 +52,22 @@ void heap_init_internal(void* base, size_t size) {
     first->size   = size - sizeof(heap_block);
     first->free   = true;
     first->next   = nullptr;
+    g_heap_free_list = first;
 
     heap_unlock();
+}
+
+static inline void heap_ensure_initialized(void) {
+    if (__atomic_load_n(&g_heap_init_state, __ATOMIC_ACQUIRE) == 2U) return;
+    uint32_t expected = 0U;
+    if (__atomic_compare_exchange_n(&g_heap_init_state, &expected, 1U,
+                                   0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        heap_init_internal(g_heap_memory, sizeof(g_heap_memory));
+        __atomic_store_n(&g_heap_init_state, 2U, __ATOMIC_RELEASE);
+        return;
+    }
+    while (__atomic_load_n(&g_heap_init_state, __ATOMIC_ACQUIRE) != 2U)
+        __builtin_ia32_pause();
 }
 
 }
@@ -61,9 +76,11 @@ using namespace detail;
 
 extern "C" void kstd_heap_init(void* base, size_t size) {
     detail::heap_init_internal(base, size);
+    __atomic_store_n(&detail::g_heap_init_state, 2U, __ATOMIC_RELEASE);
 }
 
 extern "C" void* kstd_malloc(size_t size) {
+    detail::heap_ensure_initialized();
     if (size == 0) size = 1U;
     size = detail::align_up(size, detail::HEAP_BLOCK_ALIGN);
 

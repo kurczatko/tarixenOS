@@ -8,6 +8,7 @@
 #include <kernel/core/proces.h>
 #include <kernel/sys/timer.h>
 #include <kernel/memory/idt.h>
+#include <kernel/memory/gdt.h>
 
 #define OOM_ADJ_MIN    (-1000)
 #define OOM_ADJ_MAX    (1000)
@@ -132,6 +133,7 @@ uint32_t cpu_online_mask = 1;
 uint32_t smp_this_cpu = 0;
 
 static uint32_t driver_kernel_stacks[64][1024] __attribute__((aligned(16)));
+static uint32_t user_kernel_stacks[MAX_PROCESSES][1024] __attribute__((aligned(16)));
 static uint32_t driver_stack_count = 0;
 
 /* Ticket lock: uczciwy, bez glodzenia rdzeni przy rywalizacji. */
@@ -927,20 +929,29 @@ uint32_t sched_idle_hint(uint32_t cpu) {
 /* ------------------------------------------------------------------------- */
 
 void proces_ustaw_stos(struct proces *p, uint32_t entry_point, uint32_t arg) {
-    p->user_stack = 0x003FF000;
-    p->kernel_stack = (uint32_t)gdt_kernel_stack_top();
+    p->user_stack = USER_STACK_TOP;
+    uint32_t slot = (uint32_t)(p - process_table);
+    if (slot >= MAX_PROCESSES) return;
+    p->kernel_stack = (uint32_t)&user_kernel_stacks[slot][1024];
 
+    /* timer_entry restores this same register and iret frame after a switch. */
     uint32_t *stack = (uint32_t *)p->kernel_stack;
-    stack--;
-    *stack = GDT_SEL_RING3_DATA;
-    stack--;
-    *stack = p->user_stack;
-    stack--;
-    *stack = 0x202;
-    stack--;
-    *stack = GDT_SEL_RING3_CODE;
-    stack--;
-    *stack = entry_point;
+    *--stack = GDT_SEL_RING3_DATA; /* user SS */
+    *--stack = p->user_stack;      /* user ESP */
+    *--stack = 0x202;              /* user EFLAGS */
+    *--stack = GDT_SEL_RING3_CODE; /* user CS */
+    *--stack = entry_point;        /* user EIP */
+    *--stack = arg;                /* eax */
+    *--stack = 0;                  /* ebx */
+    *--stack = 0;                  /* ecx */
+    *--stack = 0;                  /* edx */
+    *--stack = 0;                  /* esi */
+    *--stack = 0;                  /* edi */
+    *--stack = 0;                  /* ebp */
+    *--stack = GDT_SEL_RING3_DATA; /* ds */
+    *--stack = GDT_SEL_RING3_DATA; /* es */
+    *--stack = GDT_SEL_RING3_DATA; /* fs */
+    *--stack = GDT_SEL_RING3_DATA; /* gs */
 
     p->regs.esp = (uint32_t)stack;
     p->regs.ebp = (uint32_t)stack;
@@ -960,6 +971,37 @@ void proces_ustaw_stos(struct proces *p, uint32_t entry_point, uint32_t arg) {
     p->regs.eip = entry_point;
 }
 
+static void proces_ustaw_stos_jadra(struct proces *p, uint32_t entry_point) {
+    uint32_t *stack = (uint32_t *)p->kernel_stack;
+    *--stack = 0x202U;
+    *--stack = GDT_RING0_CODE;
+    *--stack = entry_point;
+    *--stack = 0; /* eax */
+    *--stack = 0; /* ebx */
+    *--stack = 0; /* ecx */
+    *--stack = 0; /* edx */
+    *--stack = 0; /* esi */
+    *--stack = 0; /* edi */
+    *--stack = 0; /* ebp */
+    *--stack = GDT_RING0_DATA; /* ds */
+    *--stack = GDT_RING0_DATA; /* es */
+    *--stack = GDT_RING0_DATA; /* fs */
+    *--stack = GDT_RING0_DATA; /* gs */
+    p->regs.esp = (uint32_t)stack;
+    p->regs.ebp = 0;
+    p->regs.eax = p->regs.ebx = p->regs.ecx = p->regs.edx = 0;
+    p->regs.esi = p->regs.edi = 0;
+    p->regs.eflags = 0x202U;
+    p->regs.cs = GDT_RING0_CODE;
+    p->regs.ds = p->regs.es = p->regs.fs = p->regs.gs = GDT_RING0_DATA;
+    p->regs.ss = GDT_RING0_DATA;
+    p->regs.eip = entry_point;
+}
+
+static void proces_idle_loop(void) {
+    for (;;) __asm__ volatile("sti; hlt" ::: "memory");
+}
+
 static uint32_t time_slice_for(struct proces *p) {
     if (p->sched_class == SCHED_REALTIME || p->sched_class == SCHED_CRITICAL) return 2U;
     if (p->sched_class == SCHED_IDLE) return 1U;
@@ -974,11 +1016,36 @@ static uint32_t time_slice_for(struct proces *p) {
 
 static void proces_free_user_space(uint32_t *pd) {
     if (!pd || pd == (uint32_t *)kernel_page_dir_phys) return;
-    uint32_t *user_pt = (uint32_t *)(pd[1] & ~0xFFF);
     uint32_t *fb_pt = (uint32_t *)(pd[0xFD000000 >> 22] & ~0xFFF);
+    uint32_t first_pde = USER_MEM_START >> 22;
+    uint32_t last_pde = (USER_MEM_END - 1U) >> 22;
+    for (uint32_t pde = first_pde; pde <= last_pde; pde++) {
+        if (!(pd[pde] & PAGE_PRESENT)) continue;
+        uint32_t *pt = (uint32_t *)(pd[pde] & ~0xFFFU);
+        for (uint32_t i = 0; i < 1024; i++) {
+            if (pt[i] & PAGE_PRESENT) paging_free_frame((void *)(pt[i] & ~0xFFFU));
+        }
+        paging_free_frame(pt);
+    }
     paging_free_frame(fb_pt);
-    paging_free_frame(user_pt);
     paging_free_frame(pd);
+}
+
+extern "C" void proces_bootstrap_bind(uint32_t *interrupt_frame) {
+    uint32_t cpu = cpu_id();
+    if (cpu >= SMP_MAX_CPUS || current_cpu[cpu] || !idle_task[cpu]) return;
+
+    struct proces *bootstrap = idle_task[cpu];
+    uint32_t *old_pd = bootstrap->page_directory;
+    bootstrap->page_directory = (uint32_t *)kernel_page_dir_phys;
+    if (old_pd && old_pd != bootstrap->page_directory) proces_free_user_space(old_pd);
+
+    bootstrap->kernel_stack = gdt_kernel_stack_top();
+    bootstrap->regs.esp = (uint32_t)interrupt_frame;
+    bootstrap->state = PROCES_RUNNING;
+    current_cpu[cpu] = bootstrap;
+    current_process = bootstrap;
+    gdt_tss()->esp0 = bootstrap->kernel_stack;
 }
 
 /* Zwalnia zadanie wylaczone z CPU w POPRZEDNIM przelaczeniu. Wolac:
@@ -1075,6 +1142,7 @@ static void schedule_cpu(uint32_t cpu, int yield) {
         current_process = next;
         next->cpu = cpu;
         next->exec_start = global_ticks;
+        gdt_tss()->esp0 = next->kernel_stack;
     }
     if (next) next->state = PROCES_RUNNING;
 }
@@ -1125,6 +1193,8 @@ static void proces_copy_name(struct proces *p, const char *name) {
 static void proces_init_common(struct proces *p, uint32_t entry_point, uint32_t arg, const char *name) {
     p->entry_point = entry_point;
     p->arg = arg;
+    p->heap_start = USER_MEM_START;
+    p->heap_break = USER_MEM_START;
     p->window = 0;
     p->run_next = 0;
     p->run_prev = 0;
@@ -1180,6 +1250,7 @@ void sched_init_cpu_idle(uint32_t c) {
     struct proces *idle = proces_stworz(0, "idle", 0);
     if (!idle) return;
     sched_dequeue(idle, idle->cpu);
+    proces_ustaw_stos_jadra(idle, (uint32_t)proces_idle_loop);
     idle->sched_class = SCHED_IDLE;
     idle->priority = IDLE_PRIORITY;
     idle->static_priority = IDLE_PRIORITY;
@@ -1543,14 +1614,17 @@ uint32_t *proces_klonuj_page_directory(void) {
     if (!user_pt) { paging_free_frame(new_dir); return 0; }
     for (int i = 0; i < 1024; i++) user_pt[i] = 0;
 
-    for (uint32_t addr = USER_MEM_START; addr < USER_MEM_END; addr += PAGE_SIZE) {
-        map_page(user_pt, addr, addr, PAGE_PRESENT | PAGE_READWRITE | PAGE_USER);
-    }
+    new_dir[USER_MEM_START >> 22] = ((uint32_t)user_pt | PAGE_PRESENT | PAGE_READWRITE | PAGE_USER);
 
-    new_dir[1] = ((uint32_t)user_pt | PAGE_PRESENT | PAGE_READWRITE | PAGE_USER);
+    uint32_t stack_frame = (uint32_t)oom_alloc_frame();
+    if (!stack_frame) { paging_free_frame(user_pt); paging_free_frame(new_dir); return 0; }
+    for (uint32_t i = 0; i < PAGE_SIZE / sizeof(uint32_t); i++)
+        ((uint32_t *)stack_frame)[i] = 0;
+    map_page(user_pt, USER_STACK_TOP - PAGE_SIZE, stack_frame,
+             PAGE_PRESENT | PAGE_READWRITE | PAGE_USER);
 
     uint32_t *fb_pt = (uint32_t *)oom_alloc_frame();
-    if (!fb_pt) { paging_free_frame(user_pt); paging_free_frame(new_dir); return 0; }
+    if (!fb_pt) { paging_free_frame((void *)stack_frame); paging_free_frame(user_pt); paging_free_frame(new_dir); return 0; }
     for (int i = 0; i < 1024; i++) fb_pt[i] = 0;
     for (int i = 0; i < 1024; i++) {
         map_page(fb_pt, 0xFD000000 + i * PAGE_SIZE, 0xFD000000 + i * PAGE_SIZE, PAGE_PRESENT | PAGE_READWRITE);

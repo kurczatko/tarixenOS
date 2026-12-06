@@ -39,10 +39,7 @@ KERNEL_SOURCES += $(wildcard lib/kstd/*.cpp)
 KERNEL_OBJECTS32 := $(patsubst %.c,$(BUILD_DIR)/%.o,$(filter %.c,$(KERNEL_SOURCES))) $(patsubst %.cpp,$(BUILD_DIR)/%.o,$(filter %.cpp,$(KERNEL_SOURCES))) $(patsubst %.S,$(BUILD_DIR)/%.o,$(filter %.S,$(KERNEL_SOURCES)))
 KERNEL_OBJECTS64 := $(patsubst %.c,$(BUILD_DIR)/%64.o,$(filter %.c,$(KERNEL_SOURCES))) $(patsubst %.cpp,$(BUILD_DIR)/%64.o,$(filter %.cpp,$(KERNEL_SOURCES))) $(patsubst %.S,$(BUILD_DIR)/%64.o,$(filter %.S,$(KERNEL_SOURCES)))
 
-USER_APPS := NOTATNIK.ELF EKSPLORATOR.ELF BROWSER.ELF KALKULATOR.ELF GRA.ELF KURSOR.ELF
-USER_APPS_LOWER := notatnik eksploartor browser kalkulator gra kursor
-
-.PHONY: all image iso clean user_apps run
+.PHONY: all image iso clean run
 
 all: image
 
@@ -50,65 +47,9 @@ image: $(OS_IMAGE)
 
 iso: $(ISO_IMAGE)
 
-user_apps: $(addprefix $(BUILD_DIR)/,$(USER_APPS))
-
-$(BUILD_DIR)/NOTATNIK.ELF: user/apps/notatnik_user.c user/okno_user.c lib/string.c lib/stdio.c lib/stdlib.c | $(BUILD_DIR)
-	@mkdir -p $(dir $@)
-	$(CC32) $(CFLAGS32) -c user/okno_user.c -o $(BUILD_DIR)/okno_user.o
-	$(CC32) $(CFLAGS32) -c lib/string.c -o $(BUILD_DIR)/string.o
-	$(CC32) $(CFLAGS32) -c lib/stdio.c -o $(BUILD_DIR)/stdio.o
-	$(CC32) $(CFLAGS32) -c lib/stdlib.c -o $(BUILD_DIR)/stdlib.o
-	$(CC32) $(CFLAGS32) -c $< -o $(BUILD_DIR)/notatnik_user.o
-	$(LD32) -m elf_i386 -nostdlib -Ttext=0x00100000 -e main -o $@ $(BUILD_DIR)/notatnik_user.o $(BUILD_DIR)/okno_user.o $(BUILD_DIR)/string.o $(BUILD_DIR)/stdio.o $(BUILD_DIR)/stdlib.o
-
-$(BUILD_DIR)/EKSPLORATOR.ELF: user/apps/eksplorator_user.c user/okno_user.c lib/string.c lib/stdio.c lib/stdlib.c | $(BUILD_DIR)
-	@mkdir -p $(dir $@)
-	$(CC32) $(CFLAGS32) -c user/okno_user.c -o $(BUILD_DIR)/okno_user.o
-	$(CC32) $(CFLAGS32) -c lib/string.c -o $(BUILD_DIR)/string.o
-	$(CC32) $(CFLAGS32) -c lib/stdio.c -o $(BUILD_DIR)/stdio.o
-	$(CC32) $(CFLAGS32) -c lib/stdlib.c -o $(BUILD_DIR)/stdlib.o
-	$(CC32) $(CFLAGS32) -c $< -o $(BUILD_DIR)/eksplorator_user.o
-	$(LD32) -m elf_i386 -nostdlib -Ttext=0x00100000 -e main -o $@ $(BUILD_DIR)/eksplorator_user.o $(BUILD_DIR)/okno_user.o $(BUILD_DIR)/string.o $(BUILD_DIR)/stdio.o $(BUILD_DIR)/stdlib.o
-
-$(BUILD_DIR)/BROWSER.ELF: user/apps/browser_user.c user/okno_user.c lib/string.c lib/stdio.c lib/stdlib.c | $(BUILD_DIR)
-	@mkdir -p $(dir $@)
-	$(CC32) $(CFLAGS32) -c user/okno_user.c -o $(BUILD_DIR)/okno_user.o
-	$(CC32) $(CFLAGS32) -c lib/string.c -o $(BUILD_DIR)/string.o
-	$(CC32) $(CFLAGS32) -c lib/stdio.c -o $(BUILD_DIR)/stdio.o
-	$(CC32) $(CFLAGS32) -c lib/stdlib.c -o $(BUILD_DIR)/stdlib.o
-	$(CC32) $(CFLAGS32) -c $< -o $(BUILD_DIR)/browser_user.o
-	$(LD32) -m elf_i386 -nostdlib -Ttext=0x00100000 -e main -o $@ $(BUILD_DIR)/browser_user.o $(BUILD_DIR)/okno_user.o $(BUILD_DIR)/string.o $(BUILD_DIR)/stdio.o $(BUILD_DIR)/stdlib.o
-
-$(BUILD_DIR)/KALKULATOR.ELF: user/apps/kalkulator_user.c user/okno_user.c lib/string.c lib/stdio.c lib/stdlib.c | $(BUILD_DIR)
-	@mkdir -p $(dir $@)
-	$(CC32) $(CFLAGS32) -c user/okno_user.c -o $(BUILD_DIR)/okno_user.o
-	$(CC32) $(CFLAGS32) -c lib/string.c -o $(BUILD_DIR)/string.o
-	$(CC32) $(CFLAGS32) -c lib/stdio.c -o $(BUILD_DIR)/stdio.o
-	$(CC32) $(CFLAGS32) -c lib/stdlib.c -o $(BUILD_DIR)/stdlib.o
-	$(CC32) $(CFLAGS32) -c $< -o $(BUILD_DIR)/kalkulator_user.o
-	$(LD32) -m elf_i386 -nostdlib -Ttext=0x00100000 -e main -o $@ $(BUILD_DIR)/kalkulator_user.o $(BUILD_DIR)/okno_user.o $(BUILD_DIR)/string.o $(BUILD_DIR)/stdio.o $(BUILD_DIR)/stdlib.o
-
-$(BUILD_DIR)/GRA.ELF: user/apps/gra_user.c user/okno_user.c lib/string.c lib/stdio.c lib/stdlib.c | $(BUILD_DIR)
-	@mkdir -p $(dir $@)
-	$(CC32) $(CFLAGS32) -c user/okno_user.c -o $(BUILD_DIR)/okno_user.o
-	$(CC32) $(CFLAGS32) -c lib/string.c -o $(BUILD_DIR)/string.o
-	$(CC32) $(CFLAGS32) -c lib/stdio.c -o $(BUILD_DIR)/stdio.o
-	$(CC32) $(CFLAGS32) -c lib/stdlib.c -o $(BUILD_DIR)/stdlib.o
-	$(CC32) $(CFLAGS32) -c $< -o $(BUILD_DIR)/gra_user.o
-	$(LD32) -m elf_i386 -nostdlib -Ttext=0x00100000 -e main -o $@ $(BUILD_DIR)/gra_user.o $(BUILD_DIR)/okno_user.o $(BUILD_DIR)/string.o $(BUILD_DIR)/stdio.o $(BUILD_DIR)/stdlib.o
-
-$(BUILD_DIR)/KURSOR.ELF: user/apps/kursor_user.c user/okno_user.c lib/string.c lib/stdio.c lib/stdlib.c | $(BUILD_DIR)
-	@mkdir -p $(dir $@)
-	$(CC32) $(CFLAGS32) -c user/okno_user.c -o $(BUILD_DIR)/okno_user.o
-	$(CC32) $(CFLAGS32) -c lib/string.c -o $(BUILD_DIR)/string.o
-	$(CC32) $(CFLAGS32) -c lib/stdio.c -o $(BUILD_DIR)/stdio.o
-	$(CC32) $(CFLAGS32) -c lib/stdlib.c -o $(BUILD_DIR)/stdlib.o
-	$(CC32) $(CFLAGS32) -c $< -o $(BUILD_DIR)/kursor_user.o
-	$(LD32) -m elf_i386 -nostdlib -Ttext=0x00100000 -e main -o $@ $(BUILD_DIR)/kursor_user.o $(BUILD_DIR)/okno_user.o $(BUILD_DIR)/string.o $(BUILD_DIR)/stdio.o $(BUILD_DIR)/stdlib.o
-
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
-	mkdir -p $(BUILD_DIR)/kernel/core $(BUILD_DIR)/kernel/memory $(BUILD_DIR)/kernel/sys $(BUILD_DIR)/kernel/security $(BUILD_DIR)/kernel/config $(BUILD_DIR)/kernel/loader $(BUILD_DIR)/kernel/drivers $(BUILD_DIR)/kernel/arch $(BUILD_DIR)/kernel/apps $(BUILD_DIR)/kernel/apps/appdownload $(BUILD_DIR)/kernel/misc $(BUILD_DIR)/kernel/syscalls $(BUILD_DIR)/drivers $(BUILD_DIR)/graphics $(BUILD_DIR)/user $(BUILD_DIR)/user/apps $(BUILD_DIR)/fs $(BUILD_DIR)/lib $(BUILD_DIR)/tools $(BUILD_DIR)/include/printf $(BUILD_DIR)/boot
+	mkdir -p $(BUILD_DIR)/kernel/core $(BUILD_DIR)/kernel/memory $(BUILD_DIR)/kernel/sys $(BUILD_DIR)/kernel/security $(BUILD_DIR)/kernel/config $(BUILD_DIR)/kernel/loader $(BUILD_DIR)/kernel/drivers $(BUILD_DIR)/kernel/arch $(BUILD_DIR)/kernel/apps $(BUILD_DIR)/kernel/apps/appdownload $(BUILD_DIR)/kernel/misc $(BUILD_DIR)/kernel/syscalls $(BUILD_DIR)/drivers $(BUILD_DIR)/graphics $(BUILD_DIR)/user $(BUILD_DIR)/fs $(BUILD_DIR)/lib $(BUILD_DIR)/tools $(BUILD_DIR)/include/printf $(BUILD_DIR)/boot
 	mkdir -p $(ISO_DIR)
 
 $(BOOT_BIN32): boot/boot.asm graphics/vesa.asm | $(BUILD_DIR)
@@ -195,11 +136,6 @@ $(OS_IMAGE): $(BOOT_BIN32) $(KERNEL_BIN32) $(TAPETA_BMP) $(TAPETA_JASNA_BMP) | $
 	if [ $$kernel_size -gt $$(( $(KERNEL_MAX_SECTORS) * 512 )) ]; then \
 		echo "Kernel jest za duzy: $$kernel_size bajtow"; exit 1; \
 	fi
-	@for app in $(USER_APPS); do \
-		if [ -f $(BUILD_DIR)/$$app ]; then \
-			mcopy -i $@ $(BUILD_DIR)/$$app ::/$$app; \
-		fi; \
-	done
 	mcopy -i $@ $(TAPETA_BMP) ::/TAPETA.BMP
 	mcopy -i $@ $(TAPETA_JASNA_BMP) ::/TAPETAJ.BMP
 	dd if=$(KERNEL_BIN32) of=$@ bs=512 seek=$(KERNEL_START_LBA) conv=notrunc status=none

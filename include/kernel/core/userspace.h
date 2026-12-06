@@ -5,7 +5,7 @@
 
 void userspace_uruchom(uint32_t wejscie, uint32_t stos);
 
-#define GRANICA_PAMIEC_UZYTKOWNIKA 0x00100000
+#define GRANICA_PAMIEC_UZYTKOWNIKA 0x04000000
 
 #define SYSCALL_TAPETA_ZMIEŃ 0
 #define SYSCALL_TAPETA_POBIERZ 1

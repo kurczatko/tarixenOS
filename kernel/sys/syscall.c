@@ -29,15 +29,66 @@ static struct open_file_desc {
     char name[13];
 } open_files[16];
 
-uint32_t userspace_break = 0x00100000;
-
 static int alloc_fd(void) {
     for (int i = 0; i < 16; i++) if (!open_files[i].used) return i;
     return -1;
 }
 
-static uint32_t __attribute__((unused)) heap_end(void) {
-    return userspace_break;
+static uint32_t align_page(uint32_t value) {
+    return (value + PAGE_SIZE - 1U) & ~(PAGE_SIZE - 1U);
+}
+
+static uint32_t process_set_brk(struct proces *p, uint32_t requested) {
+    if (!p || !p->page_directory || requested < p->heap_start || requested > USER_HEAP_END)
+        return 0xFFFFFFFFU;
+
+    uint32_t old = p->heap_break;
+    uint32_t old_pages = align_page(old);
+    uint32_t new_pages = align_page(requested);
+    if (new_pages > old_pages) {
+        uint32_t addr = old_pages;
+        for (; addr < new_pages; addr += PAGE_SIZE) {
+            uint32_t pde_idx = addr >> 22;
+            uint32_t *pt;
+            if (!(p->page_directory[pde_idx] & PAGE_PRESENT)) {
+                pt = (uint32_t *)paging_alloc_frame();
+                if (!pt) break;
+                for (uint32_t i = 0; i < 1024; i++) pt[i] = 0;
+                p->page_directory[pde_idx] = (uint32_t)pt | PAGE_PRESENT | PAGE_READWRITE | PAGE_USER;
+            } else {
+                pt = (uint32_t *)(p->page_directory[pde_idx] & ~0xFFFU);
+            }
+            uint32_t pte_idx = (addr >> 12) & 0x3FFU;
+            if (pt[pte_idx] & PAGE_PRESENT) continue;
+            uint32_t frame = (uint32_t)paging_alloc_frame();
+            if (!frame) break;
+            pt[pte_idx] = frame | PAGE_PRESENT | PAGE_READWRITE | PAGE_USER;
+        }
+        if (addr < new_pages) {
+            for (uint32_t rollback = old_pages; rollback < addr; rollback += PAGE_SIZE) {
+                uint32_t *pt = (uint32_t *)(p->page_directory[rollback >> 22] & ~0xFFFU);
+                uint32_t idx = (rollback >> 12) & 0x3FFU;
+                if (pt[idx] & PAGE_PRESENT) {
+                    paging_free_frame((void *)(pt[idx] & ~0xFFFU));
+                    pt[idx] = 0;
+                }
+            }
+            return 0xFFFFFFFFU;
+        }
+    } else if (new_pages < old_pages) {
+        for (uint32_t addr = new_pages; addr < old_pages; addr += PAGE_SIZE) {
+            uint32_t pde_idx = addr >> 22;
+            if (!(p->page_directory[pde_idx] & PAGE_PRESENT)) continue;
+            uint32_t *pt = (uint32_t *)(p->page_directory[pde_idx] & ~0xFFFU);
+            uint32_t pte_idx = (addr >> 12) & 0x3FFU;
+            if (pt[pte_idx] & PAGE_PRESENT) {
+                paging_free_frame((void *)(pt[pte_idx] & ~0xFFFU));
+                pt[pte_idx] = 0;
+            }
+        }
+    }
+    p->heap_break = requested;
+    return requested;
 }
 
 #define KOLO_SRODEK_X 250
@@ -323,10 +374,11 @@ uint32_t syscall_handler(void)
             proces_zakoncz(proces_pobierz_pid());
             return 0;
         case SYSCALL_BRK:
-            if (ebx == 0) return userspace_break;
-            if (ebx < USER_MEM_START || ebx > USER_MEM_END) return 0xFFFFFFFF;
-            userspace_break = ebx;
-            return userspace_break;
+            {
+                struct proces *proc = proces_aktualny();
+                if (ebx == 0) return proc ? proc->heap_break : 0xFFFFFFFFU;
+                return process_set_brk(proc, ebx);
+            }
         case SYSCALL_OPEN: {
             if (!wskaznik_uzytkownika_prawidlowy((const void *)ebx)) return 0xFFFFFFFF;
             char sector[512]; uint32_t sector_number = 0;

@@ -8,8 +8,10 @@
 #define PAGE_READWRITE  0x00000002
 #define PAGE_USER       0x00000004
 
-#define USER_MEM_START  0x00100000
-#define USER_MEM_END    0x00400000
+#define USER_MEM_START  0x04000000
+#define USER_MEM_END    0x06000000
+#define USER_HEAP_END   0x05F00000
+#define USER_STACK_TOP  0x05FFF000
 
 void paging_init(void);
 void map_page(uint32_t *table, uint32_t vaddr, uint32_t paddr, uint32_t flags);
