@@ -18,6 +18,7 @@
 #include <kernel/apps/gra.h>
 #include <kernel/apps/duszki.h>
 #include <kernel/apps/malowanie.h>
+#include <kernel/apps/telefon.h>
 #include <kernel/core/zadania.h>
 #include <graphics/terminal.h>
 #include <graphics/ustawienia.h>
@@ -73,7 +74,7 @@ extern uint32_t *obraz;
 #define DOCK_WYS     DOCK_WYSOKOSC_PX
 #define DOCK_DOL     DOCK_MARGINES_DOLNY
 #define DOCK_PROMIEN 16
-#define DOCK_APEK    11
+#define DOCK_APEK    12
 #define DOCK_ROZDZ   16
 #define DOCK_Y       DOCK_SZKLO_Y
 #define DOCK_IKONA_Y (DOCK_Y + 9)
@@ -423,6 +424,17 @@ static void ikona_ustawienia(int x, int y)
     ikona_kolo(x + 16, y + 16, 3, 0x00374151, 0x001F2937);
 }
 
+static void ikona_telefon(int x, int y)
+{
+    ikona_cien(x + 7, y + 1, 18, 30, 4);
+    ikona_rect(x + 7, y + 1, 18, 30, 4, 0x005B8DEB, 0x001E3A8A);
+    ikona_rect(x + 10, y + 5, 12, 21, 2, 0x00F8FAFC, 0x00DDE6F2);
+    ikona_wypelnij(x + 12, y + 8, 8, 2, 0x0086B7F5);
+    ikona_wypelnij(x + 12, y + 13, 8, 1, 0x00B8C6D9);
+    ikona_wypelnij(x + 12, y + 16, 6, 1, 0x00B8C6D9);
+    ikona_kolo(x + 16, y + 28, 1, 0x00FFFFFF, 0x00AFC1DC);
+}
+
 /* ====================================================================
  * DOCK: wszystkie aplikacje, ktore byly w menu start (bez WYLACZ).
  * Po prawej, za separatorem, sa zminimalizowane okna.
@@ -438,12 +450,13 @@ static void (*const ikony_dock[DOCK_APEK])(int, int) = {
     ikona_zadania,
     ikona_duszki,
     ikona_terminal,
-    ikona_ustawienia
+    ikona_ustawienia,
+    ikona_telefon
 };
 
 static const char *const nazwy_dock[DOCK_APEK] = {
     "NOTATNIK", "KONTA", "PLIKI", "WWW", "KALKULATOR",
-    "GRA", "MALOWANIE", "ZADANIA", "DUSZKI", "TERMINAL", "USTAWIENIA"
+    "GRA", "MALOWANIE", "ZADANIA", "DUSZKI", "TERMINAL", "USTAWIENIA", "TELEFON"
 };
 
 static char male_na_duze(char c)
@@ -787,7 +800,7 @@ static int sm_hover = -1;
 
 static const char *const nazwy_menu95[DOCK_APEK] = {
     "Notatnik", "Konta", "Pliki", "Przegladarka", "Kalkulator",
-    "Gra", "Malowanie", "Menedzer zadan", "Duszki", "Terminal", "Ustawienia"
+    "Gra", "Malowanie", "Menedzer zadan", "Duszki", "Terminal", "Ustawienia", "Telefon"
 };
 
 /* stala kolejnosc przyciskow okien na pasku zadan (kolejnosc otwierania) */
@@ -1354,6 +1367,7 @@ static void dock_uruchom(int indeks)
     case 8: duszki(); break;
     case 9: terminal_otworz(); break;
     case 10: ustawienia_otworz(); break;
+    case 11: telefon_otworz(); break;
     }
 }
 

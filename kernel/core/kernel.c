@@ -1,3 +1,11 @@
+/*
+* prawa autorskie (C) gpl v3.0 naleza sie do mnie (radosław sitarski)
+* prosze nie kraść
+* 2026
+* kurczatkojestslodkie@gmail.com
+*/
+
+
 #include <drivers/input/keyboard.h>
 #include <drivers/plyty_glowne/asus_p4p800.h>
 #include <drivers/plyty_glowne/intel_915.h>
@@ -48,6 +56,7 @@
 #include <kernel/apps/notatnik.h>
 #include <kernel/apps/kalkulator.h>
 #include <kernel/apps/malowanie.h>
+#include <kernel/apps/telefon.h>
 #include <kernel/apps/browser.h>
 #include <kernel/memory/gdt.h>
 #include <kernel/memory/idt.h>
@@ -281,7 +290,6 @@ void __attribute__((section(".text.entry"))) kernel_main(void)
     driver_manager_register("intel_hda", init_intel_hda, 0, 0, 4);
     driver_manager_register("alc650", alc650_init, alc650_shutdown, 0, 4);
     driver_manager_register("es1370", es1370_init, es1370_shutdown, es1370_poll, 2);
-    driver_manager_register("gsm", gsm_init, 0, gsm_poll, 2);
     tapeta_wczytaj();
     syscall_install();
     bluetooth_ui_init();
@@ -304,6 +312,8 @@ void __attribute__((section(".text.entry"))) kernel_main(void)
     kprint("t");
 
     driver_manager_init_all();
+    gsm_init();
+    telefon_init();
 
     kprint("y");
     if (!net_ready()) {
@@ -324,6 +334,7 @@ void __attribute__((section(".text.entry"))) kernel_main(void)
         /* browser_anim_tick() NIE jest tu wolane - animacje taktuje
          * wylacznie blok oparty na timerze ponizej (100 Hz = 10 ms/tick). */
         driver_manager_poll_all();
+        gsm_poll();
         mouse_poll();
         usb_poll();
         bluetooth_poll();
