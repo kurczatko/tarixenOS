@@ -287,7 +287,7 @@ static int elf_copy_segment_to_dir(
 int userspace_load_elf_into_dir(uint32_t *page_dir, const char *path, uint32_t *entry_out, uint32_t *stack_out, uint32_t *heap_out) {
     if (!page_dir || !path || !entry_out || !stack_out) return -20;
 
-    int size = read_file(path, 0, 0);
+    int size = fs_get_file_size(path);
     if (size <= 0 || (uint32_t)size < sizeof(struct elf32_ehdr)) return -1;
 
     uint32_t buf_pages = 0;
@@ -432,7 +432,7 @@ int userspace_load_and_run(const char *path) {
 }
 
 int proces_zaladuj_elf(const char *path) {
-    struct proces *p = proces_stworz(0, path, 0);
+    struct proces *p = proces_przygotuj(0, path, 0);
     if (!p) return -1;
 
     uint32_t entry;

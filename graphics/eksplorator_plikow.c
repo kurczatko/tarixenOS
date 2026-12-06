@@ -211,6 +211,19 @@ static void dopisz_liczbe(char *buf, int *poz, int max, int n)
     buf[*poz] = 0;
 }
 
+static void ustaw_status_bledu_elf(int blad)
+{
+    char tekst[32];
+    int poz = 0;
+    dopisz(tekst, &poz, (int)sizeof(tekst), "ELF BLAD ");
+    if (blad < 0) {
+        dopisz(tekst, &poz, (int)sizeof(tekst), "-");
+        blad = -blad;
+    }
+    dopisz_liczbe(tekst, &poz, (int)sizeof(tekst), blad);
+    ustaw_status(tekst);
+}
+
 static int widoczne_wiersze(void)
 {
     int r = (tresc_h - LIST_Y - FOOT_H) / ROW_H;
@@ -476,7 +489,8 @@ static void otworz_element(int idx)
     } else if (ma_rozszerzenie(nazwa, ".TSI")) {
         zainstaluj_pakiet_tsi(nazwa);
     } else if (ma_rozszerzenie(nazwa, ".ELF")) {
-        proces_zaladuj_elf(nazwa);
+        int wynik = proces_zaladuj_elf(nazwa);
+        if (wynik < 0) ustaw_status_bledu_elf(wynik);
     }
 }
 

@@ -130,6 +130,7 @@ extern struct proces process_table[MAX_PROCESSES];
 
 void proces_init(void);
 struct proces *proces_stworz(uint32_t entry_point, const char *name, uint32_t arg);
+struct proces *proces_przygotuj(uint32_t entry_point, const char *name, uint32_t arg);
 void proces_zakoncz(uint32_t pid);
 void proces_tick(void);
 void proces_bootstrap_bind(uint32_t *interrupt_frame);

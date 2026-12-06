@@ -745,6 +745,27 @@ int read_file(const char *name, char *buffer, uint32_t size)
     return (int)done;
 }
 
+int fs_get_file_size(const char *name)
+{
+    if (!name) return -1;
+
+    if (fs_use_cdrom) {
+        struct plyty_wpis entry;
+        if (!plyty_find_file(name, &entry) || entry.katalog ||
+            entry.rozmiar > 0x7FFFFFFFULL)
+            return -1;
+        return (int)entry.rozmiar;
+    }
+
+    if (!FS_READY()) return -1;
+    char sector[SECTOR_SIZE];
+    uint32_t sector_number;
+    struct fat32_entry *entry = find_entry(name, current_dir, sector, &sector_number);
+    if (!entry || (entry->attributes & 0x10) || entry->size > 0x7FFFFFFFU)
+        return -1;
+    return (int)entry->size;
+}
+
 int write_file(const char *name, const char *data, uint32_t size)
 {
     char directory_sector[SECTOR_SIZE];

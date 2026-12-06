@@ -53,6 +53,7 @@ void write_sector(uint32_t sector, const char *buffer);
 
 /* Operacje na plikach i katalogach biezacego katalogu */
 int  create_file(const char *name, uint32_t size);
+int  fs_get_file_size(const char *name);
 int  read_file(const char *name, char *buffer, uint32_t size);
 int  write_file(const char *name, const char *data, uint32_t size);
 int  create_dir(const char *name);

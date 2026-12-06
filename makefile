@@ -9,6 +9,7 @@ OS_IMAGE := $(BUILD_DIR)/tarixenOS.img
 TAPETA_BMP := $(BUILD_DIR)/tapeta.bmp
 TAPETA_JASNA_BMP := $(BUILD_DIR)/tapeta_jasna.bmp
 KERNEL_MAX_SECTORS := 1536
+USER_APPS := $(BUILD_DIR)/TEST.ELF
 FLOPPY_SIZE := 67108864
 FAT32_SECTORS := 125952
 KERNEL_START_LBA := 126000
@@ -39,13 +40,19 @@ KERNEL_SOURCES += $(wildcard lib/kstd/*.cpp)
 KERNEL_OBJECTS32 := $(patsubst %.c,$(BUILD_DIR)/%.o,$(filter %.c,$(KERNEL_SOURCES))) $(patsubst %.cpp,$(BUILD_DIR)/%.o,$(filter %.cpp,$(KERNEL_SOURCES))) $(patsubst %.S,$(BUILD_DIR)/%.o,$(filter %.S,$(KERNEL_SOURCES)))
 KERNEL_OBJECTS64 := $(patsubst %.c,$(BUILD_DIR)/%64.o,$(filter %.c,$(KERNEL_SOURCES))) $(patsubst %.cpp,$(BUILD_DIR)/%64.o,$(filter %.cpp,$(KERNEL_SOURCES))) $(patsubst %.S,$(BUILD_DIR)/%64.o,$(filter %.S,$(KERNEL_SOURCES)))
 
-.PHONY: all image iso clean run
+.PHONY: all image iso clean run user_apps
 
 all: image
 
 image: $(OS_IMAGE)
 
 iso: $(ISO_IMAGE)
+
+user_apps: $(USER_APPS)
+
+$(BUILD_DIR)/TEST.ELF: user/apps/test_syscall.c user/apps/user.ld | $(BUILD_DIR)
+	$(CC32) $(CFLAGS32) -c $< -o $(BUILD_DIR)/test_syscall.o
+	$(LD32) -m elf_i386 -nostdlib -T user/apps/user.ld -o $@ $(BUILD_DIR)/test_syscall.o
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -120,7 +127,7 @@ $(KERNEL_ELF64): $(KERNEL_OBJECTS64) linker64.ld | $(BUILD_DIR)
 $(KERNEL_BIN32): $(KERNEL_ELF32)
 	$(OBJCOPY) -O binary $< $@
 
-$(OS_IMAGE): $(BOOT_BIN32) $(KERNEL_BIN32) $(TAPETA_BMP) $(TAPETA_JASNA_BMP) | $(BUILD_DIR)
+$(OS_IMAGE): $(BOOT_BIN32) $(KERNEL_BIN32) $(TAPETA_BMP) $(TAPETA_JASNA_BMP) $(USER_APPS) | $(BUILD_DIR)
 	dd if=/dev/zero of=$@ bs=$(FLOPPY_SIZE) count=1 status=none
 	dd if=/dev/zero of=$(BUILD_DIR)/fat32.img bs=512 count=$(FAT32_SECTORS) status=none
 	@if command -v mkfs.fat >/dev/null 2>&1; then \
@@ -138,6 +145,7 @@ $(OS_IMAGE): $(BOOT_BIN32) $(KERNEL_BIN32) $(TAPETA_BMP) $(TAPETA_JASNA_BMP) | $
 	fi
 	mcopy -i $@ $(TAPETA_BMP) ::/TAPETA.BMP
 	mcopy -i $@ $(TAPETA_JASNA_BMP) ::/TAPETAJ.BMP
+	mcopy -i $@ $(BUILD_DIR)/TEST.ELF ::/TEST.ELF
 	dd if=$(KERNEL_BIN32) of=$@ bs=512 seek=$(KERNEL_START_LBA) conv=notrunc status=none
 	@if [ -f $(UEFI_BIN) ]; then \
 		echo "UEFI stub gotowy (img BIOS32)"; \

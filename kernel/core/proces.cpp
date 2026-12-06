@@ -1328,7 +1328,7 @@ void proces_init(void) {
     for (uint32_t c = 0; c < ncpus(); c++) sched_init_cpu_idle(c);
 }
 
-struct proces *proces_stworz(uint32_t entry_point, const char *name, uint32_t arg) {
+struct proces *proces_przygotuj(uint32_t entry_point, const char *name, uint32_t arg) {
     if (process_count >= MAX_PROCESSES) return 0;
     struct proces *p = proces_claim_slot();
     if (!p) return 0;
@@ -1342,6 +1342,12 @@ struct proces *proces_stworz(uint32_t entry_point, const char *name, uint32_t ar
 
     proces_ustaw_stos(p, entry_point, arg);
     p->cpu = select_cpu(p);
+    return p;
+}
+
+struct proces *proces_stworz(uint32_t entry_point, const char *name, uint32_t arg) {
+    struct proces *p = proces_przygotuj(entry_point, name, arg);
+    if (!p) return 0;
     sched_enqueue(p);
     return p;
 }
