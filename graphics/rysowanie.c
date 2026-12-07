@@ -132,6 +132,15 @@ static const uint8_t kursor_bitmapa[CURSOR_H][CURSOR_W] = {
 static int kursor_x;
 static int kursor_y;
 
+/* Skala kursora: indeks 0 = 1x, 1 = 2x, 2 = 3x. Ustawiana w ustawienia.c
+ * (zapisywana w KURSOR.CFG) i wczytywana przy starcie. */
+#define KURSOR_LICZBA_SKAL 3
+static int kursor_skala = 0;
+
+static int kursor_mnoznik(void) { return kursor_skala + 1; }
+static int kursor_szer(void) { return CURSOR_W * kursor_mnoznik(); }
+static int kursor_wys(void) { return CURSOR_H * kursor_mnoznik(); }
+
 static void narysuj_kursor_bitmapa(int x, int y);
 
 uint32_t *obraz = (uint32_t *)0x00400000;
@@ -762,18 +771,25 @@ void wypelnij_trojkat_3d(int x1, int y1, int z1, int x2, int y2, int z2, int x3,
     }
 }
 
+/* Rysuje kursor w skali kursor_skala + 1: kazdy piksel bitmapy staje sie
+ * kwadratem m x m, gdzie m = kursor_mnoznik(). */
 static void narysuj_kursor_bitmapa(int x, int y)
 {
+    int m = kursor_mnoznik();
     for (int cy = 0; cy < CURSOR_H; cy++) {
-        int py = y + cy;
-        if (py < 0 || py >= EKRAN_WYSOKOSC) continue;
         for (int cx = 0; cx < CURSOR_W; cx++) {
             uint8_t typ = kursor_bitmapa[cy][cx];
             if (typ == 0) continue;
-            int px = x + cx;
-            if (px < 0 || px >= EKRAN_SZEROKOSC) continue;
             uint32_t kolor = (typ == 1) ? 0x00000000 : 0x00FFFFFF;
-            zapisz_piksel_framebuffera(px, py, kolor);
+            for (int sy = 0; sy < m; sy++) {
+                int py = y + cy * m + sy;
+                if (py < 0 || py >= EKRAN_WYSOKOSC) continue;
+                for (int sx = 0; sx < m; sx++) {
+                    int px = x + cx * m + sx;
+                    if (px < 0 || px >= EKRAN_SZEROKOSC) continue;
+                    zapisz_piksel_framebuffera(px, py, kolor);
+                }
+            }
         }
     }
 }
@@ -1204,18 +1220,42 @@ void kursor_graficzny_przesun(int delta_x, int delta_y)
     kursor_y += delta_y;
     if (kursor_x < 0) kursor_x = 0;
     if (kursor_y < 0) kursor_y = 0;
-    if (kursor_x > EKRAN_SZEROKOSC - CURSOR_W) kursor_x = EKRAN_SZEROKOSC - CURSOR_W;
-    if (kursor_y > EKRAN_WYSOKOSC - CURSOR_H) kursor_y = EKRAN_WYSOKOSC - CURSOR_H;
+    if (kursor_x > EKRAN_SZEROKOSC - kursor_szer()) kursor_x = EKRAN_SZEROKOSC - kursor_szer();
+    if (kursor_y > EKRAN_WYSOKOSC - kursor_wys()) kursor_y = EKRAN_WYSOKOSC - kursor_wys();
 
     if (kursor_x == stary_x && kursor_y == stary_y) return;
 
-    odswiez_fragment_widoku(stary_x, stary_y, CURSOR_W, CURSOR_H);
+    odswiez_fragment_widoku(stary_x, stary_y, kursor_szer(), kursor_wys());
 }
 
 void kursor_graficzny_pozycja(int *x, int *y)
 {
     *x = kursor_x;
     *y = kursor_y;
+}
+
+/* Ustawia skale kursora (0 = 1x, 1 = 2x, 2 = 3x). Zmiana jest natychmiastowa:
+ * caly ekran jest odswiezany, wiec stary, mniejszy kursor znika. */
+void kursor_ustaw_skale(int skala)
+{
+    if (skala < 0) skala = 0;
+    if (skala >= KURSOR_LICZBA_SKAL) skala = KURSOR_LICZBA_SKAL - 1;
+    if (skala == kursor_skala) return;
+
+    kursor_skala = skala;
+
+    /* wiekszy kursor nie moze wyjsc poza ekran */
+    if (kursor_x > EKRAN_SZEROKOSC - kursor_szer()) kursor_x = EKRAN_SZEROKOSC - kursor_szer();
+    if (kursor_y > EKRAN_WYSOKOSC - kursor_wys()) kursor_y = EKRAN_WYSOKOSC - kursor_wys();
+    if (kursor_x < 0) kursor_x = 0;
+    if (kursor_y < 0) kursor_y = 0;
+
+    odswiez_widok();
+}
+
+int kursor_pobierz_skale(void)
+{
+    return kursor_skala;
 }
 
 /* Ekran powitalny: logi ladowania na czarnym tle. */

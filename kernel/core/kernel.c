@@ -135,6 +135,9 @@ extern struct okno pliki;
 extern uint8_t browser_opened;
 extern struct okno browser_window;
 
+/* ustawienia.c: wczytuje zapisany rozmiar kursora (KURSOR.CFG) */
+extern void ustawienia_wczytaj_kursor(void);
+
 void userspace_uruchom(uint32_t eip, uint32_t esp);
 void syscall_install(void);
 
@@ -290,6 +293,7 @@ void __attribute__((section(".text.entry"))) kernel_main(void)
     driver_manager_register("alc650", alc650_init, alc650_shutdown, 0, 4);
     driver_manager_register("es1370", es1370_init, es1370_shutdown, es1370_poll, 2);
     tapeta_wczytaj();
+    ustawienia_wczytaj_kursor();
     syscall_install();
     bluetooth_ui_init();
     kamera_ui_init();

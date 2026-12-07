@@ -10,11 +10,16 @@
 #include <graphics/okno.h>
 #include <graphics/rysowanie.h>
 #include <graphics/czcionka.h>
+#include <fs/system_plikow.h>
 
 /* tryb klasyczny (lata 90) - zmienna i funkcje sa w rysowanie.c */
 extern int tryb_klasyczny;
 extern void tryb_klasyczny_ustaw(int klasyczny);
 extern void rysuj_przycisk_95(int x, int y, int w, int h, const char *tekst, int wcisniety);
+
+/* rozmiar kursora - implementacja w rysowanie.c */
+extern void kursor_ustaw_skale(int skala);
+extern int kursor_pobierz_skale(void);
 
 /*
  * Tryb VBE da sie ustawic tylko w trybie rzeczywistym (vesa.asm), wiec
@@ -27,20 +32,29 @@ extern void rysuj_przycisk_95(int x, int y, int w, int h, const char *tekst, int
 #define CMOS_IDX_CHECK  0x7F
 #define CMOS_MAGIC      0xA5
 
-#define OKNO_USTAW_W 300
-#define OKNO_USTAW_H 420
+#define PLIK_KURSOR_CFG "KURSOR.CFG"
 
-/* uklad zawartosci okna (wspolrzedne wzgledem obszaru zawartosci) */
+#define OKNO_USTAW_W 300
+#define OKNO_USTAW_H 450
+
+/* uklad zawartosci okna (wspolrzedne wzgledem obszaru zawartosci,
+ * obszar ma 412 px wysokosci: 450 - pasek tytulu) */
 #define STYL_Y      20      /* pierwszy wiersz wyboru stylu */
 #define STYL_KROK   22
 #define LICZBA_STYLI 2
-#define ROZ_Y       72      /* naglowek sekcji rozdzielczosci */
-#define LISTA_Y     (ROZ_Y + 40)
+
+#define KURSOR_Y      70    /* naglowek sekcji rozmiaru kursora */
+#define KURSOR_RAD_Y (KURSOR_Y + 18)
+#define KURSOR_KROK_X 80    /* odstep miedzy opcjami w poziomie */
+#define LICZBA_SKAL_KURSORA 3
+
+#define ROZ_Y       116     /* naglowek sekcji rozdzielczosci */
+#define LISTA_Y     (ROZ_Y + 34)
 #define LISTA_KROK  22
 #define LISTA_SZER  260
 #define INFO_Y      (LISTA_Y + 8 * LISTA_KROK + 6)
 #define PRZYCISK_X  0
-#define PRZYCISK_Y  (INFO_Y + 40)
+#define PRZYCISK_Y  (INFO_Y + 34)
 #define PRZYCISK_W  190
 #define PRZYCISK_H  28
 
@@ -69,6 +83,12 @@ static const struct preset presety[LICZBA_PRESETOW] = {
 static const char *const nazwy_stylow[LICZBA_STYLI] = {
     "Nowoczesny (domyslny)",
     "Klasyczny (lata 90)"
+};
+
+static const char *const nazwy_kursora[LICZBA_SKAL_KURSORA] = {
+    "1x",
+    "2x",
+    "3x"
 };
 
 static struct okno okno_ust;
@@ -113,6 +133,45 @@ static void ust_cmos_pisz(uint8_t idx, uint8_t v)
 {
     ust_outb(0x70, idx);
     ust_outb(0x71, v);
+}
+
+/* ---------------- rozmiar kursora ---------------- */
+/* Zapis wyboru w KURSOR.CFG (jeden znak: numer skali + nowa linia). */
+static void ust_kursor_zapisz(int skala)
+{
+    char buf[3];
+    buf[0] = (char)('0' + skala);
+    buf[1] = '\n';
+    buf[2] = 0;
+
+    fs_reset_directory();
+    if (write_file(PLIK_KURSOR_CFG, buf, 2) != 0) {
+        if (create_file(PLIK_KURSOR_CFG, 2) != 0 ||
+            write_file(PLIK_KURSOR_CFG, buf, 2) != 0) {
+            return;
+        }
+    }
+}
+
+/* Ustawia rozmiar kursora i zapisuje wybor. */
+static void ust_kursor_ustaw(int skala)
+{
+    if (skala < 0 || skala >= LICZBA_SKAL_KURSORA) return;
+    if (skala == kursor_pobierz_skale()) return;
+    kursor_ustaw_skale(skala);
+    ust_kursor_zapisz(skala);
+}
+
+/* Wczytuje zapisany rozmiar kursora. Wolane przy starcie systemu
+ * (po tapeta_wczytaj()). Brak pliku oznacza skale 1x. */
+void ustawienia_wczytaj_kursor(void)
+{
+    char buf[4];
+    fs_reset_directory();
+    int n = read_file(PLIK_KURSOR_CFG, buf, 3);
+    if (n <= 0) return;
+    int skala = buf[0] - '0';
+    if (skala >= 0 && skala < LICZBA_SKAL_KURSORA) kursor_ustaw_skale(skala);
 }
 
 /* ---------------- logika ---------------- */
@@ -204,6 +263,19 @@ static void ust_rysuj(int x, int y, int w, int h)
         rysuj_tekst_chicago(x + 24, ry, nazwy_stylow[i], 0x00000000);
     }
 
+    /* ----- rozmiar kursora ----- */
+    int aktualna_skala = kursor_pobierz_skale();
+    rysuj_tekst_chicago(x, y + KURSOR_Y, "ROZMIAR KURSORA", 0x00000000);
+    for (int i = 0; i < LICZBA_SKAL_KURSORA; i++) {
+        int rx = x + i * KURSOR_KROK_X;
+        int ry = y + KURSOR_RAD_Y;
+        int zazn = (i == aktualna_skala);
+        if (zazn)
+            rysuj_prostokat_polprzezroczysty(rx - 2, ry - 3, KURSOR_KROK_X - 8, 20, 0x003B82F6, 50);
+        ust_radio(rx + 8, ry + 5, zazn);
+        rysuj_tekst_chicago(rx + 24, ry, nazwy_kursora[i], 0x00000000);
+    }
+
     /* ----- rozdzielczosc ----- */
     rysuj_tekst_chicago(x, y + ROZ_Y, "ROZDZIELCZOSC EKRANU", 0x00000000);
 
@@ -254,6 +326,18 @@ static void ust_klik(int x, int y)
                 return;
             }
         }
+
+        /* wybor rozmiaru kursora: zmiana od razu, bez restartu */
+        int kry = KURSOR_RAD_Y;
+        if (cy >= kry - 3 && cy < kry - 3 + 20) {
+            int i = cx / KURSOR_KROK_X;
+            if (i >= 0 && i < LICZBA_SKAL_KURSORA) {
+                ust_kursor_ustaw(i);
+                okno_narysuj(&okno_ust);
+            }
+            return;
+        }
+
         for (int i = 0; i < LICZBA_PRESETOW; i++) {
             int ry = LISTA_Y + i * LISTA_KROK;
             if (cy >= ry - 3 && cy < ry - 3 + LISTA_KROK - 2) {
@@ -293,6 +377,7 @@ void ustawienia_otworz(void)
     int x = (EKRAN_SZEROKOSC - OKNO_USTAW_W) / 2;
     int y = (EKRAN_WYSOKOSC - OKNO_USTAW_H) / 2;
     if (x < 0) x = 0;
+    if (y < 0) y = 0;
     okno_stworz(&okno_ust, x, y, OKNO_USTAW_W, OKNO_USTAW_H, "USTAWIENIA", ust_rysuj);
     okno_ustaw_obsluge_klikniecia(&okno_ust, ust_klik);
 }
