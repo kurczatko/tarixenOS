@@ -10,6 +10,7 @@
 #include <graphics/rysowanie.h>
 #include <graphics/pulpit.h>
 #include <graphics/menu_start.h>
+#include <kernel/memory/paging.h>
 
 /* tryb klasyczny (lata 90) - definicja w rysowanie.c */
 extern int tryb_klasyczny;
@@ -36,7 +37,6 @@ void okno_odrysuj_dolny_pas(void);
 #define KOLOR_PASKA 0x00787C82
 #define KOLOR_PASKA_AKTYWNE 0x003B82F6
 #define KOLOR_OKNA  0x00FFFFFF
-#define OKNA_MAKS 8
 #define GENIE_KLATKI 26
 #define GENIE_CZEKAJ 250000
 
@@ -72,7 +72,16 @@ void okno_odrysuj_dolny_pas(void);
 #endif
 
 struct okno *aktywne_okno;
-static struct okno *okna[OKNA_MAKS];
+#define OKNA_NA_BLOK 1020
+
+struct okna_blok {
+    struct okna_blok *nastepny;
+    struct okno *elementy[OKNA_NA_BLOK];
+};
+
+static struct okna_blok *okna_pierwszy;
+static struct okna_blok *okna_ostatni;
+static uint32_t okna_bloki;
 static int liczba_okien;
 static uint8_t przeciaganie;
 static int przesuniecie_x;
@@ -81,6 +90,57 @@ static uint8_t zmienianie_rozmiaru;
 static int kierunek_zmiany;
 static char schowek[512];
 static int schowek_dlugosc;
+
+static struct okno *okno_z_listy(int indeks)
+{
+    if (indeks < 0 || indeks >= liczba_okien) return 0;
+    struct okna_blok *blok = okna_pierwszy;
+    uint32_t numer = (uint32_t)indeks / OKNA_NA_BLOK;
+    while (blok && numer--) blok = blok->nastepny;
+    return blok ? blok->elementy[(uint32_t)indeks % OKNA_NA_BLOK] : 0;
+}
+
+static void okno_do_listy(int indeks, struct okno *okno)
+{
+    if (indeks < 0 || (uint32_t)indeks >= okna_bloki * OKNA_NA_BLOK) return;
+    struct okna_blok *blok = okna_pierwszy;
+    uint32_t numer = (uint32_t)indeks / OKNA_NA_BLOK;
+    while (blok && numer--) blok = blok->nastepny;
+    if (blok) blok->elementy[(uint32_t)indeks % OKNA_NA_BLOK] = okno;
+}
+
+static int okna_zapewnij_miejsce(void)
+{
+    if ((uint32_t)liczba_okien < okna_bloki * OKNA_NA_BLOK) return 1;
+
+    struct okna_blok *blok = (struct okna_blok *)paging_alloc_frame();
+    if (!blok) return 0;
+    blok->nastepny = 0;
+    for (uint32_t i = 0; i < OKNA_NA_BLOK; i++) blok->elementy[i] = 0;
+    if (okna_ostatni) okna_ostatni->nastepny = blok;
+    else okna_pierwszy = blok;
+    okna_ostatni = blok;
+    okna_bloki++;
+    return 1;
+}
+
+static void okna_zmniejsz_pamiec(void)
+{
+    while (okna_bloki && (uint32_t)liczba_okien <= (okna_bloki - 1U) * OKNA_NA_BLOK) {
+        struct okna_blok *poprzedni = 0;
+        struct okna_blok *ostatni = okna_pierwszy;
+        while (ostatni && ostatni->nastepny) {
+            poprzedni = ostatni;
+            ostatni = ostatni->nastepny;
+        }
+        if (!ostatni) break;
+        if (poprzedni) poprzedni->nastepny = 0;
+        else okna_pierwszy = 0;
+        okna_ostatni = poprzedni;
+        paging_free_frame(ostatni);
+        okna_bloki--;
+    }
+}
 
 /* ====================================================================
  * Przycinanie: podczas odswiezania fragmentu ekranu rysujemy (i rozmywamy)
@@ -329,20 +389,22 @@ static void narysuj_okno_bez_odswiezania(struct okno *okno)
     }
 }
 
-static void okno_przenies_na_wierzch(struct okno *okno)
+static int okno_przenies_na_wierzch(struct okno *okno)
 {
     int indeks;
     for (indeks = 0; indeks < liczba_okien; indeks++) {
-        if (okna[indeks] == okno) break;
+        if (okno_z_listy(indeks) == okno) break;
     }
     if (indeks == liczba_okien) {
-        if (liczba_okien == OKNA_MAKS) return;
-        okna[liczba_okien++] = okno;
+        if (!okna_zapewnij_miejsce()) return 0;
+        okno_do_listy(liczba_okien++, okno);
         indeks = liczba_okien - 1;
     }
-    for (; indeks < liczba_okien - 1; indeks++) okna[indeks] = okna[indeks + 1];
-    okna[liczba_okien - 1] = okno;
+    for (; indeks < liczba_okien - 1; indeks++)
+        okno_do_listy(indeks, okno_z_listy(indeks + 1));
+    okno_do_listy(liczba_okien - 1, okno);
     aktywne_okno = okno;
+    return 1;
 }
 
 /* tapeta + okna w prostokacie, BEZ docka */
@@ -352,7 +414,7 @@ static void odrysuj_okna_surowe(int x, int y, int szerokosc, int wysokosc,
     odtworz_fragment_tla_bufor(x, y, szerokosc, wysokosc);
     klip_ustaw(x, y, szerokosc, wysokosc);
     for (int indeks = 0; indeks < liczba_okien; indeks++) {
-        struct okno *okno = okna[indeks];
+        struct okno *okno = okno_z_listy(indeks);
         if (!okno || okno == pomin || !okno->otwarte || okno->zminimalizowane ||
             okno->x >= x + szerokosc ||
             okno->x + okno->szerokosc <= x || okno->y >= y + wysokosc ||
@@ -437,13 +499,15 @@ void okno_odrysuj_wszystkie(void)
 {
     klip_wylacz();
     for (int indeks = 0; indeks < liczba_okien; indeks++) {
-        struct okno *okno = okna[indeks];
+        struct okno *okno = okno_z_listy(indeks);
         if (okno && okno->otwarte)
             odtworz_fragment_tla_bufor(okno->x, okno->y, okno->szerokosc, okno->wysokosc);
     }
-    for (int indeks = 0; indeks < liczba_okien; indeks++)
-        if (okna[indeks] && okna[indeks]->otwarte && !okna[indeks]->zminimalizowane)
-            narysuj_okno_bez_odswiezania(okna[indeks]);
+    for (int indeks = 0; indeks < liczba_okien; indeks++) {
+        struct okno *okno = okno_z_listy(indeks);
+        if (okno && okno->otwarte && !okno->zminimalizowane)
+            narysuj_okno_bez_odswiezania(okno);
+    }
     pasek_zadan_rysuj_ikony_minimalizowanych();
     narysuj_pasek_zadan();      /* gorny pasek + dock (dock rozmywa scene pod soba) */
     odswiez_widok();
@@ -492,7 +556,10 @@ void okno_stworz(struct okno *okno, int x, int y, int szerokosc, int wysokosc,
     okno->tekst_bufor = 0;
     okno->tekst_dlugosc = 0;
     okno->tekst_maks = 0;
-    okno_przenies_na_wierzch(okno);
+    if (!okno_przenies_na_wierzch(okno)) {
+        okno->otwarte = 0;
+        return;
+    }
     pulp_zglosz_zmiane();
     okno_odrysuj_wszystkie();
 }
@@ -525,7 +592,10 @@ void okno_stworz_pelnoekranowy(struct okno *okno, const char *tytul, okno_rysuj_
     okno->tekst_bufor = 0;
     okno->tekst_dlugosc = 0;
     okno->tekst_maks = 0;
-    okno_przenies_na_wierzch(okno);
+    if (!okno_przenies_na_wierzch(okno)) {
+        okno->otwarte = 0;
+        return;
+    }
     pulp_zglosz_zmiane();
     okno_odrysuj_wszystkie();
 }
@@ -562,10 +632,11 @@ void okno_zamknij(struct okno *okno)
     okno->otwarte = 0;
     pulp_zglosz_zmiane();
     for (int indeks = 0; indeks < liczba_okien; indeks++) {
-        if (okna[indeks] == okno) {
+        if (okno_z_listy(indeks) == okno) {
             for (int pozostale = indeks; pozostale < liczba_okien - 1; pozostale++)
-                okna[pozostale] = okna[pozostale + 1];
-            okna[--liczba_okien] = 0;
+                okno_do_listy(pozostale, okno_z_listy(pozostale + 1));
+            okno_do_listy(--liczba_okien, 0);
+            okna_zmniejsz_pamiec();
             break;
         }
     }
@@ -573,8 +644,9 @@ void okno_zamknij(struct okno *okno)
     if (aktywne_okno == okno) {
         aktywne_okno = 0;
         for (int i = liczba_okien - 1; i >= 0; i--) {
-            if (okna[i] && okna[i]->otwarte && !okna[i]->zminimalizowane && okna[i] != okno) {
-                aktywne_okno = okna[i];
+            struct okno *kandydat = okno_z_listy(i);
+            if (kandydat && kandydat->otwarte && !kandydat->zminimalizowane && kandydat != okno) {
+                aktywne_okno = kandydat;
                 break;
             }
         }
@@ -588,7 +660,7 @@ int okno_obsluz_klikniecie(int x, int y)
     /* dock / pasek zadan jest ponad oknami: klik w niego nie trafia w okno pod nim */
     if (menu_start_czy_w_docku(x, y)) return 0;
     for (int indeks = liczba_okien - 1; indeks >= 0; indeks--) {
-        struct okno *kandydat = okna[indeks];
+        struct okno *kandydat = okno_z_listy(indeks);
         if (kandydat && kandydat->otwarte && !kandydat->zminimalizowane && x >= kandydat->x &&
             x < kandydat->x + kandydat->szerokosc && y >= kandydat->y &&
             y < kandydat->y + kandydat->wysokosc) {
@@ -1032,7 +1104,7 @@ static void okno_genie_animuj(struct okno *okno, int odwrotnie)
     /* ile okien lezy pod animowanym oknem (kazde trzeba przerysowac w kazdej klatce) */
     int warstwy = 0;
     for (int i = 0; i < liczba_okien; i++) {
-        struct okno *inne = okna[i];
+        struct okno *inne = okno_z_listy(i);
         if (!inne || inne == okno || !inne->otwarte || inne->zminimalizowane) continue;
         if (inne->x >= g.sx + g.sw || inne->x + inne->szerokosc <= g.sx ||
             inne->y >= g.sy + g.sh || inne->y + inne->wysokosc <= g.sy) continue;
@@ -1074,8 +1146,9 @@ void okno_zminimalizuj(struct okno *okno)
     if (aktywne_okno == okno) {
         aktywne_okno = 0;
         for (int i = liczba_okien - 1; i >= 0; i--) {
-            if (okna[i] && okna[i]->otwarte && !okna[i]->zminimalizowane && okna[i] != okno) {
-                aktywne_okno = okna[i];
+            struct okno *kandydat = okno_z_listy(i);
+            if (kandydat && kandydat->otwarte && !kandydat->zminimalizowane && kandydat != okno) {
+                aktywne_okno = kandydat;
                 break;
             }
         }
@@ -1139,7 +1212,7 @@ void okno_przywroc_rozmiar(struct okno *okno)
 void okno_dopasuj_do_trybu(void)
 {
     for (int i = 0; i < liczba_okien; i++) {
-        struct okno *o = okna[i];
+        struct okno *o = okno_z_listy(i);
         if (!o || !o->otwarte) continue;
         if (o->zmaksymalizowane || o->pelnoekranowy) {
             o->x = 0;
@@ -1293,6 +1366,6 @@ int okno_liczba_okien(void)
 
 struct okno *okno_pobierz_okno(int indeks)
 {
-    if (indeks >= 0 && indeks < liczba_okien) return okna[indeks];
+    if (indeks >= 0 && indeks < liczba_okien) return okno_z_listy(indeks);
     return 0;
 }
