@@ -20,6 +20,9 @@
 #define ATA_ALT     0x3F6
 #define ATA_MAX_CHUNK 128
 
+#define BCACHE_SLOTS 32
+#define ZERO_CHUNK   8
+
 struct fat32_bpb {
     uint8_t jump[3];
     char oem[8];
@@ -177,10 +180,10 @@ static void ata_flush(void)
 }
 
 /* ------------------------------------------------------------------ */
-/*  Warstwa urzadzen                                                  */
+/*  Warstwa urzadzen (surowa)                                         */
 /* ------------------------------------------------------------------ */
 
-static int dev_read(uint32_t lba, uint32_t count, void *buf)
+static int dev_read_raw(uint32_t lba, uint32_t count, void *buf)
 {
     uint8_t *p = (uint8_t *)buf;
     if (fs_use_cdrom) {
@@ -201,7 +204,7 @@ static int dev_read(uint32_t lba, uint32_t count, void *buf)
     return ata_read(lba, count, buf);
 }
 
-static int dev_write(uint32_t lba, uint32_t count, const void *buf)
+static int dev_write_raw(uint32_t lba, uint32_t count, const void *buf)
 {
     const uint8_t *p = (const uint8_t *)buf;
     if (fs_use_cdrom) return -1;
@@ -213,6 +216,68 @@ static int dev_write(uint32_t lba, uint32_t count, const void *buf)
         return (usb_storage_write_sectors(lba + fs_usb_lba_offset, count, buf) == count) ? 0 : -1;
     }
     return ata_write(lba, count, buf);
+}
+
+/* ------------------------------------------------------------------ */
+/*  Cache sektorow (write-through, mapowanie bezposrednie)            */
+/*  Klucz to LBA wzgledne (przed offsetem partycji USB), wiec cache   */
+/*  trzeba uniewaznic przy kazdej zmianie urzadzenia/offsetu.         */
+/* ------------------------------------------------------------------ */
+
+static struct {
+    uint32_t lba;
+    uint8_t  valid;
+    char     data[SECTOR_SIZE];
+} bcache[BCACHE_SLOTS];
+
+static void bcache_invalidate_all(void)
+{
+    for (uint32_t i = 0; i < BCACHE_SLOTS; i++) bcache[i].valid = 0;
+}
+
+static void bcache_drop(uint32_t lba, uint32_t count)
+{
+    if (count >= BCACHE_SLOTS) {
+        bcache_invalidate_all();
+        return;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t s = (lba + i) % BCACHE_SLOTS;
+        if (bcache[s].valid && bcache[s].lba == lba + i) bcache[s].valid = 0;
+    }
+}
+
+static int dev_read(uint32_t lba, uint32_t count, void *buf)
+{
+    if (count != 1) return dev_read_raw(lba, count, buf);   /* duze odczyty omijaja cache */
+
+    uint32_t s = lba % BCACHE_SLOTS;
+    uint8_t *p = (uint8_t *)buf;
+    if (bcache[s].valid && bcache[s].lba == lba) {
+        for (uint32_t i = 0; i < SECTOR_SIZE; i++) p[i] = bcache[s].data[i];
+        return 0;
+    }
+    if (dev_read_raw(lba, 1, buf)) return -1;
+    for (uint32_t i = 0; i < SECTOR_SIZE; i++) bcache[s].data[i] = p[i];
+    bcache[s].lba = lba;
+    bcache[s].valid = 1;
+    return 0;
+}
+
+static int dev_write(uint32_t lba, uint32_t count, const void *buf)
+{
+    int r = dev_write_raw(lba, count, buf);
+    if (r != 0 || count != 1) {
+        bcache_drop(lba, count);
+        return r;
+    }
+
+    const uint8_t *p = (const uint8_t *)buf;
+    uint32_t s = lba % BCACHE_SLOTS;
+    for (uint32_t i = 0; i < SECTOR_SIZE; i++) bcache[s].data[i] = p[i];
+    bcache[s].lba = lba;
+    bcache[s].valid = 1;
+    return 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -240,7 +305,7 @@ static void fat_cache_invalidate(void)
 void fs_sync(void)
 {
     fat_flush_cache();
-    if (ata_dirty && !fs_use_floppy && !fs_use_cdrom) ata_flush();
+    if (ata_dirty && !fs_use_floppy && !fs_use_cdrom && !fs_use_usb) ata_flush();
 }
 
 static void fat_load(uint32_t lba)
@@ -289,11 +354,17 @@ static uint32_t cluster_sector(uint32_t cluster)
 /*  Przydzial klastrow                                                */
 /* ------------------------------------------------------------------ */
 
+/* Zeruje klaster hurtem (do ZERO_CHUNK sektorow na jedno zapytanie). */
 static void zero_cluster(uint32_t cluster)
 {
-    static const char zero[SECTOR_SIZE] = {0};
-    uint32_t lba = cluster_sector(cluster);
-    for (uint32_t i = 0; i < bpb.sectors_per_cluster; i++) dev_write(lba + i, 1, zero);
+    static const char zero[ZERO_CHUNK * SECTOR_SIZE] = {0};
+    uint32_t lba = cluster_sector(cluster), left = bpb.sectors_per_cluster;
+    while (left) {
+        uint32_t n = left > ZERO_CHUNK ? ZERO_CHUNK : left;
+        dev_write(lba, n, zero);
+        lba += n;
+        left -= n;
+    }
 }
 
 static uint32_t alloc_cluster_raw(void)
@@ -556,6 +627,7 @@ static int mount_fs(void)
     struct fat32_bpb tmp;
 
     fat_cache_invalidate();
+    bcache_invalidate_all();
     total_clusters = 0;
     fs_usb_lba_offset = 0;
     if (dev_read(0, 1, boot)) return 0;
@@ -571,6 +643,7 @@ static int mount_fs(void)
                                      ((uint32_t)pe[10] << 16) | ((uint32_t)pe[11] << 24);
                 if (pe[4] != 0 && lba_start != 0) {
                     fs_usb_lba_offset = lba_start;
+                    bcache_invalidate_all();   /* zmienil sie offset - stare wpisy sa nieaktualne */
                     if (dev_read(0, 1, boot) == 0) {
                         for (uint32_t i = 0; i < sizeof(tmp); i++) ((char *)&tmp)[i] = boot[i];
                     }
@@ -624,6 +697,7 @@ void fs_set_device_cdrom(int use_cdrom)
     fs_sync();
     fs_use_cdrom = (uint8_t)(use_cdrom ? 1 : 0);
     fat_cache_lba = INVALID_LBA;
+    bcache_invalidate_all();
     directory_depth = 0;
     current_dir = use_cdrom ? 0 : bpb.root_cluster;
 }
@@ -664,7 +738,7 @@ void write_sector(uint32_t sector, const char *buffer)
     if (fs_use_cdrom) return;
     fat_cache_invalidate();
     dev_write(sector, 1, buffer);
-    if (!fs_use_floppy) ata_flush();
+    if (!fs_use_floppy && !fs_use_usb) ata_flush();
 }
 
 /* ------------------------------------------------------------------ */
@@ -741,6 +815,55 @@ int read_file(const char *name, char *buffer, uint32_t size)
         }
         done += bytes;
         cluster = fat_entry(last);
+    }
+    return (int)done;
+}
+
+/* Czyta zakres pliku bez buforowania calej zawartosci w RAM.
+ * Pelne sektory w obrebie klastra czytane sa hurtem. */
+int fs_read_file_at(const char *name, uint32_t offset, char *buffer, uint32_t size)
+{
+    char sector[SECTOR_SIZE];
+    uint32_t sector_number, cluster, file_size, cluster_bytes;
+    struct fat32_entry *entry;
+    if (!name || !buffer || fs_use_cdrom || !FS_READY()) return -1;
+    entry = find_entry(name, current_dir, sector, &sector_number);
+    if (!entry || (entry->attributes & 0x10)) return -1;
+    file_size = entry->size;
+    if (offset >= file_size || size == 0) return 0;
+    if (size > file_size - offset) size = file_size - offset;
+    cluster = entry_cluster(entry);
+    cluster_bytes = (uint32_t)bpb.sectors_per_cluster * SECTOR_SIZE;
+    while (offset >= cluster_bytes && is_valid_cluster(cluster)) {
+        offset -= cluster_bytes;
+        cluster = fat_entry(cluster);
+    }
+    uint32_t done = 0;
+    while (done < size && is_valid_cluster(cluster)) {
+        uint32_t sec_idx = offset / SECTOR_SIZE;
+        uint32_t in_sec  = offset % SECTOR_SIZE;
+        uint32_t lba     = cluster_sector(cluster) + sec_idx;
+        uint32_t left    = size - done;
+
+        if (in_sec == 0 && left >= SECTOR_SIZE) {
+            uint32_t full = left / SECTOR_SIZE;
+            uint32_t room = bpb.sectors_per_cluster - sec_idx;
+            if (full > room) full = room;
+            if (dev_read(lba, full, buffer + done)) break;
+            done   += full * SECTOR_SIZE;
+            offset += full * SECTOR_SIZE;
+        } else {
+            uint32_t take = SECTOR_SIZE - in_sec;
+            if (take > left) take = left;
+            if (dev_read(lba, 1, sector)) break;
+            for (uint32_t i = 0; i < take; i++) buffer[done + i] = sector[in_sec + i];
+            done   += take;
+            offset += take;
+        }
+        if (offset >= cluster_bytes) {
+            offset = 0;
+            cluster = fat_entry(cluster);
+        }
     }
     return (int)done;
 }
@@ -1101,12 +1224,13 @@ int fs_wolna_nazwa_numerowana(const char *ext, char out[13])
     return -1;
 }
 
-/* Tworzy plik name z danymi (create_file + write_file).
+/* Tworzy plik name z danymi. Tworzy pusty wpis, a write_file sam rozszerza
+ * lancuch klastrow i zapisuje dane tylko raz (bez wstepnego zerowania).
  * Przy bledzie zapisu usuwa niedokonczony plik. Zwraca 0 przy sukcesie. */
 int fs_zapisz_nowy_plik(const char *name, const char *data, uint32_t size)
 {
-    if (create_file(name, size) != 0) return -1;
-    if (write_file(name, data, size) != 0) {
+    if (create_file(name, 0) != 0) return -1;
+    if (size && write_file(name, data, size) != 0) {
         delete_file(name);
         return -1;
     }

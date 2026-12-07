@@ -15,6 +15,7 @@
 #include <drivers/input/keyboard.h>
 #include <tools/cc_os.h>
 #include <drivers/storage/floppy.h>
+#include <drivers/audio/mp3_dec.h>
 #include <drivers/storage/plyty.h>
 #include <drivers/usb/storage/storage.h>
 #include <kernel/core/proces.h>
@@ -83,7 +84,7 @@ static int tresc_w = 300;           /* rozmiar zawartosci z ostatniego rysowania
 static int tresc_h = 300;
 
 enum typ_pliku {
-    TYP_INNY = 0, TYP_TXT, TYP_C, TYP_OBRAZ, TYP_TSI, TYP_ELF
+    TYP_INNY = 0, TYP_TXT, TYP_C, TYP_OBRAZ, TYP_TSI, TYP_ELF, TYP_AUDIO
 };
 
 struct przycisk {
@@ -146,6 +147,7 @@ static enum typ_pliku rozpoznaj_typ(const char *nazwa)
     if (jest_obrazem(nazwa)) return TYP_OBRAZ;
     if (ma_rozszerzenie(nazwa, ".TSI")) return TYP_TSI;
     if (ma_rozszerzenie(nazwa, ".ELF")) return TYP_ELF;
+    if (ma_rozszerzenie(nazwa, ".MP3")) return TYP_AUDIO;
     return TYP_INNY;
 }
 
@@ -157,6 +159,7 @@ static const char *etykieta_typu(enum typ_pliku t)
     case TYP_OBRAZ: return "OBRAZ";
     case TYP_TSI:   return "PACZKA";
     case TYP_ELF:   return "PROGRAM";
+    case TYP_AUDIO: return "MP3 AUDIO";
     default:        return "PLIK";
     }
 }
@@ -169,6 +172,7 @@ static unsigned int kolor_typu(enum typ_pliku t)
     case TYP_OBRAZ: return 0x009333EA;
     case TYP_TSI:   return 0x00F97316;
     case TYP_ELF:   return 0x00475569;
+    case TYP_AUDIO: return 0x000EA5E9;
     default:        return 0x0094A3B8;
     }
 }
@@ -491,6 +495,12 @@ static void otworz_element(int idx)
     } else if (ma_rozszerzenie(nazwa, ".ELF")) {
         int wynik = proces_zaladuj_elf(nazwa);
         if (wynik < 0) ustaw_status_bledu_elf(wynik);
+    } else if (ma_rozszerzenie(nazwa, ".MP3")) {
+        int wynik = mp3_play_file(nazwa);
+        if (wynik == MP3_OK) ustaw_status("MP3: odtworzono");
+        else if (wynik == MP3_E_UNSUPPORTED) ustaw_status("MP3: NIEOBSLUGIWANE DANE AUDIO");
+        else if (wynik == MP3_E_AUDIO_DEVICE) ustaw_status("MP3: BRAK INTEL HDA");
+        else ustaw_status("MP3: BLAD STRUMIENIA");
     }
 }
 

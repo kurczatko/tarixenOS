@@ -1,11 +1,12 @@
 #ifndef INTEL_HDA_H
 #define INTEL_HDA_H
 
-#include <stdint.h>
+#include <include/printf/types.h>
 
-void init_intel_hda(void);
-void intel_hda_beep(void);
-void init_intel_hda(void);
+int init_intel_hda(void);
+int intel_hda_pcm_start(void);
+int intel_hda_pcm_write(const int16_t *stereo, uint32_t frames);
+void intel_hda_pcm_stop(void);
 void intel_hda_set_volume(uint8_t percent);
 uint8_t intel_hda_get_volume(void);
 void intel_hda_volume_up(uint8_t step);

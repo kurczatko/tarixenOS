@@ -120,7 +120,6 @@ bool quickcam_driver_init(void);
 uint8_t quickcam_driver_detected(void);
 void quickcam_driver_shutdown(void);
 uint8_t quickcam_driver_poll(void);
-
 extern struct okno *aktywne_okno;
 extern uint32_t __bss_start;
 extern uint32_t __bss_end;

@@ -105,6 +105,7 @@ static void hda_delay_ms(uint32_t ms) {
 
 /* ton testowy: 4800 ramek (100 ms), okres 100 ramek -> 480 Hz, całkowita liczba okresów */
 #define HDA_TONE_FRAMES  4800u
+#define HDA_RING_PERIOD_FRAMES 1200u
 #define HDA_TONE_PERIOD  100u
 #define HDA_TONE_AMP     12000u
 
@@ -161,7 +162,9 @@ static uint8_t hda_volume = 50;           /* 0..100 */
 static uint8_t hda_muted = 0;
 
 static uint32_t hda_tone[HDA_TONE_FRAMES] __attribute__((aligned(128)));
-static struct hda_bdl_entry hda_bdl[1] __attribute__((aligned(128)));
+static struct hda_bdl_entry hda_bdl[4] __attribute__((aligned(128)));
+static uint32_t hda_pcm_write_frame;
+static uint8_t hda_pcm_active;
 
 /* ===================== dostęp do MMIO ===================== */
 
@@ -459,15 +462,17 @@ static void hda_stream_init(void) {
     for (t = 0; t < 1000 && (sd_read32(HDA_SD_CTL) & HDA_SD_CTL_SRST); t++)
         hda_delay_ms(1);
 
-    hda_bdl[0].address_low = (uint32_t)(uintptr_t)hda_tone;
-    hda_bdl[0].address_high = 0;
-    hda_bdl[0].length = sizeof(hda_tone);
-    hda_bdl[0].ioc = 1;
+    for (uint32_t i = 0; i < 4; i++) {
+        hda_bdl[i].address_low = (uint32_t)(uintptr_t)(hda_tone + i * HDA_RING_PERIOD_FRAMES);
+        hda_bdl[i].address_high = 0;
+        hda_bdl[i].length = HDA_RING_PERIOD_FRAMES * sizeof(uint32_t);
+        hda_bdl[i].ioc = 1;
+    }
 
     sd_write32(HDA_SD_BDPL, (uint32_t)(uintptr_t)hda_bdl);
     sd_write32(HDA_SD_BDPU, 0);
     sd_write32(HDA_SD_CBL, sizeof(hda_tone));
-    sd_write16(HDA_SD_LVI, 0);                  /* jeden wpis BDL, bufor zapętla się */
+    sd_write16(HDA_SD_LVI, 3);                  /* cztery okresy w cyklicznym BDL */
     sd_write16(HDA_SD_FMT, HDA_FMT_VALUE);
 
     /* tag strumienia w bitach 23:20 CTL */
@@ -557,24 +562,24 @@ static void hda_apply_volume(void) {
 
 /* ===================== API publiczne ===================== */
 
-void init_intel_hda(void) {
+int init_intel_hda(void) {
     kprint("intel hda sie wlaczylo");
 
     if (!hda_find_controller()) {
         kprint("intel hda: nie znaleziono kontrolera");
-        return;
+        return 0;
     }
     if (!hda_reset()) {
         kprint("intel hda: blad resetu kontrolera");
-        return;
+        return 0;
     }
     if (!hda_detect_codec()) {
         kprint("intel hda: nie wykryto kodeka");
-        return;
+        return 0;
     }
     if (!hda_enumerate()) {
         kprint("intel hda: nie znaleziono wyjscia audio");
-        return;
+        return 0;
     }
 
     hda_build_tone(HDA_TONE_AMP);
@@ -588,6 +593,7 @@ void init_intel_hda(void) {
     } else {
         kprint("intel hda: gotowe (glosnosc programowa)");
     }
+    return 1;
 }
 
 /* Ustawia głośność 0..100 (wartości powyżej 100 są przycinane). */
@@ -629,4 +635,54 @@ void intel_hda_play_tone(uint32_t ms) {
 
 void intel_hda_beep(void) {
     intel_hda_play_tone(200);
+}
+
+/* Odtwarzanie PCM 48 kHz, stereo, signed 16-bit przez cykliczny strumien HDA. */
+int intel_hda_pcm_start(void)
+{
+    if (!hda_ready || hda_pcm_active) return -1;
+    for (uint32_t i = 0; i < HDA_TONE_FRAMES; i++) hda_tone[i] = 0;
+    hda_pcm_write_frame = 0;
+    hda_pcm_active = 1;
+    hda_stream_run(1);
+    return 0;
+}
+
+int intel_hda_pcm_write(const int16_t *stereo, uint32_t frames)
+{
+    if (!hda_ready || !hda_pcm_active || !stereo || !frames ||
+        frames > HDA_RING_PERIOD_FRAMES) return -1;
+    uint32_t slot = (hda_pcm_write_frame / HDA_RING_PERIOD_FRAMES) & 3u;
+    uint32_t safe_pos = ((slot + 1u) & 3u) * HDA_RING_PERIOD_FRAMES * 4u;
+    uint32_t timeout = 10000000u;
+    for (;;) {
+        uint32_t pos = sd_read32(HDA_SD_LPIB) % sizeof(hda_tone);
+        if (slot == 3u ? pos < HDA_RING_PERIOD_FRAMES * 4u : pos >= safe_pos) break;
+        if (!--timeout) return -1;
+    }
+    uint32_t base = slot * HDA_RING_PERIOD_FRAMES;
+    for (uint32_t i = 0; i < frames; i++) {
+        uint16_t left = (uint16_t)stereo[i * 2u];
+        uint16_t right = (uint16_t)stereo[i * 2u + 1u];
+        hda_tone[base + i] = (uint32_t)left | ((uint32_t)right << 16);
+    }
+    for (uint32_t i = frames; i < HDA_RING_PERIOD_FRAMES; i++) hda_tone[base + i] = 0;
+    __asm__ volatile("" ::: "memory");
+    hda_pcm_write_frame += HDA_RING_PERIOD_FRAMES;
+    return (int)frames;
+}
+
+void intel_hda_pcm_stop(void)
+{
+    if (!hda_pcm_active) return;
+    /* Ostatni zapis trafia do juz zwolnionego okresu; zaczekaj na jego odtworzenie. */
+    uint32_t previous = sd_read32(HDA_SD_LPIB) % sizeof(hda_tone);
+    uint32_t timeout = 20000000u;
+    while (timeout--) {
+        uint32_t current = sd_read32(HDA_SD_LPIB) % sizeof(hda_tone);
+        if (current < previous) break; /* pelny obieg bufora po ostatnim zapisie */
+        previous = current;
+    }
+    hda_stream_run(0);
+    hda_pcm_active = 0;
 }
