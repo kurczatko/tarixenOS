@@ -290,7 +290,9 @@ static void pixa3848_handle_input(uint8_t count)
             pixa3848_left_pressed = 1;
             int x, y;
             kursor_graficzny_pozycja(&x, &y);
-            if (!okno_obsluz_klikniecie(x, y)) {
+            if (menu_start_menu_otwarte()) {
+                menu_start_mouse_click();
+            } else if (!okno_obsluz_klikniecie(x, y)) {
                 if (!pulp_mouse_press(x, y)) {
                     if (y >= EKRAN_WYSOKOSC - PASEK_ZADAN_WYSOKOSC) {
                         menu_start_mouse_click();

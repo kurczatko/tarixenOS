@@ -11,6 +11,7 @@
 #include <graphics/okno.h>
 #include <drivers/input/mouse.h>
 #include <kernel/sys/shutdown.h>
+#include <kernel/sys/zasilanie.h>
 #include <kernel/apps/notatnik.h>
 #include <graphics/eksplorator_plikow.h>
 #include <kernel/apps/browser.h>
@@ -58,10 +59,15 @@ extern uint32_t *obraz;
 
 #define MENU_X 4
 #define MENU_Y (PASEK_GORNY_WYSOKOSC + 2)
-#define MENU_SZEROKOSC 170
-#define MENU_MARGINES 6
-#define POZYCJA_WYSOKOSC 38
-#define MENU_WYSOKOSC (2 * MENU_MARGINES + POZYCJA_WYSOKOSC)   /* jedna pozycja: WYLACZ */
+#define MENU_SZEROKOSC 200
+#define MENU_MARGINES 4
+#define POZYCJA_WYSOKOSC 34
+#define POZYCJA_ODSTEP 4
+/* dwie pozycje: WYLACZ i URUCHOM PONOWNIE. Wysokosc musi miescic sie w
+ * SZKLO_MAX_H (80 px z rysowanie.c), inaczej rysuj_szklo ja obetnie. */
+#define MENU_LICZBA_POZYCJI 2
+#define MENU_WYSOKOSC (2 * MENU_MARGINES + MENU_LICZBA_POZYCJI * POZYCJA_WYSOKOSC + \
+                       (MENU_LICZBA_POZYCJI - 1) * POZYCJA_ODSTEP)
 
 #define KOLOR_TLO_MENU     0x001E293B
 #define KOLOR_ELEMENT_MENU 0x00334155
@@ -274,6 +280,27 @@ static void ikona_wylacz(int x, int y)
         }
     }
     ikona_rect(x + 14, y + 7, 4, 11, 2, 0x00FFFFFF, 0x00FFD6D6);
+}
+
+/* ikona "uruchom ponownie": zielona tarcza z pierscieniem i grotem strzalki */
+static void ikona_restart(int x, int y)
+{
+    int cx = x + 16;
+    int cy = y + 16;
+    ikona_cien(x + 1, y + 1, 30, 30, 7);
+    ikona_rect(x + 1, y + 1, 30, 30, 7, 0x0067E0A0, 0x001F8A5A);
+    for (int dy = -9; dy <= 9; dy++) {
+        for (int dx = -9; dx <= 9; dx++) {
+            int d2 = dx * dx + dy * dy;
+            /* przerwa w pierscieniu w prawej gornej cwiartce */
+            if (d2 <= 81 && d2 >= 49 && !(dx > 1 && dy < -1))
+                rysuj_piksel(cx + dx, cy + dy, kolor_mieszaj(0x00FFFFFF, 0x00D8FFE8, dy + 9, 18));
+        }
+    }
+    /* grot strzalki na koncu przerwy */
+    ikona_wypelnij(cx + 5, cy - 11, 3, 3, 0x00FFFFFF);
+    ikona_wypelnij(cx + 7, cy - 9, 3, 3, 0x00FFFFFF);
+    ikona_wypelnij(cx + 3, cy - 7, 3, 3, 0x00FFFFFF);
 }
 
 static void ikona_pliki(int x, int y)
@@ -790,8 +817,9 @@ static void dock_uruchom(int indeks);
 #define SM_ITEM_H    24
 #define SM_BOK       24
 #define SM_SEP       8
-#define SM_ILE       (DOCK_APEK + 1)           /* aplikacje + "Zamknij system" */
-#define SM_H         (6 + DOCK_APEK * SM_ITEM_H + SM_SEP + SM_ITEM_H)
+/* aplikacje + "Zamknij system" + "Uruchom ponownie" */
+#define SM_ILE       (DOCK_APEK + 2)
+#define SM_H         (6 + DOCK_APEK * SM_ITEM_H + SM_SEP + 2 * SM_ITEM_H)
 #define SM_Y         (DOCK_Y - SM_H)
 #define SM_IKONA_S   640                        /* skala ikony w menu: 32 px * 0.625 = 20 px */
 
@@ -950,6 +978,24 @@ static int sm_w_menu(int x, int y)
     return x >= SM_X && x < SM_X + SM_W && y >= SM_Y && y < SM_Y + SM_H;
 }
 
+/* ikona zasilania dla pozycji "Zamknij system" (klasyczne menu) */
+static void sm_ikona_zamknij(int x0, int iy)
+{
+    wypelnij_okrag(x0 + 14, iy + 12, 8, 0x00C00000);
+    wypelnij_okrag(x0 + 14, iy + 12, 5, 0x00FFFFFF);
+    rysuj_prostokat(x0 + 13, iy + 5, 2, 8, 0x00FFFFFF);
+    rysuj_prostokat(x0 + 13, iy + 5, 2, 7, 0x00C00000);
+}
+
+/* ikona restartu dla pozycji "Uruchom ponownie" (klasyczne menu) */
+static void sm_ikona_restart(int x0, int iy)
+{
+    wypelnij_okrag(x0 + 14, iy + 12, 8, 0x00008000);
+    wypelnij_okrag(x0 + 14, iy + 12, 5, 0x00FFFFFF);
+    rysuj_prostokat(x0 + 18, iy + 7, 3, 3, 0x00008000);
+    rysuj_prostokat(x0 + 16, iy + 9, 3, 3, 0x00008000);
+}
+
 static void sm_rysuj(void)
 {
     int x = SM_X;
@@ -976,18 +1022,20 @@ static void sm_rysuj(void)
     for (int i = 0; i < SM_ILE; i++) {
         int iy = sm_item_y(i);
         int hov = (i == sm_hover);
-        const char *nazwa = i < DOCK_APEK ? nazwy_menu95[i] : "Zamknij system...";
+        const char *nazwa;
+        if (i < DOCK_APEK)        nazwa = nazwy_menu95[i];
+        else if (i == DOCK_APEK)  nazwa = "Zamknij system...";
+        else                      nazwa = "Uruchom ponownie";
         rysuj_prostokat(x0, iy, wi, SM_ITEM_H, hov ? K95_GRANAT : K95_TLO);
         if (i < DOCK_APEK) {
             if (dock_cache_ok) dock_blit(i, x0 + 4, iy + 2, SM_IKONA_S);
+        } else if (i == DOCK_APEK) {
+            sm_ikona_zamknij(x0, iy);
         } else {
-            wypelnij_okrag(x0 + 14, iy + 12, 8, 0x00C00000);
-            wypelnij_okrag(x0 + 14, iy + 12, 5, 0x00FFFFFF);
-            rysuj_prostokat(x0 + 13, iy + 5, 2, 8, 0x00FFFFFF);
-            rysuj_prostokat(x0 + 13, iy + 5, 2, 7, 0x00C00000);
+            sm_ikona_restart(x0, iy);
         }
         rysuj_tekst_chicago(x0 + 32, iy + 8, nazwa, hov ? K95_BIALY : K95_CZARNY);
-        if (i == DOCK_APEK - 1) {   /* separator przed "Zamknij system" */
+        if (i == DOCK_APEK - 1) {   /* separator przed pozycjami zasilania */
             int sy = iy + SM_ITEM_H + 3;
             rysuj_prostokat(x0 + 2, sy, wi - 4, 1, K95_CIEN);
             rysuj_prostokat(x0 + 2, sy + 1, wi - 4, 1, K95_BIALY);
@@ -1052,7 +1100,8 @@ static void klik_95(int x, int y)
             int it = sm_item_at(x, y);
             if (it >= 0) {
                 sm_zamknij();
-                if (it >= DOCK_APEK) shutdown();
+                if (it == DOCK_APEK) shutdown();
+                else if (it == DOCK_APEK + 1) system_restartuj();
                 else sm_uruchom(it);
             }
             return;
@@ -1307,7 +1356,7 @@ void menu_start(void)
 }
 
 /* ====================================================================
- * Menu rozwijane (tylko WYLACZ)
+ * Menu rozwijane (WYLACZ i URUCHOM PONOWNIE)
  * ==================================================================== */
 static void polprzezroczysty_zaokr(int x, int y, int w, int h, int r, uint32_t kolor, uint32_t alfa)
 {
@@ -1317,15 +1366,39 @@ static void polprzezroczysty_zaokr(int x, int y, int w, int h, int r, uint32_t k
     }
 }
 
+/* gorna krawedz pozycji o numerze i (0 = WYLACZ, 1 = URUCHOM PONOWNIE) */
+static int menu_pozycja_y(int i)
+{
+    return MENU_Y + MENU_MARGINES + i * (POZYCJA_WYSOKOSC + POZYCJA_ODSTEP);
+}
+
+/* ktora pozycja menu jest pod punktem (x, y); -1 = zadna */
+static int menu_pozycja_at(int x, int y)
+{
+    if (x < MENU_X + 6 || x >= MENU_X + MENU_SZEROKOSC - 6) return -1;
+    for (int i = 0; i < MENU_LICZBA_POZYCJI; i++) {
+        int gora = menu_pozycja_y(i);
+        if (y >= gora && y < gora + POZYCJA_WYSOKOSC) return i;
+    }
+    return -1;
+}
+
 static void menu_start_narysuj(void)
 {
     rysuj_szklo(MENU_X, MENU_Y, MENU_SZEROKOSC, MENU_WYSOKOSC, 10, KOLOR_TLO_MENU, 150, 1);
 
-    int gora = MENU_Y + MENU_MARGINES;
-    polprzezroczysty_zaokr(MENU_X + 6, gora, MENU_SZEROKOSC - 12, POZYCJA_WYSOKOSC, 6,
+    int gora0 = menu_pozycja_y(0);
+    polprzezroczysty_zaokr(MENU_X + 6, gora0, MENU_SZEROKOSC - 12, POZYCJA_WYSOKOSC, 6,
                            KOLOR_ELEMENT_MENU, 120);
-    ikona_wylacz(MENU_X + 10, gora + 3);
-    rysuj_tekst_chicago(MENU_X + 50, gora + (POZYCJA_WYSOKOSC / 2) - 4, "WYLACZ", KOLOR_TEKST_BIALY);
+    ikona_wylacz(MENU_X + 10, gora0 + 2);
+    rysuj_tekst_chicago(MENU_X + 50, gora0 + (POZYCJA_WYSOKOSC / 2) - 4, "WYLACZ", KOLOR_TEKST_BIALY);
+
+    int gora1 = menu_pozycja_y(1);
+    polprzezroczysty_zaokr(MENU_X + 6, gora1, MENU_SZEROKOSC - 12, POZYCJA_WYSOKOSC, 6,
+                           KOLOR_ELEMENT_MENU, 120);
+    ikona_restart(MENU_X + 10, gora1 + 2);
+    rysuj_tekst_chicago(MENU_X + 50, gora1 + (POZYCJA_WYSOKOSC / 2) - 4, "URUCHOM PONOWNIE",
+                        KOLOR_TEKST_BIALY);
 
     odswiez_widok();
 }
@@ -1351,6 +1424,11 @@ void menu_start_przelacz(void)
         narysuj_pasek_zadan();    /* podswietlenie przycisku */
         menu_start_narysuj();
     }
+}
+
+int menu_start_menu_otwarte(void)
+{
+    return tryb_klasyczny ? sm_otwarte : menu_otwarte;
 }
 
 static void dock_uruchom(int indeks)
@@ -1429,11 +1507,9 @@ void menu_start_mouse_click(void)
     if (menu_otwarte) {
         if (x >= MENU_X && x < MENU_X + MENU_SZEROKOSC &&
             y >= MENU_Y && y < MENU_Y + MENU_WYSOKOSC) {
-            int gora = MENU_Y + MENU_MARGINES;
-            if (x >= MENU_X + 6 && x < MENU_X + MENU_SZEROKOSC - 6 &&
-                y >= gora && y < gora + POZYCJA_WYSOKOSC) {
-                shutdown();
-            }
+            int it = menu_pozycja_at(x, y);
+            if (it == 0) shutdown();
+            else if (it == 1) system_restartuj();
             return;
         }
         menu_otwarte = 0;

@@ -92,7 +92,9 @@ void mouse_process_event(int delta_x, int delta_y, int wheel, uint8_t buttons) {
             int x;
             int y;
             mouse_pozycja(&x, &y);
-            if (!okno_obsluz_klikniecie(x, y)) {
+            if (menu_start_menu_otwarte()) {
+                menu_start_mouse_click();
+            } else if (!okno_obsluz_klikniecie(x, y)) {
                 if (!pulp_mouse_press(x, y)) {
                     if (y >= EKRAN_WYSOKOSC - PASEK_ZADAN_WYSOKOSC && x >= PASEK_ICON_START_X) {
                         if (quickcam_ui_icon_at(x, y)) {
