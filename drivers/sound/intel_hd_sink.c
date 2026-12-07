@@ -5,7 +5,6 @@
 * kurczatkojestslodkie@gmail.com
 */
 #include <drivers/audio/audio_sink.h>
-#include <drivers/audio/mp3.h>
 #include <drivers/sound/intel_hd.h>
 
 #define INTEL_HD_RATE   48000u
@@ -68,5 +67,5 @@ static const struct audio_sink_ops intel_hd_sink_ops = {
 /* Rejestracja karty Intel HDA w odtwarzaczu MP3. */
 int intel_hd_sink_init(void)
 {
-    return mp3_rejestruj(&intel_hd_sink_ops);
+    return audio_sink_register(&intel_hd_sink_ops);
 }
