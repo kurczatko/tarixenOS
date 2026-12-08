@@ -278,7 +278,6 @@ uint32_t syscall_handler(void)
             if (slot < 0) return 0xFFFFFFFF;
             struct proces *proc = proces_aktualny();
             if (!proc) return 0xFFFFFFFF;
-            if (okno_liczba_okien() >= 8) return 0xFFFFFFFF;
             char *title = proc->okno_tytuly[slot];
             const char *user_title = (const char *)edi;
             uint32_t i;
@@ -292,6 +291,8 @@ uint32_t syscall_handler(void)
             title[MAX_DLUGOSC_TYTULU_OKNA - 1U] = 0;
             struct okno *okno = &proc->okna[slot];
             okno_stworz(okno, (int)ebx, (int)ecx, (int)edx, (int)esi, title, 0);
+            /* Menedzer okien moze odmowic dodania okna, np. przy braku pamieci. */
+            if (!okno->otwarte) return 0xFFFFFFFF;
             proc->okna_uzyte[slot] = 1;
             return slot;
         }
