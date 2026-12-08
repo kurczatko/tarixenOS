@@ -238,13 +238,21 @@ static void obraz_prost(int x, int y, int w, int h, uint32_t kolor)
     }
 }
 
-/* ====================================================================
- * SZKLO: rozmyte, zaokraglone, polprzezroczyste tlo.
- * ==================================================================== */
-static const int gauss_kernel[9] = {1, 4, 9, 14, 16, 14, 9, 4, 1};
-#define GAUSS_SUM 72
-#define SZKLO_MAX_H 80
-static uint32_t szklo_temp[(SZKLO_MAX_H + 8) * EKRAN_MAKS_SZEROKOSC];
+#define SZKLO_MAX_H        80
+#define SZKLO_R_MAX        14          /* maksymalny promien rozmycia (px) */
+#define SZKLO_PAD_MAX      (3 * SZKLO_R_MAX)
+#define SZKLO_R_DOMYSLNY   12          /* promien box-bluru (sigma ~ 12.5 px po 3 przebiegach) */
+#define SZKLO_NASYCENIE    460         /* 256 = bez zmian, 460 ~ 1.8x */
+#define SZKLO_RIM_SZER     384         /* szerokosc swiatla krawedzi w 1/256 px (1.5 px) */
+#define SZKLO_RIM_GORA     110         /* sila swiatla na gornej krawedzi (0..255) */
+#define SZKLO_RIM_DOL      40          /* sila swiatla na dolnej krawedzi (0..255) */
+#define ROZM_MAX_W         (EKRAN_MAKS_SZEROKOSC + 2 * SZKLO_PAD_MAX)
+#define ROZM_MAX_H         (SZKLO_MAX_H + 2 * SZKLO_PAD_MAX)
+
+/* bufor roboczy: zrodlo z zapasem, rozmywane in-place */
+static uint32_t rozm_bufor[ROZM_MAX_H * ROZM_MAX_W];
+/* jedna linia (wiersz lub kolumna) do przetwarzania */
+static uint32_t rozm_linia[(ROZM_MAX_W > ROZM_MAX_H) ? ROZM_MAX_W : ROZM_MAX_H];
 
 static uint32_t szklo_zrodlo(int x, int y, int z_obrazu)
 {
@@ -256,16 +264,6 @@ static uint32_t szklo_zrodlo(int x, int y, int z_obrazu)
     return obraz[(uint32_t)y * EKRAN_SZEROKOSC + (uint32_t)x];
 }
 
-static int szklo_wciecie(int r, int i)
-{
-    if (r <= 0 || i >= r) return 0;
-    int d = 2 * (r - i) - 1;
-    int lim = 4 * r * r - d * d;
-    int s = 0;
-    while ((s + 1) * (s + 1) * 4 <= lim) s++;
-    return r - s;
-}
-
 static uint32_t mieszaj_alfa(uint32_t dest, uint32_t kolor, uint32_t alfa)
 {
     uint32_t r = (((dest >> 16) & 0xFF) * (255 - alfa) + ((kolor >> 16) & 0xFF) * alfa) / 255;
@@ -274,55 +272,216 @@ static uint32_t mieszaj_alfa(uint32_t dest, uint32_t kolor, uint32_t alfa)
     return (r << 16) | (g << 8) | b;
 }
 
-void rysuj_szklo(int x, int y, int w, int h, int promien, uint32_t tint,
-                 uint32_t alfa, int z_obrazu)
+/* pierwiastek calkowity (metoda bitowa, bez float) */
+static uint32_t szklo_pierw(uint32_t n)
 {
+    uint32_t r = 0;
+    uint32_t bit = 1u << 30;
+    while (bit > n) bit >>= 2;
+    while (bit) {
+        if (n >= r + bit) {
+            n -= r + bit;
+            r = (r >> 1) + bit;
+        } else {
+            r >>= 1;
+        }
+        bit >>= 2;
+    }
+    return r;
+}
+
+/* probka linii z obcieciem indeksu do [0, n) */
+static inline uint32_t rozm_probka(int i, int n)
+{
+    if (i < 0) i = 0;
+    if (i >= n) i = n - 1;
+    return rozm_linia[i];
+}
+
+/* box-blur jednej linii (rozm_linia[0..n)) o promieniu r, wynik zapisany do
+ * dst[i * krok]. Suma kroczaca: kazda probka jest dodawana i odejmowana
+ * dokladnie raz, niezaleznie od promienia. */
+static void rozm_box_linia(uint32_t *dst, int krok, int n, int r)
+{
+    int dl = 2 * r + 1;
+    int sr = 0, sg = 0, sb = 0;
+
+    for (int k = -r; k <= r; k++) {
+        uint32_t p = rozm_probka(k, n);
+        sr += (int)((p >> 16) & 0xFF);
+        sg += (int)((p >> 8) & 0xFF);
+        sb += (int)(p & 0xFF);
+    }
+    for (int i = 0; i < n; i++) {
+        dst[i * krok] = ((uint32_t)(sr / dl) << 16) |
+                        ((uint32_t)(sg / dl) << 8) |
+                        (uint32_t)(sb / dl);
+        uint32_t wejscie = rozm_probka(i + r + 1, n);
+        uint32_t wyjscie = rozm_probka(i - r, n);
+        sr += (int)((wejscie >> 16) & 0xFF) - (int)((wyjscie >> 16) & 0xFF);
+        sg += (int)((wejscie >> 8) & 0xFF) - (int)((wyjscie >> 8) & 0xFF);
+        sb += (int)(wejscie & 0xFF) - (int)(wyjscie & 0xFF);
+    }
+}
+
+/* 3 przebiegi box-bluru: poziomo, potem pionowo, w kazdym przebiegu */
+static void rozm_rozmyj(int pw, int ph, int r)
+{
+    for (int przebieg = 0; przebieg < 3; przebieg++) {
+        for (int j = 0; j < ph; j++) {
+            uint32_t *wiersz = &rozm_bufor[(uint32_t)j * pw];
+            for (int i = 0; i < pw; i++) rozm_linia[i] = wiersz[i];
+            rozm_box_linia(wiersz, 1, pw, r);
+        }
+        for (int i = 0; i < pw; i++) {
+            uint32_t *kolumna = &rozm_bufor[i];
+            for (int j = 0; j < ph; j++) rozm_linia[j] = kolumna[(uint32_t)j * pw];
+            rozm_box_linia(kolumna, pw, ph, r);
+        }
+    }
+}
+
+/* pobiera zrodlo (scena lub tapeta) z zapasem wokol prostokata */
+static void rozm_wypelnij(int x, int y, int zapas, int pw, int ph, int z_obrazu)
+{
+    for (int j = 0; j < ph; j++) {
+        int sy = y + j - zapas;
+        uint32_t *wiersz = &rozm_bufor[(uint32_t)j * pw];
+        for (int i = 0; i < pw; i++)
+            wiersz[i] = szklo_zrodlo(x + i - zapas, sy, z_obrazu);
+    }
+}
+
+/* nasycenie wzgledem jasnosci (luma): s = 256 to brak zmiany */
+static uint32_t szklo_nasyc(uint32_t c, int s)
+{
+    int r = (int)((c >> 16) & 0xFF);
+    int g = (int)((c >> 8) & 0xFF);
+    int b = (int)(c & 0xFF);
+    int szar = (77 * r + 150 * g + 29 * b) >> 8;
+
+    r = szar + (r - szar) * s / 256;
+    g = szar + (g - szar) * s / 256;
+    b = szar + (b - szar) * s / 256;
+    if (r < 0) r = 0;
+    if (r > 255) r = 255;
+    if (g < 0) g = 0;
+    if (g > 255) g = 255;
+    if (b < 0) b = 0;
+    if (b > 255) b = 255;
+    return ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+}
+
+/* Odleglosc od srodka piksela (lx, ly) do konturu panelu, w 1/256 px.
+ * Wartosc dodatnia = wewnatrz. Dla prostych krawedzi to odleglosc do
+ * najblizszej krawedzi, dla rogow odleglosc od luku (rr = promien). */
+static int szklo_odleglosc256(int lx, int ly, int w, int h, int rr)
+{
+    int px = lx * 256 + 128;
+    int py = ly * 256 + 128;
+    int dl = px;
+    int dp = w * 256 - px;
+    int dg = py;
+    int dd = h * 256 - py;
+    int prosta = dl;
+    int ccx, ccy, dx, dy;
+
+    if (dp < prosta) prosta = dp;
+    if (dg < prosta) prosta = dg;
+    if (dd < prosta) prosta = dd;
+    if (rr <= 0) return prosta;
+
+    if (lx < rr) ccx = rr;
+    else if (lx >= w - rr) ccx = w - rr;
+    else return prosta;
+
+    if (ly < rr) ccy = rr;
+    else if (ly >= h - rr) ccy = h - rr;
+    else return prosta;
+
+    dx = px - ccx * 256;
+    dy = py - ccy * 256;
+    return rr * 256 - (int)szklo_pierw((uint32_t)(dx * dx + dy * dy));
+}
+
+/* Jasna krawedz (rim light): najmocniejsza na samym brzegu, gasnie po 1.5 px.
+ * Gorna polowa panelu dostaje mocniejsze swiatlo, jak w szkle. */
+static uint32_t szklo_rim(uint32_t c, int odl256, int gora)
+{
+    int sila;
+    int a;
+    if (odl256 >= SZKLO_RIM_SZER) return c;
+    if (odl256 < 0) odl256 = 0;
+    sila = (SZKLO_RIM_SZER - odl256) * 256 / SZKLO_RIM_SZER;
+    a = sila * (gora ? SZKLO_RIM_GORA : SZKLO_RIM_DOL) / 256;
+    if (a > 255) a = 255;
+    return mieszaj_alfa(c, 0x00FFFFFF, (uint32_t)a);
+}
+
+static void rysuj_szklo_r(int x, int y, int w, int h, int promien, uint32_t tint,
+                          uint32_t alfa, int z_obrazu, int r_rozmycia)
+{
+    int r = r_rozmycia;
+    int zapas;
+    int pw, ph;
+
     if (w <= 0 || h <= 0) return;
     if (w > EKRAN_SZEROKOSC) w = EKRAN_SZEROKOSC;
     if (h > SZKLO_MAX_H) h = SZKLO_MAX_H;
     if (promien < 0) promien = 0;
     if (promien > w / 2) promien = w / 2;
     if (promien > h / 2) promien = h / 2;
+    if (r < 1) r = 1;
+    if (r > SZKLO_R_MAX) r = SZKLO_R_MAX;
 
-    for (int ty = 0; ty < h + 8; ty++) {
-        int sy = y + ty - 4;
-        for (int px = 0; px < w; px++) {
-            uint32_t r = 0, g = 0, b = 0;
-            for (int k = 0; k < 9; k++) {
-                uint32_t p = szklo_zrodlo(x + px + k - 4, sy, z_obrazu);
-                int wag = gauss_kernel[k];
-                r += ((p >> 16) & 0xFF) * wag;
-                g += ((p >> 8) & 0xFF) * wag;
-                b += (p & 0xFF) * wag;
-            }
-            szklo_temp[(uint32_t)ty * EKRAN_SZEROKOSC + (uint32_t)px] =
-                ((r / GAUSS_SUM) << 16) | ((g / GAUSS_SUM) << 8) | (b / GAUSS_SUM);
-        }
-    }
+    zapas = 3 * r;
+    pw = w + 2 * zapas;
+    ph = h + 2 * zapas;
+
+    rozm_wypelnij(x, y, zapas, pw, ph, z_obrazu);
+    rozm_rozmyj(pw, ph, r);
 
     for (int i = 0; i < h; i++) {
         int py = y + i;
+        const uint32_t *zrodlo_wiersz;
         if (py < 0 || py >= EKRAN_WYSOKOSC) continue;
-        int ri = i < h - 1 - i ? i : h - 1 - i;
-        int in = szklo_wciecie(promien, ri);
-        for (int px = in; px < w - in; px++) {
-            int sx = x + px;
-            if (sx < 0 || sx >= EKRAN_SZEROKOSC) continue;
-            uint32_t r = 0, g = 0, b = 0;
-            for (int k = 0; k < 9; k++) {
-                uint32_t p = szklo_temp[(uint32_t)(i + k) * EKRAN_SZEROKOSC + (uint32_t)px];
-                int wag = gauss_kernel[k];
-                r += ((p >> 16) & 0xFF) * wag;
-                g += ((p >> 8) & 0xFF) * wag;
-                b += (p & 0xFF) * wag;
-            }
-            uint32_t c = ((r / GAUSS_SUM) << 16) | ((g / GAUSS_SUM) << 8) | (b / GAUSS_SUM);
-            c = mieszaj_alfa(c, tint, alfa);
-            if (promien > 0 && (i == 0 || i == h - 1 || px == in || px == w - in - 1))
-                c = mieszaj_alfa(c, 0x00FFFFFF, i == 0 ? 130 : 80);
-            obraz[(uint32_t)py * EKRAN_SZEROKOSC + (uint32_t)sx] = c;
+        zrodlo_wiersz = &rozm_bufor[(uint32_t)(i + zapas) * pw + zapas];
+
+        for (int j = 0; j < w; j++) {
+            int px = x + j;
+            int odl;
+            int cov;
+            uint32_t c;
+            uint32_t dest;
+
+            if (px < 0 || px >= EKRAN_SZEROKOSC) continue;
+
+            odl = szklo_odleglosc256(j, i, w, h, promien);
+            cov = odl + 128;                  /* pokrycie piksela 0..256 */
+            if (cov <= 0) continue;
+            if (cov > 255) cov = 255;
+
+            /* vibrancy: zywsze kolory pod szklem */
+            c = szklo_nasyc(zrodlo_wiersz[j], SZKLO_NASYCENIE);
+            /* tint z przezroczystoscia (zmniejszona przez pokrycie krawedzi) */
+            c = mieszaj_alfa(c, tint, alfa * (uint32_t)cov / 255);
+            /* rim light tylko przy zaokraglonym panelu (dock, menu) */
+            if (promien > 0)
+                c = szklo_rim(c, odl, i < h / 2);
+
+            /* AA na krawedzi: blend z tym, co bylo na ekranie */
+            dest = obraz[(uint32_t)py * EKRAN_SZEROKOSC + (uint32_t)px];
+            obraz[(uint32_t)py * EKRAN_SZEROKOSC + (uint32_t)px] =
+                mieszaj_alfa(dest, c, (uint32_t)cov);
         }
     }
+}
+
+/* Publiczne API: panel szkla z domyslnym promieniem rozmycia */
+void rysuj_szklo(int x, int y, int w, int h, int promien, uint32_t tint,
+                 uint32_t alfa, int z_obrazu)
+{
+    rysuj_szklo_r(x, y, w, h, promien, tint, alfa, z_obrazu, SZKLO_R_DOMYSLNY);
 }
 
 static void szklo_gorne(int x, int w)
@@ -333,8 +492,10 @@ static void szklo_gorne(int x, int w)
         obraz_prost(x, PASEK_GORNY_WYSOKOSC - 1, w, 1, K95_CIEN);
         return;
     }
-    rysuj_szklo(x, 0, w, PASEK_GORNY_WYSOKOSC, 0, KOLOR_SZKLO_GORNE, SZKLO_GORNE_ALFA, 0);
-    rysuj_prostokat_polprzezroczysty(x, PASEK_GORNY_WYSOKOSC - 1, w, 1, 0x00000000, 70);
+    rysuj_szklo(x, 0, w, PASEK_GORNY_WYSOKOSC, 0, KOLOR_SZKLO_GORNE,
+                SZKLO_GORNE_ALFA, 0);
+    rysuj_prostokat_polprzezroczysty(x, PASEK_GORNY_WYSOKOSC - 1, w, 1,
+                                    0x00000000, 70);
 }
 
 /* ====================================================================
