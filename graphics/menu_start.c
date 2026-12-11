@@ -105,34 +105,6 @@ static int ikona_pierw(int n)
     return r;
 }
 
-static uint32_t kolor_mieszaj(uint32_t a, uint32_t b, int t, int m)
-{
-    if (m <= 0)
-        return a;
-    if (t < 0)
-        t = 0;
-    if (t > m)
-        t = m;
-    int r = ((int)((a >> 16) & 255) * (m - t) + (int)((b >> 16) & 255) * t) / m;
-    int g = ((int)((a >> 8) & 255) * (m - t) + (int)((b >> 8) & 255) * t) / m;
-    int bl = ((int)(a & 255) * (m - t) + (int)(b & 255) * t) / m;
-    return ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)bl;
-}
-
-static uint32_t kolor_jasniej(uint32_t c, int d)
-{
-    int r = (int)((c >> 16) & 255) + d;
-    int g = (int)((c >> 8) & 255) + d;
-    int b = (int)(c & 255) + d;
-    if (r < 0) r = 0;
-    if (r > 255) r = 255;
-    if (g < 0) g = 0;
-    if (g > 255) g = 255;
-    if (b < 0) b = 0;
-    if (b > 255) b = 255;
-    return ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
-}
-
 static void ikona_wypelnij(int x, int y, int w, int h, uint32_t c)
 {
     for (int iy = 0; iy < h; iy++)
@@ -158,70 +130,57 @@ static int ikona_wciecie(int i, int h, int r)
     return r - (s + 1) / 2;
 }
 
-static void ikona_cien(int x, int y, int w, int h, int r)
+static int ikona_pokrycie(int dist2h, int r2h)
 {
-    for (int g = 2; g >= 0; g--) {
-        int sx = x + 1 - g;
-        int sy = y + 2 - g;
-        int sw = w + 2 * g;
-        int sh = h + 2 * g;
-        int sr = r + g;
-        for (int i = 0; i < sh; i++) {
-            int in = ikona_wciecie(i, sh, sr);
-            rysuj_prostokat_polprzezroczysty(sx + in, sy + i, sw - 2 * in, 1, 0x00000000, 14);
-        }
-    }
+    int edge = r2h - ikona_pierw(dist2h);
+    int cov = (edge + 1) * 255 / 2;
+    if (cov < 0) cov = 0;
+    if (cov > 255) cov = 255;
+    return cov;
 }
 
-static void ikona_cien_elipsa(int cx, int cy, int rx, int ry)
+static void ikona_punkt(int x, int y, uint32_t c, int cov)
 {
-    for (int g = 0; g < 3; g++) {
-        int a = rx + 4 - 2 * g;
-        int b = ry + 2 - g;
-        for (int i = -b; i <= b; i++) {
-            int half = a * ikona_pierw(b * b - i * i) / (b > 0 ? b : 1);
-            rysuj_prostokat_polprzezroczysty(cx - half, cy + i, 2 * half, 1, 0x00000000, 14);
-        }
-    }
+    if (cov <= 0) return;
+    if (cov >= 255) rysuj_piksel(x, y, c);
+    else rysuj_prostokat_polprzezroczysty(x, y, 1, 1, c, (uint32_t)cov);
 }
 
-static void ikona_rect(int x, int y, int w, int h, int r, uint32_t gora, uint32_t dol)
+/* zaokraglony prostokat z wygladzonymi rogami */
+static void ikona_zaokr(int x, int y, int w, int h, int r, uint32_t c)
 {
-    uint32_t krawedz = kolor_jasniej(dol, -60);
+    if (r < 0) r = 0;
     for (int i = 0; i < h; i++) {
-        int in = ikona_wciecie(i, h, r);
-        uint32_t c = kolor_mieszaj(gora, dol, i, h - 1);
-        for (int j = in; j < w - in; j++) {
-            uint32_t p = c;
-            if (i == 0 || i == h - 1 || j == in || j == w - in - 1)
-                p = krawedz;
-            else if (i == 1)
-                p = kolor_jasniej(c, 45);
-            rysuj_piksel(x + j, y + i, p);
+        for (int j = 0; j < w; j++) {
+            int cx2 = -1, cy2 = -1, cov = 255;
+            if (j < r) cx2 = 2 * r;
+            else if (j >= w - r) cx2 = 2 * (w - r);
+            if (i < r) cy2 = 2 * r;
+            else if (i >= h - r) cy2 = 2 * (h - r);
+            if (cx2 >= 0 && cy2 >= 0) {
+                int dx = 2 * j + 1 - cx2;
+                int dy = 2 * i + 1 - cy2;
+                cov = ikona_pokrycie(dx * dx + dy * dy, 2 * r);
+            }
+            ikona_punkt(x + j, y + i, c, cov);
         }
     }
 }
 
-static void ikona_kolo(int cx, int cy, int r, uint32_t jasny, uint32_t ciemny)
+/* kafelek dla ikon docka i menu: 32 x 32, zaokraglone rogi */
+static void ikona_tafla(int x, int y, uint32_t c)
 {
-    int hx = cx - r / 3;
-    int hy = cy - r / 3;
-    int md2 = 9 * r * r / 4;
-    if (md2 < 1)
-        md2 = 1;
-    for (int dy = -r; dy <= r; dy++) {
-        for (int dx = -r; dx <= r; dx++) {
-            int d2 = dx * dx + dy * dy;
-            if (d2 <= r * r) {
-                int px = cx + dx;
-                int py = cy + dy;
-                int ex = px - hx;
-                int ey = py - hy;
-                uint32_t c = kolor_mieszaj(jasny, ciemny, ex * ex + ey * ey, md2);
-                if (r > 1 && d2 > (r - 1) * (r - 1))
-                    c = kolor_jasniej(c, -45);
-                rysuj_piksel(px, py, c);
-            }
+    ikona_zaokr(x, y, 32, 32, 8, c);
+}
+
+/* plaskie kolo; (cx, cy) to srodek w narozniku pikseli */
+static void ikona_kolo(int cx, int cy, int r, uint32_t c)
+{
+    for (int dy = -r - 1; dy <= r + 1; dy++) {
+        for (int dx = -r - 1; dx <= r + 1; dx++) {
+            int px = 2 * dx + 1;
+            int py = 2 * dy + 1;
+            ikona_punkt(cx + dx, cy + dy, c, ikona_pokrycie(px * px + py * py, 2 * r));
         }
     }
 }
@@ -242,224 +201,143 @@ static void ikona_linia(int x0, int y0, int x1, int y1, int grubosc, uint32_t c)
 
 static void ikona_notatnik(int x, int y)
 {
-    ikona_cien(x + 4, y + 3, 24, 27, 3);
-    ikona_rect(x + 4, y + 3, 24, 27, 3, 0x00FFFFFF, 0x00D9DEE8);
-    ikona_rect(x + 4, y + 3, 24, 7, 3, 0x005B9BEA, 0x002457B5);
+    ikona_tafla(x, y, 0x00F59E0B);
+    ikona_zaokr(x + 8, y + 6, 16, 20, 3, 0x00FFFFFF);
     for (int k = 0; k < 4; k++)
-        ikona_kolo(x + 9 + k * 5, y + 6, 2, 0x00E5E7EB, 0x006B7280);
-    for (int k = 0; k < 4; k++) {
-        ikona_wypelnij(x + 8, y + 14 + k * 4, 16, 1, 0x00A9B6CE);
-        ikona_wypelnij(x + 8, y + 15 + k * 4, 16, 1, 0x00EEF1F7);
-    }
-    ikona_linia(x + 14, y + 27, x + 27, y + 14, 3, 0x00F5B820);
-    ikona_linia(x + 15, y + 28, x + 28, y + 15, 1, 0x00C98A0A);
-    ikona_linia(x + 12, y + 29, x + 14, y + 27, 2, 0x00E9C99B);
-    ikona_wypelnij(x + 11, y + 29, 2, 2, 0x003A2A1A);
-    ikona_kolo(x + 28, y + 13, 2, 0x00FF9AAE, 0x00D44A6A);
+        rysuj_prostokat(x + 11, y + 11 + k * 4, 10, 2, 0x00F59E0B);
 }
 
 static void ikona_konta(int x, int y)
 {
-    ikona_cien(x + 1, y + 1, 30, 30, 7);
-    ikona_rect(x + 1, y + 1, 30, 30, 7, 0x006FB1FF, 0x001E4FA8);
-    ikona_rect(x + 7, y + 19, 18, 10, 5, 0x00F4F7FB, 0x00B4C2D8);
-    ikona_kolo(x + 16, y + 12, 6, 0x00FFE0C2, 0x00E0A472);
-}
-
-static void ikona_wylacz(int x, int y)
-{
-    int cx = x + 16;
-    int cy = y + 17;
-    ikona_cien(x + 1, y + 1, 30, 30, 7);
-    ikona_rect(x + 1, y + 1, 30, 30, 7, 0x00FF7A6B, 0x00B3151B);
-    for (int dy = -9; dy <= 9; dy++) {
-        for (int dx = -9; dx <= 9; dx++) {
-            int d2 = dx * dx + dy * dy;
-            if (d2 <= 81 && d2 >= 49 && !(dy < 0 && ikona_abs(dx) <= 3))
-                rysuj_piksel(cx + dx, cy + dy, kolor_mieszaj(0x00FFFFFF, 0x00FFC9C9, dy + 9, 18));
-        }
-    }
-    ikona_rect(x + 14, y + 7, 4, 11, 2, 0x00FFFFFF, 0x00FFD6D6);
-}
-
-/* ikona "uruchom ponownie": zielona tarcza z pierscieniem i grotem strzalki */
-static void ikona_restart(int x, int y)
-{
-    int cx = x + 16;
-    int cy = y + 16;
-    ikona_cien(x + 1, y + 1, 30, 30, 7);
-    ikona_rect(x + 1, y + 1, 30, 30, 7, 0x0067E0A0, 0x001F8A5A);
-    for (int dy = -9; dy <= 9; dy++) {
-        for (int dx = -9; dx <= 9; dx++) {
-            int d2 = dx * dx + dy * dy;
-            /* przerwa w pierscieniu w prawej gornej cwiartce */
-            if (d2 <= 81 && d2 >= 49 && !(dx > 1 && dy < -1))
-                rysuj_piksel(cx + dx, cy + dy, kolor_mieszaj(0x00FFFFFF, 0x00D8FFE8, dy + 9, 18));
-        }
-    }
-    /* grot strzalki na koncu przerwy */
-    ikona_wypelnij(cx + 5, cy - 11, 3, 3, 0x00FFFFFF);
-    ikona_wypelnij(cx + 7, cy - 9, 3, 3, 0x00FFFFFF);
-    ikona_wypelnij(cx + 3, cy - 7, 3, 3, 0x00FFFFFF);
+    ikona_tafla(x, y, 0x006366F1);
+    ikona_kolo(x + 16, y + 11, 5, 0x00FFFFFF);
+    ikona_zaokr(x + 7, y + 19, 18, 9, 4, 0x00FFFFFF);
 }
 
 static void ikona_pliki(int x, int y)
 {
-    ikona_cien(x + 1, y + 6, 30, 22, 3);
-    ikona_rect(x + 2, y + 5, 13, 7, 2, 0x00E0A22C, 0x00B87612);
-    ikona_rect(x + 2, y + 8, 28, 19, 2, 0x00E8AE35, 0x00B87612);
-    ikona_rect(x + 5, y + 9, 22, 12, 1, 0x00FFFFFF, 0x00DDE3EE);
-    ikona_wypelnij(x + 8, y + 12, 14, 1, 0x00A9B6CE);
-    ikona_wypelnij(x + 8, y + 15, 10, 1, 0x00A9B6CE);
-    ikona_rect(x + 1, y + 14, 30, 15, 3, 0x00FFD667, 0x00F0A21C);
+    ikona_tafla(x, y, 0x000EA5E9);
+    ikona_zaokr(x + 6, y + 8, 11, 6, 2, 0x00FFFFFF);
+    ikona_zaokr(x + 6, y + 11, 20, 14, 3, 0x00FFFFFF);
 }
 
 static void ikona_www(int x, int y)
 {
     int cx = x + 16;
     int cy = y + 16;
-    ikona_cien_elipsa(cx, y + 30, 10, 2);
-    ikona_kolo(cx, cy, 14, 0x007CC4FF, 0x000F3F9C);
-    for (int dy = -12; dy <= 12; dy++) {
-        for (int dx = -12; dx <= 12; dx++) {
-            if (dx * dx + dy * dy > 144)
-                continue;
-            if ((dx + 5) * (dx + 5) + (dy + 4) * (dy + 4) <= 20 ||
-                (dx - 5) * (dx - 5) + (dy + 6) * (dy + 6) <= 9 ||
-                (dx + 3) * (dx + 3) + (dy - 6) * (dy - 6) <= 16 ||
-                (dx - 7) * (dx - 7) + (dy - 4) * (dy - 4) <= 9)
-                rysuj_piksel(cx + dx, cy + dy, kolor_mieszaj(0x007BD36B, 0x001F7A2E, dy + 13, 26));
-        }
-    }
-    ikona_kolo(cx - 6, cy - 8, 2, 0x00FFFFFF, 0x00CFE8FF);
+    ikona_tafla(x, y, 0x0010B981);
+    ikona_kolo(cx, cy, 10, 0x00FFFFFF);
+    ikona_kolo(cx, cy, 8, 0x0010B981);
+    rysuj_prostokat(cx - 1, y + 7, 2, 18, 0x00FFFFFF);
+    rysuj_prostokat(x + 7, cy - 1, 18, 2, 0x00FFFFFF);
 }
 
 static void ikona_kalkulator(int x, int y)
 {
-    ikona_cien(x + 4, y + 1, 24, 30, 4);
-    ikona_rect(x + 4, y + 1, 24, 30, 4, 0x006B7587, 0x00262C38);
-    ikona_rect(x + 7, y + 4, 18, 7, 2, 0x00B7F0A5, 0x005FA25A);
-    ikona_wypelnij(x + 14, y + 6, 2, 3, 0x001D4B1F);
-    ikona_wypelnij(x + 17, y + 6, 2, 3, 0x001D4B1F);
-    ikona_wypelnij(x + 20, y + 6, 3, 3, 0x001D4B1F);
+    ikona_tafla(x, y, 0x00475569);
+    ikona_zaokr(x + 7, y + 6, 18, 7, 2, 0x00F1F5F9);
     for (int r = 0; r < 3; r++) {
         for (int k = 0; k < 3; k++) {
-            if (k == 2)
-                ikona_rect(x + 7 + k * 6, y + 13 + r * 5, 5, 4, 1, 0x00FFB347, 0x00E0700E);
-            else
-                ikona_rect(x + 7 + k * 6, y + 13 + r * 5, 5, 4, 1, 0x00F2F4F8, 0x00B6BECE);
+            uint32_t c = (k == 2) ? 0x00F59E0B : 0x00E2E8F0;
+            rysuj_prostokat(x + 7 + k * 6, y + 16 + r * 5, 5, 4, c);
         }
     }
 }
 
 static void ikona_gra(int x, int y)
 {
-    ikona_cien(x + 1, y + 8, 30, 18, 8);
-    ikona_kolo(x + 6, y + 22, 5, 0x006F788D, 0x00232834);
-    ikona_kolo(x + 26, y + 22, 5, 0x006F788D, 0x00232834);
-    ikona_rect(x + 1, y + 8, 30, 16, 7, 0x008791A6, 0x002C3240);
-    ikona_rect(x + 6, y + 14, 9, 3, 1, 0x00596074, 0x00131720);
-    ikona_rect(x + 9, y + 11, 3, 9, 1, 0x00596074, 0x00131720);
-    ikona_kolo(x + 24, y + 13, 2, 0x00FF8A80, 0x00C62828);
-    ikona_kolo(x + 21, y + 16, 2, 0x009BE58F, 0x002E8B2E);
-    ikona_kolo(x + 27, y + 16, 2, 0x008FB8FF, 0x001E50C8);
-    ikona_kolo(x + 24, y + 19, 2, 0x00FFF08A, 0x00D79A10);
-    ikona_wypelnij(x + 14, y + 19, 4, 1, 0x00171B24);
+    ikona_tafla(x, y, 0x008B5CF6);
+    ikona_zaokr(x + 5, y + 10, 22, 13, 6, 0x00FFFFFF);
+    rysuj_prostokat(x + 9, y + 15, 6, 2, 0x008B5CF6);
+    rysuj_prostokat(x + 11, y + 13, 2, 6, 0x008B5CF6);
+    ikona_kolo(x + 21, y + 14, 2, 0x00F59E0B);
+    ikona_kolo(x + 22, y + 18, 2, 0x0022C55E);
 }
 
 static void ikona_malowanie(int x, int y)
 {
-    ikona_cien_elipsa(x + 16, y + 28, 12, 2);
-    ikona_rect(x + 1, y + 5, 30, 22, 10, 0x00E9C48B, 0x00A9733A);
-    ikona_kolo(x + 24, y + 21, 3, 0x001E2A3C, 0x000F1724);
-    ikona_kolo(x + 7, y + 13, 3, 0x00FF8D8D, 0x00C91F1F);
-    ikona_kolo(x + 13, y + 9, 3, 0x00FFF38A, 0x00D4A10C);
-    ikona_kolo(x + 20, y + 9, 3, 0x008FD0FF, 0x001B5FC1);
-    ikona_kolo(x + 26, y + 14, 3, 0x009BEA9B, 0x002C9A3A);
-    ikona_kolo(x + 9, y + 20, 3, 0x00D8A4FF, 0x007A2BC2);
+    ikona_tafla(x, y, 0x00EC4899);
+    ikona_kolo(x + 16, y + 16, 10, 0x00FFFFFF);
+    ikona_kolo(x + 11, y + 13, 2, 0x00EF4444);
+    ikona_kolo(x + 16, y + 10, 2, 0x00FACC15);
+    ikona_kolo(x + 21, y + 13, 2, 0x003B82F6);
+    ikona_kolo(x + 10, y + 19, 2, 0x0022C55E);
 }
 
 static void ikona_zadania(int x, int y)
 {
-    ikona_cien(x + 4, y + 3, 24, 28, 3);
-    ikona_rect(x + 4, y + 3, 24, 28, 3, 0x00C98F54, 0x007A4A22);
-    ikona_rect(x + 7, y + 7, 18, 22, 1, 0x00FFFFFF, 0x00E1E7F2);
-    ikona_rect(x + 11, y + 1, 10, 6, 2, 0x00E5E9F0, 0x007C8798);
-    ikona_wypelnij(x + 15, y + 3, 2, 2, 0x004B5565);
-    for (int k = 0; k < 3; k++) {
-        ikona_rect(x + 9, y + 10 + k * 6, 4, 4, 1, 0x00FFFFFF, 0x00D3DBE8);
-        if (k < 2) {
-            ikona_linia(x + 9, y + 12 + k * 6, x + 10, y + 13 + k * 6, 1, 0x001FA34A);
-            ikona_linia(x + 10, y + 13 + k * 6, x + 13, y + 10 + k * 6, 1, 0x001FA34A);
-        }
-        ikona_wypelnij(x + 15, y + 11 + k * 6, 8, 2, 0x00A9B6CE);
-    }
-}
-
-static int duch_wewn(int xx, int yy)
-{
-    int m;
-    int dol;
-    if (xx < -11 || xx > 11 || yy < 0)
-        return 0;
-    if (yy < 11 && xx * xx + (11 - yy) * (11 - yy) > 121)
-        return 0;
-    m = (xx + 11) % 8;
-    dol = 22 + (m < 4 ? m : 8 - m);
-    return yy <= dol;
+    ikona_tafla(x, y, 0x00F97316);
+    ikona_zaokr(x + 7, y + 6, 18, 22, 3, 0x00FFFFFF);
+    ikona_zaokr(x + 11, y + 4, 10, 5, 2, 0x00475569);
+    ikona_linia(x + 9, y + 14, x + 11, y + 16, 2, 0x0022C55E);
+    ikona_linia(x + 11, y + 16, x + 14, y + 11, 2, 0x0022C55E);
+    for (int k = 0; k < 3; k++)
+        rysuj_prostokat(x + 16, y + 13 + k * 5, 7, 2, 0x00CBD5E1);
 }
 
 static void ikona_duszki(int x, int y)
 {
-    int cx = x + 16;
-    int oy = y + 2;
-    ikona_cien_elipsa(cx, y + 30, 10, 2);
-    for (int yy = 0; yy < 28; yy++) {
-        for (int xx = -11; xx <= 11; xx++) {
-            if (!duch_wewn(xx, yy))
-                continue;
-            uint32_t c = kolor_mieszaj(0x00FFFFFF, 0x00A9B7F2, yy, 26);
-            if (!duch_wewn(xx - 1, yy) || !duch_wewn(xx + 1, yy) ||
-                !duch_wewn(xx, yy - 1) || !duch_wewn(xx, yy + 1))
-                c = 0x005C6BB5;
-            rysuj_piksel(cx + xx, oy + yy, c);
-        }
-    }
-    ikona_kolo(x + 12, y + 13, 2, 0x00555B80, 0x00000000);
-    ikona_kolo(x + 20, y + 13, 2, 0x00555B80, 0x00000000);
-    ikona_wypelnij(x + 11, y + 12, 1, 1, 0x00FFFFFF);
-    ikona_wypelnij(x + 19, y + 12, 1, 1, 0x00FFFFFF);
-    ikona_kolo(x + 16, y + 18, 2, 0x005A4A8A, 0x002B2F4A);
-    ikona_kolo(x + 8, y + 17, 2, 0x00FFB3C8, 0x00FF8FB0);
-    ikona_kolo(x + 24, y + 17, 2, 0x00FFB3C8, 0x00FF8FB0);
+    ikona_tafla(x, y, 0x0006B6D4);
+    ikona_zaokr(x + 7, y + 6, 18, 21, 8, 0x00FFFFFF);
+    rysuj_prostokat(x + 12, y + 13, 2, 4, 0x0006B6D4);
+    rysuj_prostokat(x + 18, y + 13, 2, 4, 0x0006B6D4);
 }
 
 static void ikona_terminal(int x, int y)
 {
-    ikona_cien(x + 1, y + 1, 30, 30, 3);
-    ikona_rect(x + 1, y + 1, 30, 30, 3, 0x00222222, 0x00111111);
-    rysuj_tekst_chicago(x + 6, y + 6, ">", 0x0000FF00);
-    rysuj_tekst_chicago(x + 14, y + 6, "_", 0x00FFFFFF);
-    rysuj_prostokat(x + 4, y + 24, 22, 4, 0x00333333);
+    ikona_tafla(x, y, 0x001E293B);
+    ikona_linia(x + 9, y + 11, x + 13, y + 15, 2, 0x0022C55E);
+    ikona_linia(x + 13, y + 15, x + 9, y + 19, 2, 0x0022C55E);
+    rysuj_prostokat(x + 16, y + 19, 8, 2, 0x00FFFFFF);
 }
 
 static void ikona_ustawienia(int x, int y)
 {
-    ikona_cien(x + 2, y + 2, 28, 28, 6);
-    ikona_rect(x + 2, y + 2, 28, 28, 6, 0x009CA3AF, 0x004B5563);
-    ikona_kolo(x + 16, y + 16, 7, 0x00E5E7EB, 0x009CA3AF);
-    ikona_kolo(x + 16, y + 16, 3, 0x00374151, 0x001F2937);
+    int cx = x + 16;
+    int cy = y + 16;
+    ikona_tafla(x, y, 0x00475569);
+    rysuj_prostokat(x + 14, y + 4, 4, 5, 0x00FFFFFF);
+    rysuj_prostokat(x + 14, y + 23, 4, 5, 0x00FFFFFF);
+    rysuj_prostokat(x + 4, y + 14, 5, 4, 0x00FFFFFF);
+    rysuj_prostokat(x + 23, y + 14, 5, 4, 0x00FFFFFF);
+    ikona_kolo(x + 8, y + 8, 3, 0x00FFFFFF);
+    ikona_kolo(x + 24, y + 8, 3, 0x00FFFFFF);
+    ikona_kolo(x + 8, y + 24, 3, 0x00FFFFFF);
+    ikona_kolo(x + 24, y + 24, 3, 0x00FFFFFF);
+    ikona_kolo(cx, cy, 9, 0x00FFFFFF);
+    ikona_kolo(cx, cy, 4, 0x00475569);
 }
 
 static void ikona_telefon(int x, int y)
 {
-    ikona_cien(x + 7, y + 1, 18, 30, 4);
-    ikona_rect(x + 7, y + 1, 18, 30, 4, 0x005B8DEB, 0x001E3A8A);
-    ikona_rect(x + 10, y + 5, 12, 21, 2, 0x00F8FAFC, 0x00DDE6F2);
-    ikona_wypelnij(x + 12, y + 8, 8, 2, 0x0086B7F5);
-    ikona_wypelnij(x + 12, y + 13, 8, 1, 0x00B8C6D9);
-    ikona_wypelnij(x + 12, y + 16, 6, 1, 0x00B8C6D9);
-    ikona_kolo(x + 16, y + 28, 1, 0x00FFFFFF, 0x00AFC1DC);
+    ikona_tafla(x, y, 0x0022C55E);
+    ikona_zaokr(x + 10, y + 5, 12, 22, 3, 0x00FFFFFF);
+    ikona_zaokr(x + 12, y + 8, 8, 14, 1, 0x0022C55E);
+    ikona_kolo(x + 16, y + 24, 1, 0x0022C55E);
+}
+
+/* WYLACZ: czerwony kafelek z bialym symbolem zasilania */
+static void ikona_wylacz(int x, int y)
+{
+    int cx = x + 16;
+    int cy = y + 16;
+    ikona_tafla(x, y, 0x00EF4444);
+    ikona_kolo(cx, cy, 9, 0x00FFFFFF);
+    ikona_kolo(cx, cy, 7, 0x00EF4444);
+    rysuj_prostokat(cx - 3, cy - 10, 6, 9, 0x00EF4444);   /* przerwa u gory */
+    rysuj_prostokat(cx - 2, cy - 10, 4, 8, 0x00FFFFFF);   /* kreska */
+}
+
+/* URUCHOM PONOWNIE: zielony kafelek z bialym lukiem i grotem */
+static void ikona_restart(int x, int y)
+{
+    int cx = x + 16;
+    int cy = y + 16;
+    ikona_tafla(x, y, 0x0022C55E);
+    ikona_kolo(cx, cy, 9, 0x00FFFFFF);
+    ikona_kolo(cx, cy, 7, 0x0022C55E);
+    rysuj_prostokat(cx + 1, cy - 10, 10, 9, 0x0022C55E);  /* przerwa */
+    rysuj_prostokat(cx + 3, cy - 11, 5, 4, 0x00FFFFFF);   /* grot */
 }
 
 /* ====================================================================
@@ -537,7 +415,7 @@ static struct okno *dock_okno_min(int j)
 #define DOCK_BLOK          44      /* bufor ikony: 32 px + zapas na cien */
 #define DOCK_BLOK_X        6
 #define DOCK_BLOK_Y        4
-#define DOCK_HOVER_MARGINES 6      /* zapas po bokach odswiezanego obszaru (cienie, krawedz szkla) */
+#define DOCK_HOVER_MARGINES 6      /* zapas po bokach odswiezanego obszaru (krawedz szkla) */
 
 struct dock_poz {
     int x;      /* lewa krawedz slotu */
@@ -557,8 +435,8 @@ static int dock_cache_ok;
 
 static void ikona_generyczna(int x, int y)
 {
-    ikona_cien(x + 1, y + 1, 30, 30, 7);
-    ikona_rect(x + 1, y + 1, 30, 30, 7, 0x006FB1FF, 0x001E4FA8);
+    ikona_tafla(x, y, 0x003B82F6);
+    ikona_zaokr(x + 10, y + 10, 12, 12, 3, 0x00FFFFFF);
 }
 
 static void dock_ikona_bezposrednio(int idx, int x, int y)

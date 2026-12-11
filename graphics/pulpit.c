@@ -479,34 +479,6 @@ static void p_rr(int x, int y, int w, int h, int r, uint32_t c1, uint32_t c2, in
     }
 }
 
-/* miekki cien pod ksztaltem */
-static void p_cien(int x, int y, int w, int h, int r)
-{
-    for (int g = 2; g >= 0; g--)
-        p_rr(x + 1 - g, y + 2 - g, w + 2 * g, h + 2 * g, r + g, KOLOR_CZARNY, KOLOR_CZARNY, 16, 0, 0, 0);
-}
-
-static void p_kolo(int cx, int cy, int r, uint32_t jasny, uint32_t ciemny)
-{
-    int hx = cx - r / 3;
-    int hy = cy - r / 3;
-    int md2 = 9 * r * r / 4;
-    if (md2 < 1) md2 = 1;
-    if (!klip_przecina(cx - r, cy - r, 2 * r + 1, 2 * r + 1)) return;
-    for (int dy = -r; dy <= r; dy++) {
-        for (int dx = -r; dx <= r; dx++) {
-            int d2 = dx * dx + dy * dy;
-            if (d2 > r * r) continue;
-            int ex = cx + dx - hx;
-            int ey = cy + dy - hy;
-            uint32_t c = mieszaj_kolor(jasny, ciemny, ex * ex + ey * ey, md2);
-            if (r > 1 && d2 > (r - 1) * (r - 1)) c = jasniej(c, -45);
-            p_put(cx + dx, cy + dy, c);
-        }
-    }
-}
-
-/* trojkat z wierzcholkiem u gory, przyciety do [xl, xr) */
 static void p_gora(int ax, int ay, int by, int hw, int xl, int xr, uint32_t c1, uint32_t c2)
 {
     int hgt = by - ay;
@@ -527,6 +499,52 @@ static void p_play(int x, int y, int w, int h, uint32_t c)
     for (int i = 0; i < w; i++) {
         int half = (h / 2) * (w - i) / w;
         for (int j = -half; j <= half; j++) p_put(x + i, y + h / 2 + j, c);
+    }
+}
+
+/* pokrycie piksela 0..255 (wspolrzedne w polowach piksela) */
+static int p_pokrycie(int dist2h, int r2h)
+{
+    int edge = r2h - pierw_int(dist2h);
+    int cov = (edge + 1) * 255 / 2;
+    if (cov < 0) cov = 0;
+    if (cov > 255) cov = 255;
+    return cov;
+}
+
+/* plaski zaokraglony prostokat z wygladzonymi rogami */
+static void p_zaokr(int x, int y, int w, int h, int r, uint32_t c)
+{
+    if (w <= 0 || h <= 0) return;
+    if (!klip_przecina(x, y, w, h)) return;
+    if (r < 0) r = 0;
+    for (int i = 0; i < h; i++) {
+        for (int j = 0; j < w; j++) {
+            int cx2 = -1, cy2 = -1, cov = 255;
+            if (j < r) cx2 = 2 * r;
+            else if (j >= w - r) cx2 = 2 * (w - r);
+            if (i < r) cy2 = 2 * r;
+            else if (i >= h - r) cy2 = 2 * (h - r);
+            if (cx2 >= 0 && cy2 >= 0) {
+                int dx = 2 * j + 1 - cx2;
+                int dy = 2 * i + 1 - cy2;
+                cov = p_pokrycie(dx * dx + dy * dy, 2 * r);
+            }
+            p_punkt(x + j, y + i, c, cov);
+        }
+    }
+}
+
+/* plaskie kolo; (cx, cy) to srodek w narozniku pikseli */
+static void p_kolo_plaski(int cx, int cy, int r, uint32_t c)
+{
+    if (!klip_przecina(cx - r - 1, cy - r - 1, 2 * r + 3, 2 * r + 3)) return;
+    for (int dy = -r - 1; dy <= r + 1; dy++) {
+        for (int dx = -r - 1; dx <= r + 1; dx++) {
+            int px = 2 * dx + 1;
+            int py = 2 * dy + 1;
+            p_punkt(cx + dx, cy + dy, c, p_pokrycie(px * px + py * py, 2 * r));
+        }
     }
 }
 
@@ -562,116 +580,68 @@ static void tekst_klip(int x, int y, const char *t, uint32_t kolor)
                 obraz[(uint32_t)yy * EKRAN_SZEROKOSC + (uint32_t)xx] = tekst_zapas[(yy - sy1) * 128 + (xx - sx1)];
 }
 
-/* ====================================================================
- * Ikony (48 x 48, rysowane proceduralnie)
- * ==================================================================== */
+#define IK_KAFEL_R 11
+
+static void ik_kafel(int ox, int oy, uint32_t c)
+{
+    p_zaokr(ox, oy, IKONA_ROZM, IKONA_ROZM, IK_KAFEL_R, c);
+}
+
 static void ik_folder(int ox, int oy)
 {
-    p_cien(ox + 2, oy + 9, 44, 34, 4);
-    p_rr(ox + 3, oy + 7, 21, 11, 3, 0x00F0B93F, 0x00C98A1A, 255, 0x009A6410, 255, 0);
-    p_rr(ox + 2, oy + 12, 44, 30, 4, 0x00E9AE33, 0x00B87612, 255, 0x00875A0E, 255, 0);
-    p_rr(ox + 7, oy + 14, 34, 20, 1, 0x00FFFFFF, 0x00DDE3EE, 255, 0x00A9B3C6, 255, 0);
-    p_hlinia(ox + 11, oy + 19, 26, 0x00A9B6CE, 255);
-    p_hlinia(ox + 11, oy + 23, 18, 0x00A9B6CE, 255);
-    p_rr(ox + 1, oy + 20, 46, 23, 4, 0x00FFDB78, 0x00F29E1E, 255, 0x00B8720F, 255, 60);
+    p_zaokr(ox + 4, oy + 10, 20, 9, 3, 0x000284C7);     /* zakladka */
+    p_zaokr(ox + 2, oy + 14, 44, 28, 6, 0x000EA5E9);    /* korpus */
 }
 
 static void ik_program(int ox, int oy)
 {
-    p_cien(ox + 3, oy + 3, 42, 42, 10);
-    p_rr(ox + 3, oy + 3, 42, 42, 10, 0x007CB8FF, 0x001B46A8, 255, 0x0012307A, 255, 70);
-    p_rr(ox + 9, oy + 11, 30, 26, 3, 0x00FFFFFF, 0x00DCE5F5, 255, 0x00334E8C, 255, 0);
-    p_rr(ox + 9, oy + 11, 30, 7, 3, 0x00A9C3F0, 0x006F93D8, 255, 0x00334E8C, 255, 0);
-    p_prost(ox + 12, oy + 13, 3, 3, 0x00FF5F57, 255);
-    p_prost(ox + 17, oy + 13, 3, 3, 0x00FEBC2E, 255);
-    p_prost(ox + 22, oy + 13, 3, 3, 0x0028C840, 255);
-    p_play(ox + 19, oy + 21, 11, 13, 0x002563EB);
+    ik_kafel(ox, oy, 0x006366F1);
+    p_play(ox + 18, oy + 14, 14, 20, KOLOR_BIALY);
 }
 
-/* wspolna kartka z zagietym rogiem; zwraca lewa krawedz kartki */
-static void ik_kartka(int ox, int oy)
+static void ik_paczka(int ox, int oy)
 {
-    int x0 = ox + 8;
-    int y0 = oy + 3;
-    int w = 32;
-    int h = 42;
-    int c = 10;
-    uint32_t kr = 0x008A94A8;
-    p_cien(x0, y0, w, h, 2);
-    for (int i = 0; i < h; i++) {
-        int wr = i < c ? w - (c - i) : w;
-        p_hlinia(x0, y0 + i, wr, mieszaj_kolor(0x00FFFFFF, 0x00E1E6F0, i, h - 1), 255);
-        p_put(x0, y0 + i, kr);
-        p_put(x0 + wr - 1, y0 + i, kr);
-    }
-    p_hlinia(x0, y0, w - c, kr, 255);
-    p_hlinia(x0, y0 + h - 1, w, kr, 255);
-    for (int i = 0; i < c; i++) {
-        int xs = x0 + w - c;
-        p_hlinia(xs, y0 + i, i + 1, 0x00D3DAE8, 255);
-        p_put(xs, y0 + i, kr);
-    }
-    p_hlinia(x0 + w - c, y0 + c - 1, c, kr, 255);
+    ik_kafel(ox, oy, 0x00F97316);
+    p_zaokr(ox + 11, oy + 13, 26, 24, 4, KOLOR_BIALY);
+    p_prost(ox + 22, oy + 13, 4, 24, 0x00FDBA74, 255);
 }
 
-static void ik_linie(int ox, int oy, int ile)
+static void ik_obraz(int ox, int oy)
 {
-    static const int sz[6] = {20, 20, 16, 20, 20, 10};
-    for (int k = 0; k < ile && k < 6; k++)
-        p_hlinia(ox + 13, oy + 19 + k * 4, sz[k], 0x00A9B6CE, 255);
+    ik_kafel(ox, oy, 0x000EA5E9);
+    p_kolo_plaski(ox + 34, oy + 14, 4, 0x00FDE047);
+    p_gora(ox + 17, oy + 19, oy + 38, 14, ox + 6, ox + 42, KOLOR_BIALY, KOLOR_BIALY);
+    p_gora(ox + 31, oy + 26, oy + 38, 10, ox + 6, ox + 42, 0x00BAE6FD, 0x00BAE6FD);
 }
 
 static void ik_tekst(int ox, int oy)
 {
-    ik_kartka(ox, oy);
-    ik_linie(ox, oy, 6);
+    ik_kafel(ox, oy, KOLOR_BIALY);
+    for (int k = 0; k < 5; k++)
+        p_prost(ox + 12, oy + 14 + k * 6, 24, 2, 0x0094A3B8, 255);
 }
 
 static void ik_inny(const struct pulp_ikona *ik, int ox, int oy)
 {
     static const uint32_t pal[6] = {0x003B82F6, 0x0010B981, 0x00F59E0B, 0x00EF4444, 0x008B5CF6, 0x0014B8A6};
-    ik_kartka(ox, oy);
-    if (!ik->ext[0]) {
-        ik_linie(ox, oy, 6);
-        return;
-    }
-    ik_linie(ox, oy, 2);
     int suma = 0;
-    char txt[4];
     int n = 0;
+    char txt[4];
+
+    ik_kafel(ox, oy, 0x0064748B);
+    p_zaokr(ox + 11, oy + 7, 26, 34, 4, KOLOR_BIALY);
+    for (int k = 0; k < 3; k++)
+        p_prost(ox + 15, oy + 14 + k * 5, 18, 2, 0x00CBD5E1, 255);
+
+    if (!ik->ext[0]) return;
+
     for (int i = 0; ik->ext[i]; i++) {
         suma += (int)ik->ext[i];
         if (n < 3) txt[n++] = ik->ext[i];
     }
     txt[n] = 0;
-    uint32_t c = pal[suma % 6];
-    p_rr(ox + 11, oy + 26, 26, 13, 3, jasniej(c, 35), jasniej(c, -35), 255, jasniej(c, -80), 255, 40);
+    p_zaokr(ox + 11, oy + 26, 26, 13, 3, pal[suma % 6]);
     tekst_klip(ox + 24 - n * 4, oy + 29, txt, KOLOR_BIALY);
-}
-
-static void ik_obraz(int ox, int oy)
-{
-    p_cien(ox + 3, oy + 8, 42, 32, 3);
-    p_rr(ox + 3, oy + 7, 42, 33, 3, 0x00FFFFFF, 0x00E6EAF2, 255, 0x008A94A8, 255, 0);
-    for (int i = 0; i < 27; i++)
-        p_hlinia(ox + 6, oy + 10 + i, 36, mieszaj_kolor(0x007DBBFF, 0x00DFF0FF, i, 26), 255);
-    p_kolo(ox + 34, oy + 17, 4, 0x00FFF6B0, 0x00FFC52E);
-    p_gora(ox + 17, oy + 20, oy + 36, 15, ox + 6, ox + 42, 0x006BC46A, 0x002F8F3C);
-    p_gora(ox + 31, oy + 25, oy + 36, 11, ox + 6, ox + 42, 0x004FB35B, 0x001F7A33);
-}
-
-static void ik_paczka(int ox, int oy)
-{
-    p_cien(ox + 4, oy + 12, 40, 32, 3);
-    p_rr(ox + 6, oy + 20, 36, 24, 2, 0x00E8BE86, 0x00B9803C, 255, 0x0080511F, 255, 40);
-    p_rr(ox + 4, oy + 12, 40, 10, 2, 0x00F0CC96, 0x00C99352, 255, 0x0080511F, 255, 50);
-    p_prost(ox + 21, oy + 13, 6, 30, 0x00F2DD9A, 255);
-    p_prost(ox + 21, oy + 13, 1, 30, 0x00D4BC72, 255);
-    p_prost(ox + 26, oy + 13, 1, 30, 0x00D4BC72, 255);
-    p_rr(ox + 9, oy + 27, 9, 7, 1, 0x00FFFFFF, 0x00E3E8F1, 255, 0x00A9B3C6, 255, 0);
-    p_kolo(ox + 38, oy + 36, 7, 0x0070E27B, 0x001E9B30);
-    p_prost(ox + 37, oy + 31, 2, 5, KOLOR_BIALY, 255);
-    for (int r = 0; r < 4; r++) p_hlinia(ox + 34 + r, oy + 36 + r, 8 - 2 * r, KOLOR_BIALY, 255);
 }
 
 /* wlasna ikona z pliku .IC: 32 x 32, 0x00FF00FF = przezroczysty */
@@ -679,7 +649,6 @@ static void ik_wlasna(const struct pulp_ikona *ik, int ox, int oy)
 {
     int bx = ox + 8;
     int by = oy + 8;
-    p_rr(bx + 3, by + 31, 26, 4, 2, KOLOR_CZARNY, KOLOR_CZARNY, 26, 0, 0, 0);
     for (int py = 0; py < 32; py++) {
         for (int px = 0; px < 32; px++) {
             uint32_t c = ik->ikona_dane[py][px] & 0x00FFFFFF;
