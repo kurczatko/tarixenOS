@@ -244,17 +244,37 @@ static void ustaw_status_bledu_elf(int blad)
     ustaw_status(tekst);
 }
 
-/* sekundy od polnocy; CZAS_BRAK gdy zegar jeszcze nic nie zwrocil */
 static int ekspl_sekundy(void)
 {
-    static int ostatni = CZAS_BRAK;
     char c[9];
-    if (zegar_pobierz(c)) {
-        ostatni = ((c[0] - '0') * 10 + (c[1] - '0')) * 3600 +
-                  ((c[3] - '0') * 10 + (c[4] - '0')) * 60 +
-                  (c[6] - '0') * 10 + (c[7] - '0');
-    }
-    return ostatni;
+    int gg, mm, ss;
+
+    if (!zegar_pobierz(c)) return CZAS_BRAK;
+    if (c[2] != ':' || c[5] != ':') return CZAS_BRAK;
+    if (c[0] < '0' || c[0] > '9' || c[1] < '0' || c[1] > '9') return CZAS_BRAK;
+    if (c[3] < '0' || c[3] > '9' || c[4] < '0' || c[4] > '9') return CZAS_BRAK;
+    if (c[6] < '0' || c[6] > '9' || c[7] < '0' || c[7] > '9') return CZAS_BRAK;
+
+    gg = (c[0] - '0') * 10 + (c[1] - '0');
+    mm = (c[3] - '0') * 10 + (c[4] - '0');
+    ss = (c[6] - '0') * 10 + (c[7] - '0');
+    return gg * 3600 + mm * 60 + ss;
+}
+
+/* Czy klik na element idx jest dwuklikiem.
+ * Dwa kliki na ten sam element w odstepie do 2 s to dwuklik.
+ * Gdy zegar nie dziala, drugi klik na ten sam element tez liczy sie
+ * jako dwuklik (zaznaczenie i przeciaganie dzialaja po pierwszym kliku). */
+static int czy_dwuklik(int idx, int teraz)
+{
+    int dt;
+
+    if (idx != ostatni_klik_idx) return 0;
+    if (teraz == CZAS_BRAK || ostatni_klik_t == CZAS_BRAK) return 1;
+
+    dt = teraz - ostatni_klik_t;
+    if (dt < 0) dt += 86400;            /* przejscie przez polnoc */
+    return dt <= 2;
 }
 
 static int widoczne_wiersze(void)
@@ -566,6 +586,8 @@ static void otworz_element(int idx)
         if (cd(nazwa) == 0) {
             wybrany_element = -1;
             przewiniecie = 0;
+        } else {
+            ustaw_status("BLAD: NIE MOZNA OTWORZYC");
         }
     } else if (ma_rozszerzenie(nazwa, ".C")) {
         kompiluj_i_uruchom(nazwa);
@@ -666,9 +688,7 @@ static void obsluz_klik_plikow(int px, int py)
             if (idx >= 0 && idx < liczba_plikow) {
                 const char *nazwa = lista_plikow[idx].name;
                 int teraz = ekspl_sekundy();
-                int dt = teraz - ostatni_klik_t;
-                int dwuklik = idx == ostatni_klik_idx && teraz != CZAS_BRAK &&
-                              ostatni_klik_t != CZAS_BRAK && dt >= 0 && dt <= 2;
+                int dwuklik = czy_dwuklik(idx, teraz);
 
                 ostatni_klik_idx = idx;
                 ostatni_klik_t = teraz;
