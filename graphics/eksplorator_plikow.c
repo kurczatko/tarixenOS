@@ -20,6 +20,10 @@
 #include <drivers/usb/storage/storage.h>
 #include <kernel/core/proces.h>
 #include <kernel/loader/loader.h>
+#include <kernel/sys/zegar.h>
+
+/* hak z pulpit.c: odswiezenie pulpitu po zmianie plikow */
+void pulp_zglosz_zmiane(void);
 
 /* ------------------------------------------------------------------ */
 /*  Stale layoutu (wszystko liczone wzgledem lewego-gornego rogu       */
@@ -82,6 +86,18 @@ static int urzadzenie = 0;          /* 0 dysk, 1 dyskietka, 2 cd, 3 usb */
 static int przewiniecie = 0;        /* indeks pierwszego widocznego wiersza */
 static int tresc_w = 300;           /* rozmiar zawartosci z ostatniego rysowania */
 static int tresc_h = 300;
+
+/* przeciaganie pliku na kosz (pulpit) */
+#define CZAS_BRAK (-100000)
+static uint8_t drag_aktywne;
+static int drag_sx;                 /* pozycja startowa na ekranie */
+static int drag_sy;
+static uint32_t drag_katalog;       /* katalog, z ktorego pochodzi plik */
+static char drag_nazwa[13];
+
+/* wykrywanie dwukliku w eksploratorze */
+static int ostatni_klik_idx = -1;
+static int ostatni_klik_t = CZAS_BRAK;
 
 enum typ_pliku {
     TYP_INNY = 0, TYP_TXT, TYP_C, TYP_OBRAZ, TYP_TSI, TYP_ELF, TYP_AUDIO
@@ -228,6 +244,19 @@ static void ustaw_status_bledu_elf(int blad)
     ustaw_status(tekst);
 }
 
+/* sekundy od polnocy; CZAS_BRAK gdy zegar jeszcze nic nie zwrocil */
+static int ekspl_sekundy(void)
+{
+    static int ostatni = CZAS_BRAK;
+    char c[9];
+    if (zegar_pobierz(c)) {
+        ostatni = ((c[0] - '0') * 10 + (c[1] - '0')) * 3600 +
+                  ((c[3] - '0') * 10 + (c[4] - '0')) * 60 +
+                  (c[6] - '0') * 10 + (c[7] - '0');
+    }
+    return ostatni;
+}
+
 static int widoczne_wiersze(void)
 {
     int r = (tresc_h - LIST_Y - FOOT_H) / ROW_H;
@@ -291,6 +320,61 @@ static void ustaw_urzadzenie(int dev)
     fs_reset_directory();
     wybrany_element = -1;
     przewiniecie = 0;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Przeciaganie na kosz                                               */
+/* ------------------------------------------------------------------ */
+
+/* Czy trwa przeciaganie pliku z tego okna (pulpit pyta przy ruchu i zwolnieniu). */
+int eksplorator_przeciaganie_aktywne(void)
+{
+    return drag_aktywne;
+}
+
+/* Wywolywane przez pulpit przy zwolnieniu przycisku (nad_koszem = 1, gdy kursor
+ * byl nad koszem). Usuwa plik tylko wtedy, gdy przeciagniecie bylo wyrazne
+ * (co najmniej kilka pikseli) i katalog nie zmienil sie w miedzyczasie. */
+void eksplorator_zakoncz_przeciaganie(int nad_koszem, int x, int y)
+{
+    int dx;
+    int dy;
+    if (!drag_aktywne) return;
+    drag_aktywne = 0;
+    if (!nad_koszem) return;
+
+    dx = x - drag_sx;
+    if (dx < 0) dx = -dx;
+    dy = y - drag_sy;
+    if (dy < 0) dy = -dy;
+    if (dx + dy < 6) return;
+
+    if (fs_get_current_dir() != drag_katalog) {
+        ustaw_status("BLAD: ZLE MIEJSCE");
+    } else if (delete_file(drag_nazwa) == 0) {
+        ustaw_status("USUNIETO");
+        wybrany_element = -1;
+    } else {
+        ustaw_status("NIE MOZNA USUNAC");
+    }
+    ogranicz_przewiniecie();
+    pulp_zglosz_zmiane();
+    okno_narysuj(&pliki);
+}
+
+/* Zapamietuje plik, ktory zaczeto przeciagac (wiersz idx, wspolrzedne ekranu). */
+static void drag_start(int idx, int px, int py)
+{
+    int i = 0;
+    drag_aktywne = 1;
+    drag_sx = pliki.x + px;
+    drag_sy = pliki.y + py;
+    drag_katalog = fs_get_current_dir();
+    while (i < 12 && lista_plikow[idx].name[i]) {
+        drag_nazwa[i] = lista_plikow[idx].name[i];
+        i++;
+    }
+    drag_nazwa[i] = 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -471,7 +555,7 @@ static void rysuj_zawartosc_plikow(int x, int y, int szerokosc, int wysokosc)
 /*  Akcje                                                              */
 /* ------------------------------------------------------------------ */
 
-/* Otwiera element od razu (Enter lub drugie klikniecie). */
+/* Otwiera element od razu (Enter lub dwuklik). */
 static void otworz_element(int idx)
 {
     const char *nazwa;
@@ -581,10 +665,23 @@ static void obsluz_klik_plikow(int px, int py)
             int idx = przewiniecie + (y - LIST_Y) / ROW_H;
             if (idx >= 0 && idx < liczba_plikow) {
                 const char *nazwa = lista_plikow[idx].name;
-                if (wybrany_element == idx) {
+                int teraz = ekspl_sekundy();
+                int dt = teraz - ostatni_klik_t;
+                int dwuklik = idx == ostatni_klik_idx && teraz != CZAS_BRAK &&
+                              ostatni_klik_t != CZAS_BRAK && dt >= 0 && dt <= 1;
+
+                ostatni_klik_idx = idx;
+                ostatni_klik_t = teraz;
+                wybrany_element = idx;
+
+                if (dwuklik) {
+                    /* dwuklik otwiera element, bez przeciagania */
+                    ostatni_klik_idx = -1;
+                    drag_aktywne = 0;
                     otworz_element(idx);
                 } else {
-                    wybrany_element = idx;
+                    /* pojedynczy klik: zaznaczenie i mozliwosc przeciagniecia na kosz */
+                    drag_start(idx, px, py);
                     /* pierwszy klik na .C od razu pokazuje kod w notatniku */
                     if (!lista_plikow[idx].is_directory && ma_rozszerzenie(nazwa, ".C"))
                         notatnik_otworz_plik(nazwa);
@@ -608,6 +705,9 @@ void eksplorator_plikow(void)
     wybrany_element = -1;
     tryb_tworz = 0;
     status_plikow[0] = 0;
+    drag_aktywne = 0;
+    ostatni_klik_idx = -1;
+    ostatni_klik_t = CZAS_BRAK;
     okno_stworz(&pliki, 300, 300, 340, 320, "Pliki", rysuj_zawartosc_plikow);
     proces_rejestruj_okno("PLIKI", &pliki);
     okno_ustaw_obsluge_klikniecia(&pliki, obsluz_klik_plikow);

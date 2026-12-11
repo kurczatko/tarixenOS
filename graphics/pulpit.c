@@ -21,7 +21,7 @@ extern uint32_t *obraz;
 extern int menu_start_czy_w_docku(int x, int y);
 extern int tryb_klasyczny;
 
-/* wywolywane z rysowanie.c przy kazdym odtwarzaniu tla */
+/* wywolywane z rysowie.c przy kazdym odtwarzaniu tla */
 void pulp_rysuj_ikony_w_obszarze(int x, int y, int w, int h);
 
 /* dodatkowe API (np. dla klawiatury) */
@@ -29,6 +29,11 @@ void pulp_zaznacz_wszystko(void);
 void pulp_odznacz_wszystko(void);
 int pulp_liczba_zaznaczonych(void);
 void pulp_otworz_zaznaczona(void);
+
+/* haki z eksploratora plikow (przeciaganie na kosz) i z moj_komputer.c */
+extern int eksplorator_przeciaganie_aktywne(void);
+extern void eksplorator_zakoncz_przeciaganie(int nad_koszem, int x, int y);
+extern void moj_komputer_otworz(void);
 
 /* --- uklad gornego paska i docka (musi byc zgodny z okno.c / menu_start.c) --- */
 #ifndef PASEK_GORNY_WYSOKOSC
@@ -64,7 +69,9 @@ enum {
     TYP_PACZKA,
     TYP_OBRAZ,
     TYP_TEKST,
-    TYP_INNY
+    TYP_INNY,
+    TYP_KOMPUTER,      /* ikona systemowa: Moj komputer */
+    TYP_KOSZ           /* ikona systemowa: Kosz */
 };
 
 enum {
@@ -72,7 +79,8 @@ enum {
     T_IKONA_CZEKA,     /* wcisnieto na ikonie, jeszcze nie ruszono */
     T_PRZECIAGANIE,    /* przeciaganie zaznaczonych ikon */
     T_PUSTE_CZEKA,     /* wcisnieto na pustym pulpicie */
-    T_RAMKA            /* rysowanie ramki zaznaczenia */
+    T_RAMKA,           /* rysowanie ramki zaznaczenia */
+    T_SYS_CZEKA        /* wcisnieto na ikonie systemowej */
 };
 
 struct pulp_ikona {
@@ -126,6 +134,16 @@ static int ramka_w;
 static int ramka_h;
 
 static uint8_t pulp_trzeba_odswiezyc = 0;
+
+/* ikony systemowe: zawsze w ostatniej kolumnie siatki (Kosz na dole, Moj komputer na gorze) */
+#define SYS_KOMPUTER 0
+#define SYS_KOSZ     1
+#define SYS_LICZBA   2
+static struct pulp_ikona sys_ikony[SYS_LICZBA];
+static int sys_press = -1;
+static int sys_ostatni_klik = -1;
+static int sys_klik_czas;
+static int sys_kosz_podswietlony;
 
 /* ====================================================================
  * Male narzedzia
@@ -248,7 +266,8 @@ static int dol_pulpitu(void)
 
 static int siatka_kol(void)
 {
-    int n = (EKRAN_SZEROKOSC - 2 * SIATKA_X0) / KOM_W;
+    /* ostatnia kolumna jest zarezerwowana dla ikon systemowych */
+    int n = (EKRAN_SZEROKOSC - 2 * SIATKA_X0) / KOM_W - 1;
     if (n < 1) n = 1;
     if (n > SIATKA_MAX_KOL) n = SIATKA_MAX_KOL;
     return n;
@@ -290,6 +309,40 @@ static int x_z_kol(int k)
 static int y_z_wier(int w)
 {
     return SIATKA_Y0 + w * KOM_H;
+}
+
+/* kolumna dla ikon systemowych: ostatnia pelna kolumna ekranu */
+static int sys_kolumna(void)
+{
+    int k = (EKRAN_SZEROKOSC - 2 * SIATKA_X0) / KOM_W - 1;
+    if (k < 0) k = 0;
+    return k;
+}
+
+static void sys_ustaw(struct pulp_ikona *ik, const char *nazwa, const char *etykieta,
+                      int typ, int kol, int wier)
+{
+    int i = 0;
+    while (nazwa[i] && i < 12) { ik->nazwa[i] = nazwa[i]; i++; }
+    ik->nazwa[i] = 0;
+    i = 0;
+    while (etykieta[i] && i < 11) { ik->etykieta[i] = etykieta[i]; i++; }
+    ik->etykieta[i] = 0;
+    ik->etykieta_dl = i;
+    ik->typ = (uint8_t)typ;
+    ik->ext[0] = 0;
+    ik->jest_folder = 0;
+    ik->jest_program = 0;
+    ik->ikona_ma_dane = 0;
+    ik->x = x_z_kol(kol);
+    ik->y = y_z_wier(wier);
+}
+
+static void sys_ikony_init(void)
+{
+    int kol = sys_kolumna();
+    sys_ustaw(&sys_ikony[SYS_KOMPUTER], "Moj komputer", "Moj komp.", TYP_KOMPUTER, kol, 0);
+    sys_ustaw(&sys_ikony[SYS_KOSZ], "Kosz", "Kosz", TYP_KOSZ, kol, siatka_wier() - 1);
 }
 
 /* ====================================================================
@@ -580,6 +633,9 @@ static void tekst_klip(int x, int y, const char *t, uint32_t kolor)
                 obraz[(uint32_t)yy * EKRAN_SZEROKOSC + (uint32_t)xx] = tekst_zapas[(yy - sy1) * 128 + (xx - sx1)];
 }
 
+/* ====================================================================
+ * Ikony (48 x 48, plaskie kafelki z zaokraglonymi rogami)
+ * ==================================================================== */
 #define IK_KAFEL_R 11
 
 static void ik_kafel(int ox, int oy, uint32_t c)
@@ -658,10 +714,47 @@ static void ik_wlasna(const struct pulp_ikona *ik, int ox, int oy)
     }
 }
 
+/* Moj komputer: monitor z podstawa */
+static void ik_komputer(int ox, int oy)
+{
+    ik_kafel(ox, oy, 0x003B82F6);
+    p_zaokr(ox + 8, oy + 10, 32, 22, 3, KOLOR_BIALY);
+    p_zaokr(ox + 11, oy + 13, 26, 14, 2, 0x0093C5FD);
+    p_zaokr(ox + 19, oy + 32, 10, 4, 1, KOLOR_BIALY);
+    p_zaokr(ox + 14, oy + 36, 20, 3, 1, KOLOR_BIALY);
+}
+
+/* Kosz: puszka z pokrywa; podswietlony na czerwono, gdy nad nim jest przeciagany plik */
+static void ik_kosz(int ox, int oy)
+{
+    ik_kafel(ox, oy, sys_kosz_podswietlony ? 0x00EF4444 : 0x0064748B);
+    p_zaokr(ox + 11, oy + 9, 26, 4, 2, KOLOR_BIALY);       /* pokrywa */
+    p_zaokr(ox + 19, oy + 6, 10, 4, 2, KOLOR_BIALY);       /* uchwyt */
+    p_zaokr(ox + 14, oy + 15, 20, 23, 3, KOLOR_BIALY);     /* korpus */
+    p_prost(ox + 19, oy + 19, 2, 15, 0x0094A3B8, 255);
+    p_prost(ox + 23, oy + 19, 2, 15, 0x0094A3B8, 255);
+    p_prost(ox + 27, oy + 19, 2, 15, 0x0094A3B8, 255);
+}
+
 static int w_ikonie(const struct pulp_ikona *ik, int x, int y)
 {
     return x >= ik->x + 4 && x < ik->x + KOM_W - 4 &&
            y >= ik->y + 2 && y < ik->y + KOM_H - 8;
+}
+
+/* czy punkt lezy na ikonie systemowej: 0 = Moj komputer, 1 = Kosz, -1 = zadna */
+static int sys_trafienie(int x, int y)
+{
+    for (int i = 0; i < SYS_LICZBA; i++)
+        if (w_ikonie(&sys_ikony[i], x, y)) return i;
+    return -1;
+}
+
+/* czy punkt lezy na koszu (cala komorka) */
+static int kosz_trafiony(int x, int y)
+{
+    const struct pulp_ikona *k = &sys_ikony[SYS_KOSZ];
+    return x >= k->x && x < k->x + KOM_W && y >= k->y && y < k->y + KOM_H;
 }
 
 static void rysuj_ikone_pulp(const struct pulp_ikona *ik)
@@ -679,12 +772,14 @@ static void rysuj_ikone_pulp(const struct pulp_ikona *ik)
         ik_wlasna(ik, ox, oy);
     } else {
         switch (ik->typ) {
-        case TYP_FOLDER:  ik_folder(ox, oy); break;
-        case TYP_PROGRAM: ik_program(ox, oy); break;
-        case TYP_PACZKA:  ik_paczka(ox, oy); break;
-        case TYP_OBRAZ:   ik_obraz(ox, oy); break;
-        case TYP_TEKST:   ik_tekst(ox, oy); break;
-        default:          ik_inny(ik, ox, oy); break;
+        case TYP_FOLDER:   ik_folder(ox, oy); break;
+        case TYP_PROGRAM:  ik_program(ox, oy); break;
+        case TYP_PACZKA:   ik_paczka(ox, oy); break;
+        case TYP_OBRAZ:    ik_obraz(ox, oy); break;
+        case TYP_TEKST:    ik_tekst(ox, oy); break;
+        case TYP_KOMPUTER: ik_komputer(ox, oy); break;
+        case TYP_KOSZ:     ik_kosz(ox, oy); break;
+        default:           ik_inny(ik, ox, oy); break;
         }
     }
 
@@ -715,7 +810,6 @@ static void rysuj_ramke_zaznaczenia(void)
 void pulp_rysuj_ikony_w_obszarze(int x, int y, int w, int h)
 {
     if (w <= 0 || h <= 0) return;
-    if (liczba_ikon <= 0 && !ramka_aktywna) return;
     klip_pulp(x, y, w, h);
     if (kx2 <= kx1 || ky2 <= ky1) return;
 
@@ -730,6 +824,8 @@ void pulp_rysuj_ikony_w_obszarze(int x, int y, int w, int h)
         if (!ikony[i].przeciagana) rysuj_ikone_pulp(&ikony[i]);
     for (int i = 0; i < liczba_ikon; i++)
         if (ikony[i].przeciagana) rysuj_ikone_pulp(&ikony[i]);
+    for (int i = 0; i < SYS_LICZBA; i++)
+        rysuj_ikone_pulp(&sys_ikony[i]);
     rysuj_ramke_zaznaczenia();
 }
 
@@ -1063,6 +1159,7 @@ static void anuluj_interakcje(void)
 {
     tryb = T_BRAK;
     press_ikona = -1;
+    sys_press = -1;
     ramka_aktywna = 0;
     for (int i = 0; i < liczba_ikon; i++) ikony[i].przeciagana = 0;
 }
@@ -1074,6 +1171,8 @@ static void pulp_laduj_ikony(void)
     int stare_n = liczba_ikon;
     uint32_t stary_dir = fs_get_current_dir();
     int n;
+
+    sys_ikony_init();
 
     for (int i = 0; i < stare_n; i++) {
         for (int j = 0; j < 13; j++) stare_nazwy[i][j] = ikony[i].nazwa[j];
@@ -1126,8 +1225,24 @@ static void pulp_laduj_ikony(void)
 /* ====================================================================
  * Zaznaczanie
  * ==================================================================== */
+static void ustaw_zaznaczenie_tylko(int idx);
+
+static void pend_flush_wrapper(void) { }
+
+/* odznacza ikony systemowe (bez odswiezania - robi to wywolujacy) */
+static void sys_odznacz(void)
+{
+    for (int i = 0; i < SYS_LICZBA; i++) {
+        if (sys_ikony[i].zaznaczona) {
+            sys_ikony[i].zaznaczona = 0;
+            pend_dodaj_komorke(sys_ikony[i].x, sys_ikony[i].y);
+        }
+    }
+}
+
 static void ustaw_zaznaczenie_tylko(int idx)
 {
+    sys_odznacz();
     for (int i = 0; i < liczba_ikon; i++) {
         uint8_t nowa = (uint8_t)(i == idx);
         if (ikony[i].zaznaczona != nowa) {
@@ -1196,6 +1311,13 @@ static void otworz_ikone(int i)
     }
 }
 
+/* dwuklik na ikonie systemowej */
+static void sys_otworz(int i)
+{
+    if (i == SYS_KOMPUTER) moj_komputer_otworz();
+    /* Kosz: brak akcji po dwukliku, pliki przeciaga sie na niego z menedzera */
+}
+
 void pulp_otworz_zaznaczona(void)
 {
     for (int i = 0; i < liczba_ikon; i++) {
@@ -1213,6 +1335,8 @@ void pulp_init(void)
 {
     anuluj_interakcje();
     liczba_ikon = 0;
+    for (int i = 0; i < SYS_LICZBA; i++) sys_ikony[i].zaznaczona = 0;
+    sys_ikony_init();
     pulp_laduj_ikony();
     odswiez_caly_pulpit();
 }
@@ -1256,6 +1380,11 @@ void pulp_przelicz_uklad(void)
  * ==================================================================== */
 int pulp_mouse_press(int x, int y)
 {
+    int s;
+
+    /* zgubione zwolnienie przeciagania z eksploratora - sprzatamy bez upuszczania */
+    if (eksplorator_przeciaganie_aktywne()) eksplorator_zakoncz_przeciaganie(0, x, y);
+
     if (tryb != T_BRAK) {
         /* zgubione zwolnienie przycisku - sprzatamy po poprzedniej interakcji */
         int bylo_ramki = ramka_aktywna;
@@ -1272,6 +1401,18 @@ int pulp_mouse_press(int x, int y)
     press_x = x;
     press_y = y;
 
+    /* ikony systemowe: Moj komputer, Kosz */
+    s = sys_trafienie(x, y);
+    if (s >= 0) {
+        ustaw_zaznaczenie_tylko(-1);
+        sys_ikony[s].zaznaczona = 1;
+        pend_dodaj_komorke(sys_ikony[s].x, sys_ikony[s].y);
+        pend_flush();
+        sys_press = s;
+        tryb = T_SYS_CZEKA;
+        return 1;
+    }
+
     for (int i = liczba_ikon - 1; i >= 0; i--) {
         if (!w_ikonie(&ikony[i], x, y)) continue;
         press_ikona = i;
@@ -1284,7 +1425,7 @@ int pulp_mouse_press(int x, int y)
     press_ikona = -1;
     tryb = T_PUSTE_CZEKA;
     ostatni_klik_ikona = -1;
-    if (pulp_liczba_zaznaczonych() > 0) ustaw_zaznaczenie_tylko(-1);
+    ustaw_zaznaczenie_tylko(-1);
     return 1;
 }
 
@@ -1414,6 +1555,16 @@ static void ramka_ruch(int mx, int my)
 
 void pulp_mouse_ruch(int x, int y)
 {
+    /* podswietlenie kosza podczas przeciagania pliku z eksploratora */
+    if (eksplorator_przeciaganie_aktywne()) {
+        int nad = kosz_trafiony(x, y);
+        if (nad != sys_kosz_podswietlony) {
+            sys_kosz_podswietlony = nad;
+            pend_dodaj_komorke(sys_ikony[SYS_KOSZ].x, sys_ikony[SYS_KOSZ].y);
+            pend_flush();
+        }
+    }
+
     if (tryb == T_BRAK) return;
 
     if (tryb == T_IKONA_CZEKA) {
@@ -1445,8 +1596,15 @@ void pulp_mouse_ruch(int x, int y)
 
 void pulp_mouse_release(int x, int y)
 {
-    (void)x;
-    (void)y;
+    /* upuszczenie pliku z eksploratora: na koszu usuwa plik, gdziekolwiek indziej nic nie robi */
+    if (eksplorator_przeciaganie_aktywne()) {
+        int nad = kosz_trafiony(x, y);
+        sys_kosz_podswietlony = 0;
+        eksplorator_zakoncz_przeciaganie(nad, x, y);
+        pend_dodaj_komorke(sys_ikony[SYS_KOSZ].x, sys_ikony[SYS_KOSZ].y);
+        pend_flush();
+        return;
+    }
 
     if (tryb == T_PRZECIAGANIE) {
         int dotyka;
@@ -1463,6 +1621,25 @@ void pulp_mouse_release(int x, int y)
         dotyka = pend_flush();
         if (dotyka && okno_liczba_okien() > 0) okno_odrysuj_wszystkie();
         ikony_zapisz_uklad();
+        return;
+    }
+
+    if (tryb == T_SYS_CZEKA) {
+        int i = sys_press;
+        tryb = T_BRAK;
+        sys_press = -1;
+        if (i < 0) return;
+        if (sys_ostatni_klik == i) {
+            int dt = czas_sekundy() - sys_klik_czas;
+            if (dt < 0) dt += 86400;
+            if (dt <= 1) {
+                sys_ostatni_klik = -1;
+                sys_otworz(i);
+                return;
+            }
+        }
+        sys_ostatni_klik = i;
+        sys_klik_czas = czas_sekundy();
         return;
     }
 

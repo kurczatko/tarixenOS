@@ -1236,3 +1236,34 @@ int fs_zapisz_nowy_plik(const char *name, const char *data, uint32_t size)
     }
     return 0;
 }
+
+/* Pojemnosc biezacego woluminu w sektorach po 512 B.
+ * Liczy wolne klastry, czytajac pierwsza kopie FAT wprost z urzadzenia
+ * (bez zmiany biezacego katalogu i bez zasmiecania cache). Zwraca 0 przy sukcesie. */
+int fs_statystyki_sektory(uint32_t *calkowite, uint32_t *wolne)
+{
+    char buf[SECTOR_SIZE];
+    uint32_t wolne_klastry = 0;
+    uint32_t last;
+    if (!calkowite || !wolne || fs_use_cdrom || !FS_READY()) return -1;
+
+    fat_flush_cache();
+    last = total_clusters + 2;
+    for (uint32_t s = 0; s < bpb.fat_size; s++) {
+        if (s * 128 >= last) break;
+        if (dev_read_raw(fat_start + s, 1, buf)) return -1;
+        for (uint32_t i = 0; i < 128; i++) {
+            uint32_t c = s * 128 + i;
+            const uint8_t *p = (const uint8_t *)buf + i * 4;
+            uint32_t v;
+            if (c < 2) continue;
+            if (c >= last) break;
+            v = ((uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+                 ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24)) & 0x0FFFFFFFu;
+            if (v == FAT32_FREE) wolne_klastry++;
+        }
+    }
+    *calkowite = total_clusters * bpb.sectors_per_cluster;
+    *wolne = wolne_klastry * bpb.sectors_per_cluster;
+    return 0;
+}
