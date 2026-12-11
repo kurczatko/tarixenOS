@@ -5,6 +5,7 @@ KERNEL_SECTORS      equ 1536
 KERNEL_START_LBA    equ 126000
 STAGE2_LBA          equ 8
 STAGE2_SECTORS      equ 4
+MAX_CHUNK           equ 127          ; max sektorow na jedno wywlanie
 CODE_SEG            equ 0x08
 DATA_SEG            equ 0x10
 
@@ -74,36 +75,58 @@ stage2:
     xor ax, ax
     mov es, ax
 
-    mov cx, KERNEL_SECTORS / 32
+    mov word [sectors_left], KERNEL_SECTORS
     mov dword [dest_addr], 0x100000
     mov dword [dap_lba_low], KERNEL_START_LBA
+    mov dword [dap_lba_high], 0
 
 read_kernel_loop:
-    push cx
+    mov ax, [sectors_left]
+    test ax, ax
+    jz kernel_loaded
+
+    cmp ax, MAX_CHUNK
+    jbe .chunk_ok
+    mov ax, MAX_CHUNK
+.chunk_ok:
+    mov [chunk_sectors], ax
+    mov [dap_count], ax
+
+    ; odczyt czesci z dysku do bufora 
     mov dl, [boot_drive]
     mov si, disk_address_packet
     mov ah, 0x42
     int 0x13
     jc disk_error
 
+    ; ustawienie bazy gdt do kopiowania
     mov eax, [dest_addr]
     mov [dst_base_lo], ax
     shr eax, 16
     mov [dst_base_hi], al
 
+    movzx ecx, word [chunk_sectors]
+    shl ecx, 8
+
+    ; kopiowanie z 0x10000 do dest_addr
     xor ax, ax
     mov es, ax
     mov si, copy_gdt
-    mov cx, 0x2000
     mov ah, 0x87
     int 0x15
     jc disk_error
 
-    add dword [dest_addr], 0x4000
-    add dword [dap_lba_low], 32
-    pop cx
-    loop read_kernel_loop
+    ; przesuniecie wskaznikow
+    movzx eax, word [chunk_sectors]
+    add [dap_lba_low], eax
+    shl eax, 9                       ; * 512 bajtow
+    add [dest_addr], eax
 
+    mov ax, [chunk_sectors]
+    sub [sectors_left], ax
+    jmp read_kernel_loop
+
+kernel_loaded:
     in al, 0x92
     or al, 2
     and al, 0xFE
@@ -114,28 +137,36 @@ read_kernel_loop:
     mov eax, cr0
     or eax, 0x1
     mov cr0, eax
-    jmp CODE_SEG:protected_mode
+    jmp dword CODE_SEG:protected_mode
 
-dest_addr  dd 0
+; dane
+
+dest_addr      dd 0
+sectors_left   dw 0
+chunk_sectors  dw 0
 
 disk_address_packet:
     db 0x10
     db 0
-    dw 32
-    dw 0x0000
-    dw 0x1000
+dap_count:
+    dw 0
+    dw 0x0000                        ; offset bufora
+    dw 0x1000                        ; segment bufora -> 0x10000
 dap_lba_low:
     dd KERNEL_START_LBA
+dap_lba_high:
     dd 0
 
 copy_gdt:
     dq 0
     dq 0
+    ; zrodlo: baza 0x010000
     dw 0xFFFF
     dw 0x0000
     db 0x01
     db 0x93
     dw 0
+    ; cel: baza ustawiana dynamicznie
     dw 0xFFFF
 dst_base_lo:
     dw 0
@@ -149,8 +180,8 @@ dst_base_hi:
 align 8
 gdt_start:
     dq 0x0000000000000000
-    dq 0x00CF9A000000FFFF
-    dq 0x00CF92000000FFFF
+    dq 0x00CF9A000000FFFF            ; kod 32-bit
+    dq 0x00CF92000000FFFF            ; dane 32-bit
 gdt_end:
 
 gdt_descriptor:
