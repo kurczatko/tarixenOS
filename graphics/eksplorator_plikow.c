@@ -31,10 +31,10 @@ void pulp_zglosz_zmiane(void);
 /* ------------------------------------------------------------------ */
 
 /* Przesuniecie miedzy wspolrzednymi klikniecia a obszarem zawartosci.
- * Wziete z oryginalnego kodu (przyciski rysowane w y+14 klikalo sie od
- * y=52, x od 16). Jesli klikniecia trafiaja "obok", popraw tylko te dwie. */
-#define ORG_X      16
-#define ORG_Y      38
+ * Zawartosc okna zaczyna sie w oknie na pozycji (8, 30).
+ * Wzorowane na okno.c:330-331. */
+#define ORG_X      8
+#define ORG_Y      30
 
 #define CHAR_W     8      /* szerokosc znaku czcionki chicago (przyblizona) */
 
@@ -668,7 +668,7 @@ static void obsluz_klik_plikow(int px, int py)
                 int teraz = ekspl_sekundy();
                 int dt = teraz - ostatni_klik_t;
                 int dwuklik = idx == ostatni_klik_idx && teraz != CZAS_BRAK &&
-                              ostatni_klik_t != CZAS_BRAK && dt >= 0 && dt <= 1;
+                              ostatni_klik_t != CZAS_BRAK && dt >= 0 && dt <= 2;
 
                 ostatni_klik_idx = idx;
                 ostatni_klik_t = teraz;
@@ -677,6 +677,7 @@ static void obsluz_klik_plikow(int px, int py)
                 if (dwuklik) {
                     /* dwuklik otwiera element, bez przeciagania */
                     ostatni_klik_idx = -1;
+                    ostatni_klik_t = CZAS_BRAK;
                     drag_aktywne = 0;
                     otworz_element(idx);
                 } else {
