@@ -15,6 +15,7 @@
 #include <kernel/loader/loader.h>
 #include <kernel/sys/zegar.h>
 #include <graphics/eksplorator_plikow.h>
+#include <user/konta.h>
 
 extern void zainstaluj_pakiet_tsi(const char *nazwa_pliku);
 extern uint32_t *obraz;
@@ -805,7 +806,7 @@ static void rysuj_ramke_zaznaczenia(void)
     p_prost(ramka_x + ramka_w - 1, ramka_y, 1, ramka_h, 0x0060A5FA, 220);
 }
 
-/* Hak wywolywany z rysowanie.c (odtworz_fragment_tla_bufor): ikony sa czescia
+/* Hak wywolywany z rysowie.c (odtworz_fragment_tla_bufor): ikony sa czescia
  * sceny, wiec zawsze leza nad tapeta, a pod oknami i dockiem. */
 void pulp_rysuj_ikony_w_obszarze(int x, int y, int w, int h)
 {
@@ -964,14 +965,33 @@ static void odswiez_caly_pulpit(void)
 }
 
 /* ====================================================================
+ * Katalog domowy
+ *
+ * Pulpit i jego pliki (PULPIT, UKLAD.CFG) zawsze leza w katalogu domowym
+ * zalogowanego uzytkownika. Najpierw wracamy na dysk systemowy (zmiana
+ * napedu resetuje katalog), dopiero potem wchodzimy do domu.
+ * ==================================================================== */
+static void pulp_przejdz_do_domu(void)
+{
+    if (fs_is_floppy()) fs_set_device_floppy(0);
+    if (fs_is_cdrom()) fs_set_device_cdrom(0);
+    if (fs_is_usb()) fs_set_device_usb(0);
+    konta_wejdz_do_domu();
+}
+
+/* ====================================================================
  * Uklad zapisany w UKLAD.CFG
  * ==================================================================== */
 int ikony_wczytaj_uklad(void)
 {
-    fs_reset_directory();
     char buf[1024];
-    int n = read_file(PLIK_UKLAD, buf, sizeof(buf) - 1);
+    int n;
+
     saved_count = 0;
+    if (!konta_czy_zalogowano()) return 0;
+
+    pulp_przejdz_do_domu();
+    n = read_file(PLIK_UKLAD, buf, sizeof(buf) - 1);
     if (n <= 0) return 0;
     buf[n] = 0;
     char *p = buf;
@@ -999,6 +1019,9 @@ void ikony_zapisz_uklad(void)
 {
     char buf[1024];
     int pos = 0;
+
+    if (!konta_czy_zalogowano()) return;
+
     for (int i = 0; i < liczba_ikon; i++) {
         int j = 0;
         if (pos > 960) break;
@@ -1015,7 +1038,7 @@ void ikony_zapisz_uklad(void)
         buf[pos++] = '\n';
     }
     buf[pos] = 0;
-    fs_reset_directory();
+    pulp_przejdz_do_domu();
     if (write_file(PLIK_UKLAD, buf, (uint32_t)pos) != 0) {
         if (create_file(PLIK_UKLAD, (uint32_t)pos) != 0 ||
             write_file(PLIK_UKLAD, buf, (uint32_t)pos) != 0) {
@@ -1025,7 +1048,7 @@ void ikony_zapisz_uklad(void)
 }
 
 /* ====================================================================
- * Ladowanie ikon z katalogu "pulpit"
+ * Ladowanie ikon z katalogu "PULPIT" uzytkownika
  * ==================================================================== */
 static uint32_t podpis_listy(int n)
 {
@@ -1043,7 +1066,13 @@ static uint32_t pulpit_podpis(int *wpisy)
 {
     uint32_t stary_dir = fs_get_current_dir();
     int n;
-    fs_reset_directory();
+
+    if (!konta_czy_zalogowano()) {
+        *wpisy = 0;
+        return 0;
+    }
+
+    pulp_przejdz_do_domu();
     if (cd("pulpit") != 0) {
         fs_set_current_dir(stary_dir);
         *wpisy = 0;
@@ -1181,9 +1210,16 @@ static void pulp_laduj_ikony(void)
     anuluj_interakcje();
     ostatni_klik_ikona = -1;
 
-    fs_reset_directory();
-    ikony_wczytaj_uklad();          /* czyta UKLAD.CFG z roota */
-    fs_reset_directory();
+    /* bez zalogowania nie ma pulpitu: brak ikon, zadnego tworzenia katalogow */
+    if (!konta_czy_zalogowano()) {
+        liczba_ikon = 0;
+        ostatni_podpis = 0;
+        ostatnie_wpisy = 0;
+        return;
+    }
+
+    ikony_wczytaj_uklad();          /* czyta UKLAD.CFG z katalogu domowego */
+    pulp_przejdz_do_domu();
     if (cd("pulpit") != 0) {
         create_dir("pulpit");
         cd("pulpit");
@@ -1226,8 +1262,6 @@ static void pulp_laduj_ikony(void)
  * Zaznaczanie
  * ==================================================================== */
 static void ustaw_zaznaczenie_tylko(int idx);
-
-static void pend_flush_wrapper(void) { }
 
 /* odznacza ikony systemowe (bez odswiezania - robi to wywolujacy) */
 static void sys_odznacz(void)
@@ -1290,7 +1324,7 @@ static void otworz_ikone(int i)
     typ = ikony[i].typ;
 
     stary_dir = fs_get_current_dir();
-    fs_reset_directory();
+    pulp_przejdz_do_domu();
     cd("pulpit");
     if (typ == TYP_FOLDER) {
         cd(nazwa);

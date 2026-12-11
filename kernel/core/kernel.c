@@ -61,6 +61,7 @@
 #include <kernel/memory/gdt.h>
 #include <kernel/memory/idt.h>
 #include <user/tapeta.h>
+#include <user/konta.h>
 #include <drivers/karty_graficzne/radeon_rx_9070_xt.h>
 #include <graphics/podzespoly.h>
 #include <graphics/eksplorator_plikow.h>
@@ -326,6 +327,9 @@ void __attribute__((section(".text.entry"))) kernel_main(void)
     kprint("i");
     ustaw_status_internetu(net_ready());
 
+    /* ekran logowania (albo tworzenia pierwszego konta) przed pulpitem */
+    konta_start_systemu();
+
     dzwiek_startowy();
 
     kprint("system doszedl do glownej petli");
@@ -374,7 +378,7 @@ void __attribute__((section(".text.entry"))) kernel_main(void)
 
         uint8_t win = keyboard_windows_pressed();
         win |= usb_keyboard_windows_pressed();
-        if (win) {
+        if (win && konta_czy_zalogowano()) {
             menu_start_przelacz();
         }
 

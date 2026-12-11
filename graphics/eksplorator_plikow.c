@@ -21,9 +21,13 @@
 #include <kernel/core/proces.h>
 #include <kernel/loader/loader.h>
 #include <kernel/sys/zegar.h>
+#include <user/konta.h>
 
 /* hak z pulpit.c: odswiezenie pulpitu po zmianie plikow */
 void pulp_zglosz_zmiane(void);
+
+/* prototyp na wypadek starszej wersji konta.h w projekcie */
+uint32_t konta_klaster_domowy(void);
 
 /* ------------------------------------------------------------------ */
 /*  Stale layoutu (wszystko liczone wzgledem lewego-gornego rogu       */
@@ -31,10 +35,10 @@ void pulp_zglosz_zmiane(void);
 /* ------------------------------------------------------------------ */
 
 /* Przesuniecie miedzy wspolrzednymi klikniecia a obszarem zawartosci.
- * Zawartosc okna zaczyna sie w oknie na pozycji (8, 30).
- * Wzorowane na okno.c:330-331. */
-#define ORG_X      8
-#define ORG_Y      30
+ * Wziete z oryginalnego kodu (przyciski rysowane w y+14 klikalo sie od
+ * y=52, x od 16). Jesli klikniecia trafiaja "obok", popraw tylko te dwie. */
+#define ORG_X      16
+#define ORG_Y      38
 
 #define CHAR_W     8      /* szerokosc znaku czcionki chicago (przyblizona) */
 
@@ -244,37 +248,17 @@ static void ustaw_status_bledu_elf(int blad)
     ustaw_status(tekst);
 }
 
+/* sekundy od polnocy; CZAS_BRAK gdy zegar jeszcze nic nie zwrocil */
 static int ekspl_sekundy(void)
 {
+    static int ostatni = CZAS_BRAK;
     char c[9];
-    int gg, mm, ss;
-
-    if (!zegar_pobierz(c)) return CZAS_BRAK;
-    if (c[2] != ':' || c[5] != ':') return CZAS_BRAK;
-    if (c[0] < '0' || c[0] > '9' || c[1] < '0' || c[1] > '9') return CZAS_BRAK;
-    if (c[3] < '0' || c[3] > '9' || c[4] < '0' || c[4] > '9') return CZAS_BRAK;
-    if (c[6] < '0' || c[6] > '9' || c[7] < '0' || c[7] > '9') return CZAS_BRAK;
-
-    gg = (c[0] - '0') * 10 + (c[1] - '0');
-    mm = (c[3] - '0') * 10 + (c[4] - '0');
-    ss = (c[6] - '0') * 10 + (c[7] - '0');
-    return gg * 3600 + mm * 60 + ss;
-}
-
-/* Czy klik na element idx jest dwuklikiem.
- * Dwa kliki na ten sam element w odstepie do 2 s to dwuklik.
- * Gdy zegar nie dziala, drugi klik na ten sam element tez liczy sie
- * jako dwuklik (zaznaczenie i przeciaganie dzialaja po pierwszym kliku). */
-static int czy_dwuklik(int idx, int teraz)
-{
-    int dt;
-
-    if (idx != ostatni_klik_idx) return 0;
-    if (teraz == CZAS_BRAK || ostatni_klik_t == CZAS_BRAK) return 1;
-
-    dt = teraz - ostatni_klik_t;
-    if (dt < 0) dt += 86400;            /* przejscie przez polnoc */
-    return dt <= 2;
+    if (zegar_pobierz(c)) {
+        ostatni = ((c[0] - '0') * 10 + (c[1] - '0')) * 3600 +
+                  ((c[3] - '0') * 10 + (c[4] - '0')) * 60 +
+                  (c[6] - '0') * 10 + (c[7] - '0');
+    }
+    return ostatni;
 }
 
 static int widoczne_wiersze(void)
@@ -298,6 +282,15 @@ static void pokaz_wybrany(void)
     if (wybrany_element < przewiniecie) przewiniecie = wybrany_element;
     if (wybrany_element >= przewiniecie + w) przewiniecie = wybrany_element - w + 1;
     ogranicz_przewiniecie();
+}
+
+/* Czy mozna wyjsc o poziom wyzej. Na dysku systemowym nie wychodzimy
+ * poza katalog domowy zalogowanego uzytkownika. */
+static int wolno_wyzej(void)
+{
+    uint32_t dom = konta_klaster_domowy();
+    if (urzadzenie != 0 || dom == 0) return 1;
+    return fs_get_current_dir() != dom;
 }
 
 /* Zakladki napedow: dysk jest zawsze, reszta gdy podlaczona. */
@@ -586,8 +579,6 @@ static void otworz_element(int idx)
         if (cd(nazwa) == 0) {
             wybrany_element = -1;
             przewiniecie = 0;
-        } else {
-            ustaw_status("BLAD: NIE MOZNA OTWORZYC");
         }
     } else if (ma_rozszerzenie(nazwa, ".C")) {
         kompiluj_i_uruchom(nazwa);
@@ -651,9 +642,11 @@ static void obsluz_klik_plikow(int px, int py)
             int bx = przycisk_x(i);
             if (x < bx || x >= bx + przyciski[i].szer) continue;
             if (i == 0) {
-                fs_parent_directory();
-                wybrany_element = -1;
-                przewiniecie = 0;
+                if (wolno_wyzej()) {
+                    fs_parent_directory();
+                    wybrany_element = -1;
+                    przewiniecie = 0;
+                }
             } else if (i >= 1 && i <= 3) {
                 tryb_tworz = (uint8_t)i;
                 nazwa_nowego[0] = 0;
@@ -688,7 +681,9 @@ static void obsluz_klik_plikow(int px, int py)
             if (idx >= 0 && idx < liczba_plikow) {
                 const char *nazwa = lista_plikow[idx].name;
                 int teraz = ekspl_sekundy();
-                int dwuklik = czy_dwuklik(idx, teraz);
+                int dt = teraz - ostatni_klik_t;
+                int dwuklik = idx == ostatni_klik_idx && teraz != CZAS_BRAK &&
+                              ostatni_klik_t != CZAS_BRAK && dt >= 0 && dt <= 1;
 
                 ostatni_klik_idx = idx;
                 ostatni_klik_t = teraz;
@@ -697,7 +692,6 @@ static void obsluz_klik_plikow(int px, int py)
                 if (dwuklik) {
                     /* dwuklik otwiera element, bez przeciagania */
                     ostatni_klik_idx = -1;
-                    ostatni_klik_t = CZAS_BRAK;
                     drag_aktywne = 0;
                     otworz_element(idx);
                 } else {
@@ -717,10 +711,14 @@ static void obsluz_klik_plikow(int px, int py)
 
 void eksplorator_plikow(void)
 {
-    fs_reset_directory();
-    fs_set_device_floppy(0);
-    fs_set_device_cdrom(0);
-    fs_set_device_usb(0);
+    /* zmiana napedu resetuje katalog, wiec najpierw wracamy na dysk
+     * systemowy (tylko gdy trzeba - unika zbednego montowania), a dopiero
+     * potem wchodzimy do katalogu domowego zalogowanego uzytkownika */
+    if (fs_is_floppy()) fs_set_device_floppy(0);
+    if (fs_is_cdrom()) fs_set_device_cdrom(0);
+    if (fs_is_usb()) fs_set_device_usb(0);
+    konta_wejdz_do_domu();
+
     urzadzenie = 0;
     przewiniecie = 0;
     wybrany_element = -1;
@@ -780,9 +778,11 @@ void eksplorator_plikow_obsluz_klawiature_znak(char znak)
     } else if (znak == '\n' || znak == '\r') {  /* otworz wybrany */
         otworz_element(wybrany_element);
     } else if (znak == '\b') {                  /* folder wyzej */
-        fs_parent_directory();
-        wybrany_element = -1;
-        przewiniecie = 0;
+        if (wolno_wyzej()) {
+            fs_parent_directory();
+            wybrany_element = -1;
+            przewiniecie = 0;
+        }
     }
     okno_narysuj(&pliki);
 }
