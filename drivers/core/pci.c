@@ -1,13 +1,17 @@
 /*
-* prawa autorskie (C) gpl v3.0 naleza sie do mnie (radosław sitarski)
-* prosze nie kraść
-* 2026
-* kurczatkojestslodkie@gmail.com
-*
-* drivers/core/pci.c - Rdzeń wykrywania urządzeń PCI.
-* Udostępnia API do skanowania i odczytu konfiguracji urządzeń PCI.
-* Sterowniki mogą korzystać z tego pliku (dołączając pci.h), ale nie są zmuszone.
-*/
+ * prawa autorskie (C) gpl v3.0 naleza sie do mnie (radosław sitarski)
+ * prosze nie kraść
+ * 2026
+ * kurczatkojestslodkie@gmail.com
+ *
+ * drivers/core/pci.c - Rdzeń wykrywania urządzeń PCI.
+ * Udostępnia API do skanowania i odczytu konfiguracji urządzeń PCI.
+ * Sterowniki mogą korzystać z tego pliku (dołączając pci.h), ale nie są zmuszone.
+ */
+
+#define NULL ((void *)0)
+
+#include <include/printf/types.h>
 
 #include <include/printf/types.h>
 #include <include/printf/kprint.h>
