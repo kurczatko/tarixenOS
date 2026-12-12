@@ -113,14 +113,13 @@ static int terminal_ma_rozszerzenie(const char *nazwa, const char *rozszerzenie)
     return 1;
 }
 
-static void terminal_edytor_wczytaj_plik(const char *nazwa)
+static int terminal_edytor_wczytaj_plik(const char *nazwa)
 {
     char buf[4096];
-    fs_reset_directory();
     int bajty = read_file(nazwa, buf, sizeof(buf) - 1);
     if (bajty < 0) {
         terminal_dodaj_linie("Blad odczytu pliku");
-        return;
+        return -1;
     }
     buf[bajty] = 0;
 
@@ -161,6 +160,7 @@ static void terminal_edytor_wczytaj_plik(const char *nazwa)
     int d = 0;
     while (nazwa[d]) { terminal_nazwa_pliku[d] = nazwa[d]; d++; }
     terminal_nazwa_pliku[d] = 0;
+    return 0;
 }
 
 static void terminal_edytor_zapisz_plik(void)
@@ -175,7 +175,7 @@ static void terminal_edytor_zapisz_plik(void)
         if (pos > 4000) break;
     }
     buf[pos] = 0;
-    fs_reset_directory();
+    /* create_file zwraca -1, gdy plik juz istnieje - wtedy write_file go nadpisze */
     create_file(terminal_nazwa_pliku, (uint32_t)pos);
     if (write_file(terminal_nazwa_pliku, buf, (uint32_t)pos) == 0) {
         terminal_dodaj_linie("Plik zapisany");
@@ -218,6 +218,12 @@ static void terminal_edytor_nowa_linia(void)
     terminal_edytor_liczba_linii++;
     terminal_edytor_biezaca_linia++;
     terminal_edytor_zmieniony = 1;
+}
+
+static void terminal_wejdz_w_edycje(void)
+{
+    terminal_tryb_edycji = 1;
+    okno_wejdz_do_pola_tekstowego(&okno_terminal);
 }
 
 static void terminal_wykonaj_komende(const char *komenda)
@@ -344,21 +350,16 @@ static void terminal_wykonaj_komende(const char *komenda)
         const char *arg = terminal_pobierz_argument(komenda);
         if (arg) {
             if (terminal_ma_rozszerzenie(arg, ".C") || terminal_ma_rozszerzenie(arg, ".TXT")) {
-                terminal_edytor_wczytaj_plik(arg);
-                terminal_tryb_edycji = 1;
-                okno_narysuj(&okno_terminal);
+                if (terminal_edytor_wczytaj_plik(arg) == 0) {
+                    terminal_wejdz_w_edycje();
+                    okno_narysuj(&okno_terminal);
+                    return;
+                }
             } else {
                 terminal_dodaj_linie("Tylko pliki .c i .txt");
             }
         } else {
             terminal_dodaj_linie("Uzycie: edit [plik.c / plik.txt]");
-        }
-    } else if (terminal_starts_with(komenda, "notatnik")) {
-        const char *arg = terminal_pobierz_argument(komenda);
-        if (arg) {
-            notatnik_otworz_plik(arg);
-        } else {
-            notatnik_otworz();
         }
     } else if (terminal_starts_with(komenda, "tapeta_zmien")) {
         const char *p = komenda;
@@ -392,7 +393,7 @@ static void terminal_narysuj(int x, int y, int szerokosc, int wysokosc)
         rysuj_tekst_chicago(x + TERMINAL_PADDING_X, y + TERMINAL_PADDING_Y + 16,
             terminal_edytor_zmieniony ? " [zmieniono]" : "", 0x00FF0000);
         rysuj_tekst_chicago(x + TERMINAL_PADDING_X, y + TERMINAL_PADDING_Y + 32,
-            "Strzalki gora/dol | Ctrl+X zapisz | Ctrl+Q wyjdz", 0x00888888);
+            "Ctrl+U gora | Ctrl+D dol | Ctrl+X zapisz | Ctrl+Q wyjdz", 0x00888888);
 
         int linia_y = y + TERMINAL_PADDING_Y + 48;
         int wysok_linii = TERMINAL_CZIONKA_WYSOKOSC + 2;
@@ -467,38 +468,47 @@ static void terminal_pole_tekstowe_enter(struct okno *okno)
 static int terminal_pole_tekstowe_znak(struct okno *okno, char znak, uint8_t ctrl)
 {
     (void)okno;
+
     if (terminal_tryb_edycji) {
+        /* skroty Ctrl: litera przychodzi z flaga ctrl */
         if (ctrl) {
-            if (znak == 'x') {
+            char c = znak;
+            if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+            if (c == 'x') {
                 terminal_edytor_zapisz_plik();
                 terminal_tryb_edycji = 0;
                 okno_narysuj(&okno_terminal);
                 return 1;
             }
-            if (znak == 'q') {
+            if (c == 'q') {
                 terminal_tryb_edycji = 0;
                 okno_narysuj(&okno_terminal);
                 return 1;
             }
+            if (c == 'u' && terminal_edytor_biezaca_linia > 0) {
+                terminal_edytor_biezaca_linia--;
+                okno_narysuj(&okno_terminal);
+            }
+            if (c == 'd' && terminal_edytor_biezaca_linia < terminal_edytor_liczba_linii - 1) {
+                terminal_edytor_biezaca_linia++;
+                okno_narysuj(&okno_terminal);
+            }
             return 1;
         }
+
         if (znak == '\b') {
             terminal_edytor_usun_znak();
         } else if (znak == '\n' || znak == '\r') {
             terminal_edytor_nowa_linia();
         } else if (znak >= 32 && znak <= 126) {
             terminal_edytor_dodaj_znak(znak);
-        } else if (znak == 'w' && terminal_edytor_biezaca_linia > 0) {
-            terminal_edytor_biezaca_linia--;
-        } else if (znak == 's' && terminal_edytor_biezaca_linia < terminal_edytor_liczba_linii - 1) {
-            terminal_edytor_biezaca_linia++;
         } else {
             return 1;
         }
         okno_narysuj(&okno_terminal);
         return 1;
     }
-    (void)ctrl;
+
     if (znak == '\b') {
         if (dlugosc_wejscia > 0) {
             dlugosc_wejscia--;
@@ -532,6 +542,7 @@ void terminal_otworz_biezacy(void)
         return;
     }
     terminal_otwarty = 1;
+    terminal_tryb_edycji = 0;
     liczba_linii = 0;
     dlugosc_wejscia = 0;
     linia_wejscia[0] = 0;
@@ -555,31 +566,24 @@ void terminal_otworz(void)
 {
     terminal_otworz_biezacy();
 }
-
 void terminal_obsluz_klawiature_znak(char znak)
 {
     if (!terminal_otwarty) return;
     if (!okno_terminal.otwarte) {
         terminal_otwarty = 0;
+        terminal_tryb_edycji = 0;
         return;
     }
+    if (!okno_czy_aktywne(&okno_terminal)) return;
+
     if (terminal_tryb_edycji) {
-        if (!okno_czy_aktywne(&okno_terminal)) return;
-        if (znak == '\n' || znak == '\r') {
+        if (!okno_terminal.w_polu_tekstowym) {
             okno_wejdz_do_pola_tekstowego(&okno_terminal);
         }
-        if (znak == 'w' && terminal_edytor_biezaca_linia > 0) {
-            terminal_edytor_biezaca_linia--;
-            okno_narysuj(&okno_terminal);
-        }
-        if (znak == 's' && terminal_edytor_biezaca_linia < terminal_edytor_liczba_linii - 1) {
-            terminal_edytor_biezaca_linia++;
-            okno_narysuj(&okno_terminal);
-        }
         return;
     }
+
     if (okno_terminal.w_polu_tekstowym) return;
-    if (!okno_czy_aktywne(&okno_terminal)) return;
     if (znak == '\n' || znak == '\r') {
         okno_wejdz_do_pola_tekstowego(&okno_terminal);
     }
