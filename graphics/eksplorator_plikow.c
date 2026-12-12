@@ -26,7 +26,6 @@
 /* hak z pulpit.c: odswiezenie pulpitu po zmianie plikow */
 void pulp_zglosz_zmiane(void);
 
-/* prototyp na wypadek starszej wersji konta.h w projekcie */
 uint32_t konta_klaster_domowy(void);
 
 /* ------------------------------------------------------------------ */
@@ -34,9 +33,6 @@ uint32_t konta_klaster_domowy(void);
 /*  obszaru zawartosci okna)                                           */
 /* ------------------------------------------------------------------ */
 
-/* Przesuniecie miedzy wspolrzednymi klikniecia a obszarem zawartosci.
- * Wziete z oryginalnego kodu (przyciski rysowane w y+14 klikalo sie od
- * y=52, x od 16). Jesli klikniecia trafiaja "obok", popraw tylko te dwie. */
 #define ORG_X      16
 #define ORG_Y      38
 
