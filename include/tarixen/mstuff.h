@@ -6,6 +6,8 @@
 #define M_ALIGN 16
 #define M_ALIGN_MASK (M_ALIGN - 1)
 
+typedef int (*m_map_fn)(uintptr_t, uint32_t);
+
 static inline uint32_t m_align_up(uint32_t v)
 {
     return (v + M_ALIGN_MASK) & ~M_ALIGN_MASK;
