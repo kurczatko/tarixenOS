@@ -8,7 +8,7 @@ OS_IMAGE := $(BUILD_DIR)/tarixenOS.img
 # Domyslne tapety: pliki BMP 1920x1080, 24 bpp (generowane z JPEG-ow przez ImageMagick)
 TAPETA_BMP := $(BUILD_DIR)/tapeta.bmp
 TAPETA_JASNA_BMP := $(BUILD_DIR)/tapeta_jasna.bmp
-KERNEL_MAX_SECTORS := 1536
+KERNEL_MAX_SECTORS := 2048
 USER_APPS := $(BUILD_DIR)/TEST.ELF
 FLOPPY_SIZE := 67108864
 FAT32_SECTORS := 125952

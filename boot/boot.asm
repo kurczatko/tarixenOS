@@ -1,7 +1,7 @@
 [org 0x7C00]
 [bits 16]
 
-KERNEL_SECTORS      equ 1536
+KERNEL_SECTORS      equ 2048
 KERNEL_START_LBA    equ 126000
 STAGE2_LBA          equ 8
 STAGE2_SECTORS      equ 4
