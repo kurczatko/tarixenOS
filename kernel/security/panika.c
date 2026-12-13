@@ -16,6 +16,7 @@ void panika(const char *powod)
     kprint(" ==================\n");
     kprint(" jesli system sie popsul bo uzyles do tego komendy to ok\n");
     kprint(" jesli samo to wyslij to (skarge) na kurczatkojestslodkie@gmail.com\n");
+    __asm__ __volatile__ ("cli");
     for(;;) { /*200 IQ pętla ktorej nie powstydzilby sie nawet einstein*/
         __asm__ __volatile__ ("hlt");
     }
