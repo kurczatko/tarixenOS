@@ -7,198 +7,146 @@
 
 #include <drivers/internet/rtl8111e.h>
 
-static inline uint8_t inb(uint16_t port)
+#define RTL8111E_BARRIER() __asm__ volatile("" : : : "memory")
+#define RTL8111E_POLL_LIMIT 200000U
+
+struct rtl8111e_desc {
+    volatile uint32_t opts1;
+    volatile uint32_t opts2;
+    volatile uint32_t addr_lo;
+    volatile uint32_t addr_hi;
+};
+
+static inline void rtl8111e_outb(uint16_t port, uint8_t value)
 {
-    uint8_t value;
-    __asm__ volatile("inb %1, %0" : "=a"(value) : "Nd"(port));
-    return value;
+    __asm__ volatile("outb %0, %1" : : "a"(value), "Nd"(port));
 }
 
-static inline uint16_t inw(uint16_t port)
+static inline void rtl8111e_outl(uint16_t port, uint32_t value)
 {
-    uint16_t value;
-    __asm__ volatile("inw %1, %0" : "=a"(value) : "Nd"(port));
-    return value;
+    __asm__ volatile("outl %0, %1" : : "a"(value), "Nd"(port));
 }
 
-static inline uint32_t inl(uint16_t port)
+static inline uint32_t rtl8111e_inl(uint16_t port)
 {
     uint32_t value;
     __asm__ volatile("inl %1, %0" : "=a"(value) : "Nd"(port));
     return value;
 }
 
-static inline void outb(uint16_t port, uint8_t value)
-{
-    __asm__ volatile("outb %0, %1" : : "a"(value), "Nd"(port));
-}
-
-static inline void outw(uint16_t port, uint16_t value)
-{
-    __asm__ volatile("outw %0, %1" : : "a"(value), "Nd"(port));
-}
-
-static inline void outl(uint16_t port, uint32_t value)
-{
-    __asm__ volatile("outl %0, %1" : : "a"(value), "Nd"(port));
-}
-
-static uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t function, uint8_t offset)
+static uint32_t rtl8111e_pci_read32(uint8_t bus, uint8_t slot, uint8_t function, uint8_t offset)
 {
     uint32_t address = 0x80000000U | ((uint32_t)bus << 16) |
                        ((uint32_t)slot << 11) | ((uint32_t)function << 8) |
-                       (offset & 0xFC);
-    outl(0xCF8, address);
-    return inl(0xCFC);
+                       (offset & 0xFCU);
+    rtl8111e_outl(0xCF8U, address);
+    return rtl8111e_inl(0xCFCU);
 }
 
-static void pci_write32(uint8_t bus, uint8_t slot, uint8_t function,
-                        uint8_t offset, uint32_t value)
+static void rtl8111e_pci_write32(uint8_t bus, uint8_t slot, uint8_t function,
+                                 uint8_t offset, uint32_t value)
 {
     uint32_t address = 0x80000000U | ((uint32_t)bus << 16) |
                        ((uint32_t)slot << 11) | ((uint32_t)function << 8) |
-                       (offset & 0xFC);
-    outl(0xCF8, address);
-    outl(0xCFC, value);
+                       (offset & 0xFCU);
+    rtl8111e_outl(0xCF8U, address);
+    rtl8111e_outl(0xCFCU, value);
 }
 
-enum rtl8111e_reg {
-    REG_MAC0  = 0x00,
-    REG_MAC4  = 0x04,
-    REG_MAR0  = 0x08,
-    REG_TSD0  = 0x10,
-    REG_TSD1  = 0x14,
-    REG_TSD2  = 0x18,
-    REG_TSD3  = 0x1C,
-    REG_TSAD0 = 0x20,
-    REG_TSAD1 = 0x24,
-    REG_TSAD2 = 0x28,
-    REG_TSAD3 = 0x2C,
-    REG_RBSTART = 0x30,
-    REG_CMDR    = 0x37,
-    REG_IMR     = 0x3C,
-    REG_ISR     = 0x3E,
-    REG_TCR     = 0x40,
-    REG_RCR     = 0x44,
-    REG_CFG9346 = 0x50,
-    REG_PHYAR   = 0x6C,
-};
+static volatile uint8_t *rtl8111e_mmio = 0;
+static uint8_t rtl8111e_mac[6];
+static uint8_t rtl8111e_ready = 0;
+static uint32_t rtl8111e_rx_cur = 0;
+static uint32_t rtl8111e_tx_cur = 0;
+static struct rtl8111e_stats rtl8111e_stats_data = {};
 
-#define CMD_STOP      0x01U
-#define CMD_START     0x02U
-#define CMD_RX_ENABLE 0x04U
-#define CMD_TX_ENABLE 0x08U
-#define CMD_RESET_RX  0x10U
-#define CMD_RESET_TX  0x20U
+static struct rtl8111e_desc rtl8111e_rx_ring[RTL8111E_RX_DESC_COUNT] __attribute__((aligned(256)));
+static struct rtl8111e_desc rtl8111e_tx_ring[RTL8111E_TX_DESC_COUNT] __attribute__((aligned(256)));
+static uint8_t rtl8111e_rx_bufs[RTL8111E_RX_DESC_COUNT][RTL8111E_RX_BUF_SIZE] __attribute__((aligned(16)));
+static uint8_t rtl8111e_tx_bufs[RTL8111E_TX_DESC_COUNT][RTL8111E_TX_BUF_SIZE] __attribute__((aligned(16)));
 
-#define ISR_TX_OK   0x0001U
-#define ISR_RX_OK   0x0002U
-#define ISR_RX_ERR  0x0040U
-#define ISR_TX_ERR  0x0080U
-#define ISR_PCI_ERR 0x4000U
-#define ISR_SYS_ERR 0x8000U
-
-#define RCR_ACCEPT_MYMAC    0x0010U
-#define RCR_ACCEPT_PHYS     0x0020U
-#define RCR_ACCEPT_MULTICAST 0x0008U
-#define RCR_ACCEPT_BROADCAST 0x0004U
-#define RCR_BUFFER_8K   0x0000U
-#define RCR_BUFFER_16K  0x0800U
-#define RCR_BUFFER_32K  0x1000U
-#define RCR_BUFFER_64K  0x1800U
-
-#define TSD_OWN         (1U << 31)
-#define TSD_LENGTH_MASK 0x0000FFFFU
-
-#define RTL_VENDOR_ID   0x10ECU
-#define RTL_DEVICE_8111E 0x8168U
-#define RTL_DEVICE_8168B 0x8168U
-#define RTL_DEVICE_8169  0x8169U
-
-#define RX_BUF_SIZE 16384U
-#define TX_BUF_SIZE 2048U
-#define TX_DESC_COUNT 4U
-
-static volatile uint8_t *g_mmio = 0;
-static uint8_t g_bus = 0;
-static uint8_t g_slot = 0;
-static uint8_t g_func = 0;
-static uint32_t g_mmio_base = 0;
-static uint8_t g_mac[6];
-static uint8_t g_ready = 0;
-static uint8_t g_link = 0;
-static uint8_t g_full_duplex = 0;
-static uint16_t g_speed = 1000;
-static uint32_t g_link_changes = 0;
-
-static uint8_t g_rx_buf[RX_BUF_SIZE + 16] __attribute__((aligned(16)));
-static uint8_t g_tx_bufs[TX_DESC_COUNT][TX_BUF_SIZE] __attribute__((aligned(16)));
-static uint32_t g_rx_ptr = 0;
-static uint32_t g_tx_next = 0;
-
-static struct rtl8111e_stats g_stats = {};
-
-static inline uint32_t mmio_read32(uint16_t offset)
+static inline uint32_t rtl8111e_dma(const void *p)
 {
-    return *(volatile uint32_t *)(g_mmio + offset);
+    return (uint32_t)(uintptr_t)p;
 }
 
-static inline void mmio_write32(uint16_t offset, uint32_t value)
+static inline uint8_t rtl8111e_mmio_read8(uint16_t off)
 {
-    *(volatile uint32_t *)(g_mmio + offset) = value;
+    return *(volatile uint8_t *)(rtl8111e_mmio + off);
 }
 
-static inline uint16_t mmio_read16(uint16_t offset)
+static inline uint16_t rtl8111e_mmio_read16(uint16_t off)
 {
-    return *(volatile uint16_t *)(g_mmio + offset);
+    return *(volatile uint16_t *)(rtl8111e_mmio + off);
 }
 
-static inline void mmio_write16(uint16_t offset, uint16_t value)
+static inline uint32_t rtl8111e_mmio_read32(uint16_t off)
 {
-    *(volatile uint16_t *)(g_mmio + offset) = value;
+    return *(volatile uint32_t *)(rtl8111e_mmio + off);
 }
 
-static inline uint8_t mmio_read8(uint16_t offset)
+static inline void rtl8111e_mmio_write8(uint16_t off, uint8_t value)
 {
-    return *(volatile uint8_t *)(g_mmio + offset);
+    *(volatile uint8_t *)(rtl8111e_mmio + off) = value;
 }
 
-static inline void mmio_write8(uint16_t offset, uint8_t value)
+static inline void rtl8111e_mmio_write16(uint16_t off, uint16_t value)
 {
-    *(volatile uint8_t *)(g_mmio + offset) = value;
+    *(volatile uint16_t *)(rtl8111e_mmio + off) = value;
+}
+
+static inline void rtl8111e_mmio_write32(uint16_t off, uint32_t value)
+{
+    *(volatile uint32_t *)(rtl8111e_mmio + off) = value;
 }
 
 static void rtl8111e_delay_us(uint32_t us)
 {
-    for (uint32_t i = 0; i < us; i++) {
-        for (uint32_t j = 0; j < 48; j++);
+    while (us--) rtl8111e_outb(0x80U, 0U);
+}
+
+/*
+ * RTL8111E: BAR0 to zwykle I/O, MMIO w BAR2. Szukamy pierwszego BAR pamięciowego.
+ */
+static uint32_t rtl8111e_mem_bar(uint8_t bus, uint8_t slot, uint8_t func)
+{
+    static const uint8_t offsets[2] = { 0x18U, 0x10U };
+
+    for (uint32_t i = 0U; i < 2U; i++) {
+        uint32_t bar = rtl8111e_pci_read32(bus, slot, func, offsets[i]);
+        if (bar == 0U || bar == 0xFFFFFFFFU) continue;
+        if (bar & 1U) continue;                              /* I/O */
+        if (((bar >> 1) & 3U) == 2U) {                       /* BAR 64-bit */
+            uint32_t hi = rtl8111e_pci_read32(bus, slot, func, (uint8_t)(offsets[i] + 4U));
+            if (hi != 0U) continue;                          /* powyżej 4 GB - nieobsługiwane */
+        }
+        return bar & 0xFFFFFFF0U;
     }
+    return 0U;
 }
 
 static int rtl8111e_find_device(void)
 {
-    for (uint16_t bus = 0; bus < 256; bus++) {
-        for (uint8_t slot = 0; slot < 32; slot++) {
-            for (uint8_t func = 0; func < 8; func++) {
-                uint32_t id0 = pci_read32(bus, slot, func, 0x00);
+    for (uint16_t bus = 0; bus < 256U; bus++) {
+        for (uint8_t slot = 0; slot < 32U; slot++) {
+            for (uint8_t func = 0; func < 8U; func++) {
+                uint32_t id0 = rtl8111e_pci_read32((uint8_t)bus, slot, func, 0x00U);
                 uint16_t vendor = (uint16_t)id0;
                 uint16_t device = (uint16_t)(id0 >> 16);
                 if (vendor == 0xFFFFU || vendor == 0x0000U) continue;
-                if (vendor != RTL_VENDOR_ID) continue;
-                if (device != RTL_DEVICE_8111E && device != RTL_DEVICE_8168B &&
-                    device != RTL_DEVICE_8169) continue;
+                if (vendor != RTL8111E_VENDOR_ID) continue;
+                if (device != RTL8111E_DEVICE_ID &&
+                    device != RTL8111E_DEVICE_ID_VAR1 &&
+                    device != RTL8111E_DEVICE_ID_VAR2) continue;
 
-                uint32_t bar0 = pci_read32(bus, slot, func, 0x10);
-                if (bar0 == 0U || bar0 == 0xFFFFFFFFU || (bar0 & 1U)) continue;
+                uint32_t base = rtl8111e_mem_bar((uint8_t)bus, slot, func);
+                if (base == 0U) continue;
 
-                uint32_t command = pci_read32(bus, slot, func, 0x04);
-                pci_write32(bus, slot, func, 0x04, command | 0x00000006U);
+                /* Memory space (bit 1) + bus master (bit 2). */
+                uint32_t command = rtl8111e_pci_read32((uint8_t)bus, slot, func, 0x04U);
+                rtl8111e_pci_write32((uint8_t)bus, slot, func, 0x04U, command | 0x00000006U);
 
-                g_bus = bus;
-                g_slot = slot;
-                g_func = func;
-                g_mmio_base = bar0 & 0xFFFFFFF0U;
-                g_mmio = (volatile uint8_t *)g_mmio_base;
+                rtl8111e_mmio = (volatile uint8_t *)(uintptr_t)base;
                 return 1;
             }
         }
@@ -208,269 +156,377 @@ static int rtl8111e_find_device(void)
 
 static int rtl8111e_mac_read(void)
 {
-    uint32_t low = mmio_read32(REG_MAC0);
-    uint32_t high = mmio_read32(REG_MAC4);
-    if (low == 0xFFFFFFFFU || low == 0U || (high & 0xFFFFU) == 0U) return 0;
-    g_mac[0] = (uint8_t)low;
-    g_mac[1] = (uint8_t)(low >> 8);
-    g_mac[2] = (uint8_t)(low >> 16);
-    g_mac[3] = (uint8_t)(low >> 24);
-    g_mac[4] = (uint8_t)high;
-    g_mac[5] = (uint8_t)(high >> 8);
+    uint8_t mac[6];
+    uint32_t nonzero = 0U;
+    for (uint32_t i = 0U; i < 6U; i++) {
+        mac[i] = rtl8111e_mmio_read8((uint16_t)(RTL8111E_REG_IDR0 + i));
+        nonzero |= mac[i];
+    }
+    if (nonzero == 0U) return 0;
+    for (uint32_t i = 0U; i < 6U; i++) rtl8111e_mac[i] = mac[i];
     return 1;
 }
 
 static int rtl8111e_reset(void)
 {
-    mmio_write8(REG_CMDR, (uint8_t)(CMD_STOP | CMD_RESET_TX | CMD_RESET_RX));
-    for (uint32_t wait = 0; wait < 200000U; wait++) {
-        if (!(mmio_read8(REG_CMDR) & (CMD_RESET_TX | CMD_RESET_RX))) break;
+    rtl8111e_mmio_write8(RTL8111E_REG_CR, RTL8111E_CR_RST);
+    for (uint32_t wait = 0U; wait < RTL8111E_POLL_LIMIT; wait++) {
+        if (!(rtl8111e_mmio_read8(RTL8111E_REG_CR) & RTL8111E_CR_RST)) return 1;
     }
-    if (mmio_read8(REG_CMDR) & (CMD_RESET_TX | CMD_RESET_RX)) return 0;
-    mmio_write8(REG_CMDR, (uint8_t)CMD_STOP);
-    rtl8111e_delay_us(100);
-    return 1;
+    return 0;
 }
 
+static void rtl8111e_unlock_config(void)
+{
+    rtl8111e_mmio_write8(RTL8111E_REG_CFG9346, RTL8111E_CFG9346_UNLOCK);
+}
+
+static void rtl8111e_lock_config(void)
+{
+    rtl8111e_mmio_write8(RTL8111E_REG_CFG9346, RTL8111E_CFG9346_LOCK);
+}
+
+/* PHY przez PHYAR (jak w r8169). Zwraca 0 przy timeoucie. */
 static uint16_t rtl8111e_phy_read(uint8_t reg)
 {
-    mmio_write32(REG_PHYAR, (1U << 31) | ((uint32_t)(reg & 0xFFU) << 16));
-    for (uint32_t wait = 0; wait < 200000U; wait++) {
-        if (!(mmio_read32(REG_PHYAR) & (1U << 31))) break;
+    rtl8111e_mmio_write32(RTL8111E_REG_PHYAR, (uint32_t)(reg & 0x1FU) << 16U);
+    for (uint32_t wait = 0U; wait < 2000U; wait++) {
+        uint32_t v = rtl8111e_mmio_read32(RTL8111E_REG_PHYAR);
+        if (v & RTL8111E_PHYAR_FLAG) return (uint16_t)(v & RTL8111E_PHYAR_DATA_MASK);
+        rtl8111e_delay_us(1U);
     }
-    return (uint16_t)(mmio_read32(REG_PHYAR) & 0xFFFFU);
+    return 0U;
 }
 
 static void rtl8111e_phy_write(uint8_t reg, uint16_t value)
 {
-    mmio_write32(REG_PHYAR, (1U << 31) | (1U << 30) |
-                   ((uint32_t)(reg & 0xFFU) << 16) | (uint32_t)(value & 0xFFFFU));
-    for (uint32_t wait = 0; wait < 200000U; wait++) {
-        if (!(mmio_read32(REG_PHYAR) & (1U << 31))) break;
+    rtl8111e_mmio_write32(RTL8111E_REG_PHYAR,
+                          RTL8111E_PHYAR_FLAG |
+                          ((uint32_t)(reg & 0x1FU) << 16U) |
+                          (uint32_t)value);
+    for (uint32_t wait = 0U; wait < 2000U; wait++) {
+        if (!(rtl8111e_mmio_read32(RTL8111E_REG_PHYAR) & RTL8111E_PHYAR_FLAG)) return;
+        rtl8111e_delay_us(1U);
     }
 }
 
-#define PHY_REG_BMCR 0x00U
-#define PHY_REG_BMSR 0x01U
-#define BMCR_RESET   (1U << 15)
-#define BMCR_AUTONEG (1U << 12)
-#define BMSR_LINK    (1U << 2)
-#define BMSR_AN_DONE (1U << 5)
-
-static int rtl8111e_update_link(void)
+static void rtl8111e_rings_init(void)
 {
-    uint16_t bmsr = rtl8111e_phy_read(PHY_REG_BMSR);
-    uint8_t up = (uint8_t)((bmsr & BMSR_LINK) ? 1 : 0);
-    if (up && !g_link) {
-        g_link = 1;
-        g_link_changes++;
-        uint16_t bmcr = rtl8111e_phy_read(PHY_REG_BMCR);
-        g_full_duplex = (uint8_t)((bmcr & (1U << 8)) ? 1 : 0);
-        g_speed = 1000;
-    } else if (!up && g_link) {
-        g_link = 0;
-        g_link_changes++;
-        g_full_duplex = 0;
-        g_speed = 0;
+    for (uint32_t i = 0U; i < RTL8111E_RX_DESC_COUNT; i++) {
+        uint32_t eor = (i == RTL8111E_RX_DESC_COUNT - 1U) ? RTL8111E_DESC_EOR : 0U;
+        rtl8111e_rx_ring[i].opts2 = 0U;
+        rtl8111e_rx_ring[i].addr_lo = rtl8111e_dma(&rtl8111e_rx_bufs[i][0]);
+        rtl8111e_rx_ring[i].addr_hi = 0U;
+        RTL8111E_BARRIER();
+        rtl8111e_rx_ring[i].opts1 = RTL8111E_DESC_OWN | eor | RTL8111E_RX_BUF_SIZE;
     }
-    return g_link ? 1 : 0;
-}
-
-int rtl8111e_link_up(void)
-{
-    if (!g_ready) return 0;
-    return rtl8111e_update_link();
-}
-
-int rtl8111e_speed_mbps(void)
-{
-    if (!g_ready) return 0;
-    rtl8111e_update_link();
-    return (int)g_speed;
-}
-
-int rtl8111e_duplex_full(void)
-{
-    if (!g_ready) return 0;
-    rtl8111e_update_link();
-    return g_full_duplex ? 1 : 0;
-}
-
-int rtl8111e_autonegotiate(void)
-{
-    if (!g_ready) return 0;
-    rtl8111e_phy_write(PHY_REG_BMCR, (uint16_t)(BMCR_RESET | BMCR_AUTONEG));
-    rtl8111e_delay_us(100);
-    for (uint32_t wait = 0; wait < 2000000U; wait++) {
-        uint16_t bmsr = rtl8111e_phy_read(PHY_REG_BMSR);
-        if ((bmsr & BMSR_AN_DONE) && (bmsr & BMSR_LINK)) {
-            rtl8111e_update_link();
-            return 1;
-        }
+    for (uint32_t i = 0U; i < RTL8111E_TX_DESC_COUNT; i++) {
+        uint32_t eor = (i == RTL8111E_TX_DESC_COUNT - 1U) ? RTL8111E_DESC_EOR : 0U;
+        rtl8111e_tx_ring[i].opts2 = 0U;
+        rtl8111e_tx_ring[i].addr_lo = rtl8111e_dma(&rtl8111e_tx_bufs[i][0]);
+        rtl8111e_tx_ring[i].addr_hi = 0U;
+        rtl8111e_tx_ring[i].opts1 = eor;        /* bez OWN: własność hosta */
     }
-    rtl8111e_update_link();
-    return g_link ? 1 : 0;
-}
-
-int rtl8111e_reset_link(void)
-{
-    if (!g_ready) return 0;
-    rtl8111e_phy_write(PHY_REG_BMCR, (uint16_t)BMCR_RESET);
-    rtl8111e_delay_us(100);
-    return rtl8111e_autonegotiate();
+    rtl8111e_rx_cur = 0U;
+    rtl8111e_tx_cur = 0U;
+    RTL8111E_BARRIER();
 }
 
 int rtl8111e_init(void)
 {
-    if (g_ready) return 1;
+    if (rtl8111e_ready) return 1;
     if (!rtl8111e_find_device()) return 0;
 
-    mmio_write8(REG_CFG9346, 0x00U);
     if (!rtl8111e_reset()) return 0;
     if (!rtl8111e_mac_read()) return 0;
 
-    mmio_write16(REG_ISR, 0xFFFFU);
-    mmio_write16(REG_IMR, 0x0000U);
+    /* Przerwania wyłączone - praca w trybie pollingu. */
+    rtl8111e_mmio_write16(RTL8111E_REG_IMR, 0x0000U);
+    rtl8111e_mmio_write16(RTL8111E_REG_ISR, 0xFFFFU);
 
-    mmio_write32(REG_TCR, 0x00000000U);
+    rtl8111e_unlock_config();
 
-    mmio_write32(REG_RCR,
-                 (uint32_t)(RCR_ACCEPT_MYMAC | RCR_ACCEPT_BROADCAST |
-                            RCR_ACCEPT_MULTICAST | RCR_ACCEPT_PHYS |
-                            RCR_BUFFER_16K));
+    uint16_t cplus = rtl8111e_mmio_read16(RTL8111E_REG_CPLUSCMD);
+    rtl8111e_mmio_write16(RTL8111E_REG_CPLUSCMD, (uint16_t)(cplus | RTL8111E_CPLUS_PCIMULRW));
+    rtl8111e_mmio_write16(RTL8111E_REG_RMS, (uint16_t)RTL8111E_MAX_FRAME_RMS);
 
-    mmio_write32(REG_RBSTART, (uint32_t)&g_rx_buf[0]);
+    rtl8111e_rings_init();
+    rtl8111e_mmio_write32(RTL8111E_REG_RDSAR_LO, rtl8111e_dma(&rtl8111e_rx_ring[0]));
+    rtl8111e_mmio_write32(RTL8111E_REG_RDSAR_HI, 0U);
+    rtl8111e_mmio_write32(RTL8111E_REG_TNPDS_LO, rtl8111e_dma(&rtl8111e_tx_ring[0]));
+    rtl8111e_mmio_write32(RTL8111E_REG_TNPDS_HI, 0U);
 
-    for (uint32_t i = 0; i < TX_DESC_COUNT; i++) {
-        mmio_write32(REG_TSAD0 + i * 4U, (uint32_t)&g_tx_bufs[i][0]);
-        mmio_write32(REG_TSD0 + i * 4U, 0U);
-    }
+    rtl8111e_mmio_write32(RTL8111E_REG_RCR, RTL8111E_RCR_DEFAULT);
+    rtl8111e_mmio_write32(RTL8111E_REG_TCR, RTL8111E_TCR_DEFAULT);
 
-    g_rx_ptr = 0;
-    g_tx_next = 0;
-    g_link = 0;
-    g_full_duplex = 0;
-    g_speed = 1000;
-    g_stats = {};
+    /* Start: akceptuj wszystkie multicast (set_multicast zawęzi). */
+    rtl8111e_mmio_write32(RTL8111E_REG_MAR0, 0xFFFFFFFFU);
+    rtl8111e_mmio_write32(RTL8111E_REG_MAR0 + 4U, 0xFFFFFFFFU);
 
-    mmio_write8(REG_CMDR, (uint8_t)(CMD_START | CMD_TX_ENABLE | CMD_RX_ENABLE));
+    rtl8111e_lock_config();
 
-    g_ready = 1;
+    rtl8111e_stats_data = {};
+
+    rtl8111e_mmio_write8(RTL8111E_REG_CR, (uint8_t)(RTL8111E_CR_RE | RTL8111E_CR_TE));
+
+    rtl8111e_ready = 1;
+
+    /* Brak linku nie blokuje inicjalizacji. */
+    (void)rtl8111e_autonegotiate();
     return 1;
 }
 
 int rtl8111e_is_ready(void)
 {
-    return g_ready;
+    return rtl8111e_ready;
 }
 
 int rtl8111e_get_mac(uint8_t mac[6])
 {
-    if (!g_ready || !mac) return 0;
-    for (uint32_t i = 0; i < 6; i++) mac[i] = g_mac[i];
+    if (!rtl8111e_ready || !mac) return 0;
+    for (uint32_t i = 0U; i < 6U; i++) mac[i] = rtl8111e_mac[i];
     return 1;
 }
 
+/* 1 = wysłano, 0 = timeout/błąd, -1 = złe argumenty. */
 int rtl8111e_send(const void *frame, uint16_t length)
 {
-    if (!g_ready || !frame || length == 0 || length > TX_BUF_SIZE) return -1;
+    if (!rtl8111e_ready || !frame || length == 0 ||
+        length > RTL8111E_TX_BUF_SIZE) return -1;
 
-    uint32_t index = g_tx_next % TX_DESC_COUNT;
+    uint32_t idx = rtl8111e_tx_cur % RTL8111E_TX_DESC_COUNT;
+    volatile struct rtl8111e_desc *d = &rtl8111e_tx_ring[idx];
 
-    for (uint32_t wait = 0; wait < 2000000U; wait++) {
-        if (!(mmio_read32(REG_TSD0 + index * 4U) & TSD_OWN)) break;
-    }
-    if (mmio_read32(REG_TSD0 + index * 4U) & TSD_OWN) {
-        g_stats.tx_errors++;
+    uint32_t wait = 0U;
+    while ((d->opts1 & RTL8111E_DESC_OWN) && wait < RTL8111E_POLL_LIMIT) wait++;
+    if (d->opts1 & RTL8111E_DESC_OWN) {
+        rtl8111e_stats_data.tx_errors++;
         return 0;
     }
 
-    for (uint32_t i = 0; i < (uint32_t)length; i++) {
-        g_tx_bufs[index][i] = ((const uint8_t *)frame)[i];
+    const uint8_t *src = (const uint8_t *)frame;
+    for (uint32_t i = 0U; i < (uint32_t)length; i++) rtl8111e_tx_bufs[idx][i] = src[i];
+    RTL8111E_BARRIER();
+
+    uint32_t eor = (idx == RTL8111E_TX_DESC_COUNT - 1U) ? RTL8111E_DESC_EOR : 0U;
+    d->opts1 = RTL8111E_DESC_OWN | RTL8111E_DESC_FS | RTL8111E_DESC_LS | eor |
+               ((uint32_t)length & RTL8111E_DESC_LEN_MASK);
+    RTL8111E_BARRIER();
+
+    rtl8111e_mmio_write8(RTL8111E_REG_TPPOLL, RTL8111E_TPPOLL_NPQ);
+    rtl8111e_tx_cur++;
+
+    wait = 0U;
+    while ((d->opts1 & RTL8111E_DESC_OWN) && wait < RTL8111E_POLL_LIMIT) wait++;
+    if (d->opts1 & RTL8111E_DESC_OWN) {
+        rtl8111e_stats_data.tx_errors++;
+        return 0;
     }
-    __asm__ volatile("" : : : "memory");
 
-    mmio_write32(REG_TSAD0 + index * 4U, (uint32_t)&g_tx_bufs[index][0]);
-    mmio_write32(REG_TSD0 + index * 4U,
-                 (uint32_t)(TSD_OWN | ((uint32_t)length & TSD_LENGTH_MASK)));
-    g_tx_next++;
-
-    for (uint32_t wait = 0; wait < 2000000U; wait++) {
-        if (!(mmio_read32(REG_TSD0 + index * 4U) & TSD_OWN)) break;
-    }
-
-    g_stats.tx_packets++;
-    g_stats.tx_bytes += (uint32_t)length;
+    rtl8111e_stats_data.tx_packets++;
+    rtl8111e_stats_data.tx_bytes += (uint32_t)length;
     return 1;
 }
 
+/* >0 = długość ramki (bez CRC), 0 = nic, -1 = złe argumenty. */
 int rtl8111e_receive(void *frame, uint16_t capacity)
 {
-    if (!g_ready || !frame || capacity == 0) return -1;
+    if (!rtl8111e_ready || !frame || capacity == 0) return -1;
 
-    uint16_t isr = mmio_read16(REG_ISR);
-    if (!(isr & ISR_RX_OK)) return 0;
+    uint32_t idx = rtl8111e_rx_cur % RTL8111E_RX_DESC_COUNT;
+    volatile struct rtl8111e_desc *d = &rtl8111e_rx_ring[idx];
 
-    mmio_write16(REG_ISR, (uint16_t)(ISR_RX_OK | ISR_RX_ERR));
+    RTL8111E_BARRIER();
+    uint32_t opts1 = d->opts1;
+    if (opts1 & RTL8111E_DESC_OWN) return 0;
 
-    uint32_t offset = g_rx_ptr % RX_BUF_SIZE;
+    rtl8111e_mmio_write16(RTL8111E_REG_ISR, (uint16_t)(RTL8111E_ISR_ROK | RTL8111E_ISR_RER));
 
-    uint16_t status = (uint16_t)(g_rx_buf[offset] | (g_rx_buf[offset + 1] << 8));
-    uint16_t length = (uint16_t)(g_rx_buf[offset + 2] | (g_rx_buf[offset + 3] << 8));
-    (void)status;
+    uint32_t len = opts1 & RTL8111E_DESC_LEN_MASK;
+    int complete = (opts1 & RTL8111E_DESC_FS) && (opts1 & RTL8111E_DESC_LS);
+    int bad = !complete || (opts1 & RTL8111E_DESC_RX_ERR) || len < 4U;
 
-    if (length == 0 || length > capacity || length > (uint16_t)(RX_BUF_SIZE - 4U)) {
-        g_stats.rx_errors++;
-        g_rx_ptr = (offset + 4U) % RX_BUF_SIZE;
-        return 0;
+    int result = 0;
+    if (bad) {
+        rtl8111e_stats_data.rx_errors++;
+    } else {
+        len -= 4U;                                  /* obcinamy CRC */
+        if (len > capacity) {
+            rtl8111e_stats_data.rx_errors++;
+        } else {
+            uint8_t *dst = (uint8_t *)frame;
+            for (uint32_t i = 0U; i < len; i++) dst[i] = rtl8111e_rx_bufs[idx][i];
+            rtl8111e_stats_data.rx_packets++;
+            rtl8111e_stats_data.rx_bytes += len;
+            result = (int)len;
+        }
     }
 
-    for (uint32_t i = 0; i < (uint32_t)length; i++) {
-        ((uint8_t *)frame)[i] = g_rx_buf[(offset + 4U + i) % RX_BUF_SIZE];
-    }
+    /* Oddaj deskryptor karcie. */
+    d->opts2 = 0U;
+    RTL8111E_BARRIER();
+    uint32_t eor = (idx == RTL8111E_RX_DESC_COUNT - 1U) ? RTL8111E_DESC_EOR : 0U;
+    d->opts1 = RTL8111E_DESC_OWN | eor | RTL8111E_RX_BUF_SIZE;
+    RTL8111E_BARRIER();
 
-    g_rx_ptr = (offset + 4U + (uint32_t)length + 3U) & ~3U;
-    g_rx_ptr %= RX_BUF_SIZE;
-
-    g_stats.rx_packets++;
-    g_stats.rx_bytes += (uint32_t)length;
-    return (int)length;
+    rtl8111e_rx_cur++;
+    return result;
 }
 
+int rtl8111e_link_up(void)
+{
+    if (!rtl8111e_ready) return 0;
+    return (rtl8111e_mmio_read8(RTL8111E_REG_PHYSTATUS) & RTL8111E_PHYS_LINK) ? 1 : 0;
+}
+
+int rtl8111e_link_info(struct rtl8111e_link_info *info)
+{
+    if (!info || !rtl8111e_ready) return 0;
+
+    uint8_t s = rtl8111e_mmio_read8(RTL8111E_REG_PHYSTATUS);
+    info->link_up = (s & RTL8111E_PHYS_LINK) ? 1U : 0U;
+    info->full_duplex = (s & RTL8111E_PHYS_FULLDUP) ? 1U : 0U;
+
+    /* BMSR: bit "link" zatrzaskowany - czytamy dwa razy. */
+    (void)rtl8111e_phy_read(RTL8111E_PHY_REG_BMSR);
+    uint16_t bmsr = rtl8111e_phy_read(RTL8111E_PHY_REG_BMSR);
+    info->autoneg_done = (bmsr & RTL8111E_BMSR_AN_DONE) ? 1U : 0U;
+
+    if (!info->link_up) info->speed_mbps = 0U;
+    else if (s & RTL8111E_PHYS_1000) info->speed_mbps = 1000U;
+    else if (s & RTL8111E_PHYS_100) info->speed_mbps = 100U;
+    else if (s & RTL8111E_PHYS_10) info->speed_mbps = 10U;
+    else info->speed_mbps = 0U;
+    return 1;
+}
+
+int rtl8111e_speed_mbps(void)
+{
+    struct rtl8111e_link_info info;
+    if (!rtl8111e_link_info(&info)) return 0;
+    return (int)info.speed_mbps;
+}
+
+int rtl8111e_duplex_full(void)
+{
+    if (!rtl8111e_ready) return 0;
+    return (rtl8111e_mmio_read8(RTL8111E_REG_PHYSTATUS) & RTL8111E_PHYS_FULLDUP) ? 1 : 0;
+}
+
+/* Restart auto-negocjacji i czekanie na zakończenie (~do 2 s). */
+int rtl8111e_autonegotiate(void)
+{
+    if (!rtl8111e_ready) return 0;
+
+    rtl8111e_phy_write(RTL8111E_PHY_REG_BMCR,
+                       (uint16_t)(RTL8111E_BMCR_AUTONEG | RTL8111E_BMCR_RESTART_AN));
+
+    for (uint32_t wait = 0U; wait < 2000U; wait++) {
+        (void)rtl8111e_phy_read(RTL8111E_PHY_REG_BMSR);
+        uint16_t bmsr = rtl8111e_phy_read(RTL8111E_PHY_REG_BMSR);
+        if (bmsr & RTL8111E_BMSR_AN_DONE) break;
+        rtl8111e_delay_us(1000U);
+    }
+    return rtl8111e_link_up();
+}
+
+int rtl8111e_reset_link(void)
+{
+    if (!rtl8111e_ready) return 0;
+
+    rtl8111e_phy_write(RTL8111E_PHY_REG_BMCR, RTL8111E_BMCR_RESET);
+    for (uint32_t wait = 0U; wait < 1000U; wait++) {
+        if (!(rtl8111e_phy_read(RTL8111E_PHY_REG_BMCR) & RTL8111E_BMCR_RESET)) break;
+        rtl8111e_delay_us(100U);
+    }
+    return rtl8111e_autonegotiate();
+}
+
+/*
+ * Loopback w PHY (BMCR bit 14). Ramka musi być adresowana do naszego MAC lub broadcast,
+ * bo RCR filtruje odbiór. 1 = zgodne, 0 = błąd.
+ */
 int rtl8111e_loopback_test(const void *frame, uint16_t length)
 {
-    if (!g_ready || !frame || length == 0 || length > TX_BUF_SIZE) return -1;
+    if (!rtl8111e_ready || !frame || length == 0 ||
+        length > RTL8111E_TX_BUF_SIZE) return -1;
 
-    uint32_t tcr = mmio_read32(REG_TCR);
-    mmio_write32(REG_TCR, tcr | 0x00000001U);
+    uint16_t bmcr = rtl8111e_phy_read(RTL8111E_PHY_REG_BMCR);
+    rtl8111e_phy_write(RTL8111E_PHY_REG_BMCR, (uint16_t)(bmcr | RTL8111E_BMCR_LOOPBACK));
 
-    if (rtl8111e_send(frame, length) <= 0) {
-        mmio_write32(REG_TCR, tcr);
-        return 0;
+    int ok = 0;
+    if (rtl8111e_send(frame, length) == 1) {
+        uint8_t result[RTL8111E_RX_BUF_SIZE];
+        for (uint32_t wait = 0U; wait < 100000U; wait++) {
+            int r = rtl8111e_receive(result, RTL8111E_RX_BUF_SIZE);
+            if (r > 0) {
+                ok = (r == (int)length);
+                const uint8_t *src = (const uint8_t *)frame;
+                for (uint32_t i = 0U; ok && i < (uint32_t)length; i++) {
+                    if (result[i] != src[i]) ok = 0;
+                }
+                break;
+            }
+            rtl8111e_delay_us(10U);
+        }
     }
 
-    uint8_t result[TX_BUF_SIZE];
-    int received = rtl8111e_receive(result, TX_BUF_SIZE);
-    mmio_write32(REG_TCR, tcr);
+    rtl8111e_phy_write(RTL8111E_PHY_REG_BMCR, bmcr);
+    return ok;
+}
 
-    if (received != (int)length) return 0;
-    for (uint32_t i = 0; i < (uint32_t)length; i++) {
-        if (result[i] != ((const uint8_t *)frame)[i]) return 0;
+/*
+ * addresses: ciąg adresów MAC po 6 bajtów (count adresów); NULL => akceptuj wszystkie multicast.
+ * Filtr: hash CRC32, 6 bitów (jak w r8169).
+ */
+static uint32_t rtl8111e_crc32_be(const uint8_t *p, uint32_t len)
+{
+    uint32_t crc = 0xFFFFFFFFU;
+    for (uint32_t i = 0U; i < len; i++) {
+        crc ^= p[i];
+        for (uint32_t b = 0U; b < 8U; b++) {
+            crc = (crc & 1U) ? ((crc >> 1) ^ 0xEDB88320U) : (crc >> 1);
+        }
     }
-    return 1;
+    return ~crc;
 }
 
 void rtl8111e_set_multicast(const uint8_t *addresses, uint32_t count)
 {
-    (void)addresses;
-    (void)count;
-    uint32_t hash = 0xFFFFFFFFU;
-    mmio_write32(REG_MAR0, hash);
-    mmio_write32(REG_MAR0 + 4U, hash);
+    if (!rtl8111e_ready) return;
+
+    uint32_t mar[2] = { 0U, 0U };
+    if (!addresses) {
+        mar[0] = 0xFFFFFFFFU;
+        mar[1] = 0xFFFFFFFFU;
+    } else {
+        for (uint32_t i = 0U; i < count; i++) {
+            uint32_t hash = rtl8111e_crc32_be(addresses + i * 6U, 6U) >> 26;
+            mar[hash >> 5] |= 1U << (hash & 31U);
+        }
+    }
+
+    rtl8111e_unlock_config();
+    rtl8111e_mmio_write32(RTL8111E_REG_MAR0, mar[0]);
+    rtl8111e_mmio_write32(RTL8111E_REG_MAR0 + 4U, mar[1]);
+    rtl8111e_lock_config();
 }
 
 void rtl8111e_stats_get(struct rtl8111e_stats *out)
 {
     if (!out) return;
-    *out = g_stats;
+    *out = rtl8111e_stats_data;
+}
+
+void rtl8111e_stats_reset(void)
+{
+    rtl8111e_stats_data = {};
+}
+
+void rtl8111e_shutdown(void)
+{
+    if (!rtl8111e_ready) return;
+    rtl8111e_mmio_write16(RTL8111E_REG_IMR, 0x0000U);
+    rtl8111e_mmio_write8(RTL8111E_REG_CR, 0x00U);
+    rtl8111e_ready = 0;
 }
