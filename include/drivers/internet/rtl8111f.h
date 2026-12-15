@@ -1,160 +1,149 @@
-#ifndef RTL8111F_H
-#define RTL8111F_H
+/*
+* prawa autorskie (C) gpl v3.0 naleza sie do mnie (radosław sitarski)
+* prosze nie kraść
+* 2026
+* kurczatkojestslodkie@gmail.com
+*/
 
-#include <include/printf/types.h>
+#ifndef DRIVERS_INTERNET_RTL8111F_H
+#define DRIVERS_INTERNET_RTL8111F_H
 
-#ifdef __cplusplus
-extern "C" {
-#endif
+#include <stdint.h>
 
-#define RTL8111F_VENDOR_ID 0x10ECU
-#define RTL8111F_DEVICE_ID 0x8168U
-#define RTL8111F_DEVICE_ID_VAR1 0x8167U
-#define RTL8111F_DEVICE_ID_VAR2 0x8169U
-#define RTL8111F_DEVICE_ID_VAR3 0x8171U
-#define RTL8111F_DEVICE_ID_VAR4 0x8172U
+#define RTL8111F_VENDOR_ID        0x10ECU
+#define RTL8111F_DEVICE_ID        0x8168U   /* RTL8111/8168 - podstawowy */
+#define RTL8111F_DEVICE_ID_VAR1   0x8161U
+#define RTL8111F_DEVICE_ID_VAR2   0x8167U
+#define RTL8111F_DEVICE_ID_VAR3   0x8136U
+#define RTL8111F_DEVICE_ID_VAR4   0x8169U
 
-#define RTL8111F_REG_MAC0      0x00U
-#define RTL8111F_REG_MAC4      0x04U
-#define RTL8111F_REG_MAR0      0x08U
-#define RTL8111F_REG_TSD0      0x10U
-#define RTL8111F_REG_TSD1      0x14U
-#define RTL8111F_REG_TSD2      0x18U
-#define RTL8111F_REG_TSD3      0x1CU
-#define RTL8111F_REG_TSAD0     0x20U
-#define RTL8111F_REG_TSAD1     0x24U
-#define RTL8111F_REG_TSAD2     0x28U
-#define RTL8111F_REG_TSAD3     0x2CU
-#define RTL8111F_REG_RBSTART   0x30U
-#define RTL8111F_REG_CMDR      0x37U
-#define RTL8111F_REG_IMR       0x3CU
-#define RTL8111F_REG_ISR       0x3EU
-#define RTL8111F_REG_TCR       0x40U
-#define RTL8111F_REG_RCR       0x44U
-#define RTL8111F_REG_CFG9346   0x50U
-#define RTL8111F_REG_PHYAR     0x6CU
-#define RTL8111F_REG_OOCR      0xE0U
-#define RTL8111F_REG_PHYSTATUS 0xDCU
+/* Pierścienie DMA. Liczba deskryptorów musi być potęgą 2 (wygodniej z maskowaniem). */
+#define RTL8111F_RX_DESC_COUNT    64U
+#define RTL8111F_TX_DESC_COUNT    64U
+#define RTL8111F_RX_BUF_SIZE      2048U
+#define RTL8111F_TX_BUF_SIZE      2048U
+#define RTL8111F_MAX_FRAME_RMS    1536U     /* RxMaxSize: 1518 + zapas */
 
-#define RTL8111F_CMD_STOP        0x01U
-#define RTL8111F_CMD_START       0x02U
-#define RTL8111F_CMD_RX_ENABLE   0x04U
-#define RTL8111F_CMD_TX_ENABLE   0x08U
-#define RTL8111F_CMD_RESET_RX    0x10U
-#define RTL8111F_CMD_RESET_TX    0x20U
+/* Rejestry MMIO */
+#define RTL8111F_REG_IDR0         0x00U     /* MAC, bajtowo 0x00..0x05 */
+#define RTL8111F_REG_MAR0         0x08U     /* multicast hash, 8 bajtów */
+#define RTL8111F_REG_TNPDS_LO     0x20U     /* adres ring TX (normal priority) */
+#define RTL8111F_REG_TNPDS_HI     0x24U
+#define RTL8111F_REG_CR           0x37U     /* ChipCmd */
+#define RTL8111F_REG_TPPOLL       0x38U     /* kick TX */
+#define RTL8111F_REG_IMR          0x3CU     /* maska przerwań, 16 bit */
+#define RTL8111F_REG_ISR          0x3EU     /* status przerwań, 16 bit (zapis 1 = kasuj) */
+#define RTL8111F_REG_TCR          0x40U
+#define RTL8111F_REG_RCR          0x44U
+#define RTL8111F_REG_CFG9346      0x50U     /* odblokowanie rejestrów chronionych */
+#define RTL8111F_REG_PHYAR        0x60U     /* dostęp do PHY (MII) */
+#define RTL8111F_REG_PHYSTATUS    0x6CU     /* 8 bit: link, duplex, prędkość */
+#define RTL8111F_REG_RMS          0xDAU     /* RxMaxSize, 16 bit */
+#define RTL8111F_REG_CPLUSCMD     0xE0U     /* tryb C+, 16 bit */
+#define RTL8111F_REG_RDSAR_LO     0xE4U     /* adres ring RX */
+#define RTL8111F_REG_RDSAR_HI     0xE8U
 
-#define RTL8111F_ISR_TX_OK       0x0001U
-#define RTL8111F_ISR_RX_OK       0x0002U
-#define RTL8111F_ISR_RX_ERR      0x0040U
-#define RTL8111F_ISR_TX_ERR      0x0080U
-#define RTL8111F_ISR_PCI_ERR     0x4000U
-#define RTL8111F_ISR_SYS_ERR     0x8000U
+/* ChipCmd (0x37) */
+#define RTL8111F_CR_RST           0x10U
+#define RTL8111F_CR_RE            0x08U     /* receiver enable */
+#define RTL8111F_CR_TE            0x04U     /* transmitter enable */
 
-#define RTL8111F_RCR_ACCEPT_MYMAC     0x0010U
-#define RTL8111F_RCR_ACCEPT_PHYS      0x0020U
-#define RTL8111F_RCR_ACCEPT_MULTICAST 0x0008U
-#define RTL8111F_RCR_ACCEPT_BROADCAST 0x0004U
-#define RTL8111F_RCR_ACCEPT_ERR       0x0001U
-#define RTL8111F_RCR_ACCEPT_RUNT      0x0002U
-#define RTL8111F_RCR_BUFFER_8K        0x0000U
-#define RTL8111F_RCR_BUFFER_16K       0x0800U
-#define RTL8111F_RCR_BUFFER_32K       0x1000U
-#define RTL8111F_RCR_BUFFER_64K       0x1800U
-#define RTL8111F_RCR_RXFTH_MASK       0x0300U
+/* Cfg9346 */
+#define RTL8111F_CFG9346_UNLOCK   0xC0U
+#define RTL8111F_CFG9346_LOCK     0x00U
 
-#define RTL8111F_TSD_OWN     (1U << 31U)
-#define RTL8111F_TSD_LENGTH_MASK 0x0000FFFFU
-#define RTL8111F_TSD_TX_UNDERRUN  (1U << 30U)
-#define RTL8111F_TSD_TX_ABORTED   (1U << 29U)
-#define RTL8111F_TSD_TX_CARRIER   (1U << 28U)
+/* TPPOLL */
+#define RTL8111F_TPPOLL_NPQ       0x40U
 
-#define RTL8111F_PHY_REG_BMCR 0x00U
-#define RTL8111F_PHY_REG_BMSR 0x01U
-#define RTL8111F_PHY_REG_ID1  0x02U
-#define RTL8111F_PHY_REG_ID2  0x03U
-#define RTL8111F_PHY_REG_ANAR 0x04U
-#define RTL8111F_PHY_REG_ANLPAR 0x05U
-#define RTL8111F_PHY_REG_ANER 0x06U
+/* ISR / IMR */
+#define RTL8111F_ISR_ROK          0x0001U
+#define RTL8111F_ISR_RER          0x0002U
+#define RTL8111F_ISR_TOK          0x0004U
+#define RTL8111F_ISR_TER          0x0008U
+#define RTL8111F_ISR_LINKCHG      0x0020U
 
-#define RTL8111F_BMCR_RESET    (1U << 15U)
-#define RTL8111F_BMCR_AUTONEG  (1U << 12U)
-#define RTL8111F_BMCR_DUPLEX   (1U << 8U)
-#define RTL8111F_BMCR_SPEED100 (1U << 13U)
-#define RTL8111F_BMCR_PDOWN    (1U << 11U)
-#define RTL8111F_BMCR_ISOLATE  (1U << 10U)
-#define RTL8111F_BMCR_LOOPBACK (1U << 14U)
+/* CPlusCmd */
+#define RTL8111F_CPLUS_PCIMULRW   0x0008U
 
-#define RTL8111F_BMSR_LINK     (1U << 2U)
-#define RTL8111F_BMSR_AN_DONE  (1U << 5U)
-#define RTL8111F_BMSR_100FD    (1U << 8U)
-#define RTL8111F_BMSR_100HD    (1U << 7U)
-#define RTL8111F_BMSR_1000FD   (1U << 11U)
-#define RTL8111F_BMSR_10FD     (1U << 6U)
-#define RTL8111F_BMSR_10HD     (1U << 5U)
+/* RCR: bity akceptacji i progi DMA */
+#define RTL8111F_RCR_AAP          0x00000001U  /* accept all physical */
+#define RTL8111F_RCR_APM          0x00000002U  /* accept physical match (własny MAC) */
+#define RTL8111F_RCR_AM           0x00000004U  /* accept multicast */
+#define RTL8111F_RCR_AB           0x00000008U  /* accept broadcast */
+#define RTL8111F_RCR_MXDMA_UNL    0x00000700U  /* MXDMA = unlimited */
+#define RTL8111F_RCR_RXFTH_NONE   0x0000E000U  /* RXFTH = bez progu */
+#define RTL8111F_RCR_DEFAULT      (RTL8111F_RCR_APM | RTL8111F_RCR_AM | RTL8111F_RCR_AB | \
+                                   RTL8111F_RCR_MXDMA_UNL | RTL8111F_RCR_RXFTH_NONE)
 
-#define RTL8111F_RX_BUF_SIZE 16384U
-#define RTL8111F_TX_BUF_SIZE 2048U
-#define RTL8111F_TX_DESC_COUNT 8U
-#define RTL8111F_MAX_FRAME_SIZE 1518U
+/* TCR */
+#define RTL8111F_TCR_MXDMA_UNL    0x00000700U
+#define RTL8111F_TCR_IFG_NORMAL   0x03000000U
+#define RTL8111F_TCR_DEFAULT      (RTL8111F_TCR_IFG_NORMAL | RTL8111F_TCR_MXDMA_UNL)
 
-#define RTL8111F_LINK_DOWN   0U
-#define RTL8111F_LINK_10_HD  1U
-#define RTL8111F_LINK_10_FD  2U
-#define RTL8111F_LINK_100_HD 3U
-#define RTL8111F_LINK_100_FD 4U
-#define RTL8111F_LINK_1000_FD 5U
+/* Deskryptor (opts1) */
+#define RTL8111F_DESC_OWN         0x80000000U  /* 1 = własność karty */
+#define RTL8111F_DESC_EOR         0x40000000U  /* koniec pierścienia */
+#define RTL8111F_DESC_FS          0x20000000U  /* pierwszy segment */
+#define RTL8111F_DESC_LS          0x10000000U  /* ostatni segment */
+#define RTL8111F_DESC_RX_ERR      0x00200000U  /* RES - błąd odbioru */
+#define RTL8111F_DESC_LEN_MASK    0x00003FFFU
 
-#define RTL8111F_STATS_RESET 0x01U
-#define RTL8111F_STATS_ALL   0x02U
+/* PHYAR: bit 31 = flaga. Zapis: ustaw flagę+dane, czekaj aż flaga się wyzeruje.
+ * Odczyt: wpisz tylko adres, czekaj aż flaga się USTAWI, dane są w bitach 0..15. */
+#define RTL8111F_PHYAR_FLAG       0x80000000U
+#define RTL8111F_PHYAR_DATA_MASK  0x0000FFFFU
+
+/* Rejestry MII (PHY) */
+#define RTL8111F_PHY_REG_BMCR     0x00U
+#define RTL8111F_PHY_REG_BMSR     0x01U
+#define RTL8111F_BMCR_LOOPBACK    0x4000U
+#define RTL8111F_BMCR_RESET       0x8000U
+#define RTL8111F_BMCR_AUTONEG     0x1000U
+#define RTL8111F_BMCR_RESTART_AN  0x0200U
+#define RTL8111F_BMSR_LINK        0x0004U
+#define RTL8111F_BMSR_AN_DONE     0x0020U
+
+/* PHYSTATUS (0x6C, 8 bit) */
+#define RTL8111F_PHYS_FULLDUP     0x01U
+#define RTL8111F_PHYS_LINK        0x02U
+#define RTL8111F_PHYS_10          0x04U
+#define RTL8111F_PHYS_100         0x08U
+#define RTL8111F_PHYS_1000        0x80U
 
 struct rtl8111f_stats {
-    uint32_t tx_packets;
-    uint32_t tx_bytes;
-    uint32_t tx_errors;
-    uint32_t tx_deferred;
-    uint32_t tx_underrun;
-    uint32_t tx_aborted;
-    uint32_t tx_carrier;
     uint32_t rx_packets;
     uint32_t rx_bytes;
     uint32_t rx_errors;
-    uint32_t rx_missed;
-    uint32_t rx_crc_errors;
-    uint32_t rx_frame_errors;
-    uint32_t rx_fifo_errors;
-    uint32_t resets;
-    uint32_t link_changes;
-    uint32_t autoneg_failures;
+    uint32_t tx_packets;
+    uint32_t tx_bytes;
+    uint32_t tx_errors;
+    uint32_t tx_underrun;
+    uint32_t tx_aborted;
+    uint32_t tx_carrier;
 };
 
 struct rtl8111f_link_info {
-    uint8_t link_up;
-    uint8_t full_duplex;
-    uint8_t autoneg_done;
-    uint8_t speed_mbps;
+    uint8_t  link_up;
+    uint8_t  full_duplex;
+    uint8_t  autoneg_done;
+    uint16_t speed_mbps;
 };
 
-int rtl8111f_init(void);
-int rtl8111f_is_ready(void);
-int rtl8111f_get_mac(uint8_t mac[6]);
-int rtl8111f_send(const void *frame, uint16_t length);
-int rtl8111f_receive(void *frame, uint16_t capacity);
-
-int rtl8111f_link_up(void);
-int rtl8111f_link_info(struct rtl8111f_link_info *info);
-int rtl8111f_speed_mbps(void);
-int rtl8111f_duplex_full(void);
-int rtl8111f_autonegotiate(void);
-int rtl8111f_reset_link(void);
-
-int rtl8111f_loopback_test(const void *frame, uint16_t length);
+int  rtl8111f_init(void);
+int  rtl8111f_is_ready(void);
+int  rtl8111f_get_mac(uint8_t mac[6]);
+int  rtl8111f_send(const void *frame, uint16_t length);
+int  rtl8111f_receive(void *frame, uint16_t capacity);
+int  rtl8111f_link_up(void);
+int  rtl8111f_link_info(struct rtl8111f_link_info *info);
+int  rtl8111f_speed_mbps(void);
+int  rtl8111f_duplex_full(void);
+int  rtl8111f_autonegotiate(void);
+int  rtl8111f_reset_link(void);
+int  rtl8111f_loopback_test(const void *frame, uint16_t length);
 void rtl8111f_set_multicast(const uint8_t *addresses, uint32_t count);
 void rtl8111f_stats_get(struct rtl8111f_stats *out);
 void rtl8111f_stats_reset(void);
 void rtl8111f_shutdown(void);
 
-#ifdef __cplusplus
-}
-#endif
-
-#endif
+#endif /* DRIVERS_INTERNET_RTL8111F_H */
