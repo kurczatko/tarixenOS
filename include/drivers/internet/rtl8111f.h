@@ -10,6 +10,10 @@
 
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #define RTL8111F_VENDOR_ID        0x10ECU
 #define RTL8111F_DEVICE_ID        0x8168U   /* RTL8111/8168 - podstawowy */
 #define RTL8111F_DEVICE_ID_VAR1   0x8161U
@@ -145,5 +149,8 @@ void rtl8111f_set_multicast(const uint8_t *addresses, uint32_t count);
 void rtl8111f_stats_get(struct rtl8111f_stats *out);
 void rtl8111f_stats_reset(void);
 void rtl8111f_shutdown(void);
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* DRIVERS_INTERNET_RTL8111F_H */

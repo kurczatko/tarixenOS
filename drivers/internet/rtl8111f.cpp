@@ -231,6 +231,10 @@ static void rtl8111f_rings_init(void)
     RTL8111F_BARRIER();
 }
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 int rtl8111f_init(void)
 {
     if (rtl8111f_ready) return 1;
@@ -530,3 +534,6 @@ void rtl8111f_shutdown(void)
     rtl8111f_mmio_write8(RTL8111F_REG_CR, 0x00U);
     rtl8111f_ready = 0;
 }
+#ifdef __cplusplus
+}
+#endif

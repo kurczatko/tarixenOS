@@ -10,6 +10,10 @@
 
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /*
  * Realtek RTL8111E (rodzina RTL8168, PCIe GbE), tryb C+ z pierścieniami deskryptorów.
  * Sprawdź identyfikator na swojej płycie: lspci -nn | grep -i realtek
@@ -140,5 +144,8 @@ void rtl8111e_set_multicast(const uint8_t *addresses, uint32_t count);
 void rtl8111e_stats_get(struct rtl8111e_stats *out);
 void rtl8111e_stats_reset(void);
 void rtl8111e_shutdown(void);
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* DRIVERS_INTERNET_RTL8111E_H */

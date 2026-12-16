@@ -14,6 +14,7 @@
 #define SECTOR_SIZE    512
 #define ENTRIES_PER_SECTOR (SECTOR_SIZE / sizeof(struct fat32_entry))
 #define INVALID_LBA    0xFFFFFFFFu
+#define DIR_SLOT_SIZE  32
 
 #define ATA_DATA    0x1F0
 #define ATA_STATUS  0x1F7
@@ -22,6 +23,12 @@
 
 #define BCACHE_SLOTS 32
 #define ZERO_CHUNK   8
+
+/*dlugie nazwy*/
+#define LFN_MAX_CHARS       255
+#define LFN_MAX_PARTS       20
+#define LFN_CHARS_PER_PART  13
+#define LFN_NAME_BUF        (LFN_MAX_CHARS + 1)
 
 struct fat32_bpb {
     uint8_t jump[3];
@@ -52,6 +59,41 @@ struct fat32_bpb {
     char label[11];
     char type[8];
 } __attribute__((packed));
+
+struct fat32_lfn {
+    uint8_t order;
+    uint16_t name1[5];
+    uint8_t attributes;
+    uint8_t type;
+    uint8_t checksum;
+    uint16_t name2[6];
+    uint16_t cluster;
+    uint16_t name3[2];
+} __attribute__((packed));
+
+/* Stan zbierania wpisow LFN, zanim trafi do nich wpis 8.3 */
+struct lfn_acc {
+    uint8_t active;
+    uint8_t complete;
+    uint8_t checksum;
+    uint8_t count;
+    uint8_t expect;
+    uint16_t units[LFN_MAX_PARTS * LFN_CHARS_PER_PART];
+};
+
+/* Pozycja slotu w katalogu: klaster, sektor w klastrze, indeks wpisu w sektorze */
+struct slot_pos {
+    uint32_t cluster;
+    uint32_t sec;
+    uint32_t idx;
+};
+
+/* Opis calej sekwencji wpisow (LFN + wpis 8.3) znalezionej w katalogu */
+struct dir_ref {
+    struct slot_pos first;
+    struct slot_pos self;
+    uint32_t lfn_count;
+};
 
 static struct fat32_bpb bpb;
 static uint32_t current_dir = FAT32_ROOT_CLUSTER;
@@ -457,6 +499,126 @@ static int is_listable(const struct fat32_entry *e)
            (e->attributes & 0x3F) != 0x0F && !(e->attributes & 0x08);
 }
 
+/* Wpis LFN: atrybuty = 0x0F (z maska 0x3F, zeby odroznic od wpisu 8.3 z tymi bitami) */
+static int is_lfn_entry(const struct fat32_entry *e)
+{
+    return (e->attributes & 0x3F) == 0x0F;
+}
+
+static uint8_t lfn_checksum(const char *short_name)
+{
+    uint8_t sum = 0;
+    for (uint32_t i = 0; i < 11; i++)
+        sum = (uint8_t)(((sum & 1) ? 0x80 : 0) + (sum >> 1) + (uint8_t)short_name[i]);
+    return sum;
+}
+
+static void lfn_reset(struct lfn_acc *a)
+{
+    a->active = 0;
+    a->complete = 0;
+    a->count = 0;
+    a->expect = 0;
+    a->checksum = 0;
+}
+
+/* Przyjmuje kolejny wpis LFN. Wpisy przychodza od najwyzszego numeru do 1,
+ * a pierwszy ma bit 0x40 (ostatni logiczny fragment). */
+static void lfn_feed(struct lfn_acc *a, const struct fat32_lfn *r)
+{
+    uint8_t seq = r->order & 0x1F;
+    uint32_t base;
+
+    if (r->order & 0x40) {
+        if (seq == 0 || seq > LFN_MAX_PARTS) {
+            lfn_reset(a);
+            return;
+        }
+        lfn_reset(a);
+        a->active = 1;
+        a->count = seq;
+        a->checksum = r->checksum;
+        a->expect = seq;
+    } else if (!a->active || seq == 0 || seq != a->expect || r->checksum != a->checksum) {
+        lfn_reset(a);
+        return;
+    }
+
+    base = (uint32_t)(seq - 1) * LFN_CHARS_PER_PART;
+    for (uint32_t j = 0; j < 5; j++) a->units[base + j] = r->name1[j];
+    for (uint32_t j = 0; j < 6; j++) a->units[base + 5 + j] = r->name2[j];
+    for (uint32_t j = 0; j < 2; j++) a->units[base + 11 + j] = r->name3[j];
+    a->expect = seq - 1;
+    if (seq == 1) a->complete = 1;
+}
+
+/* Sklada zebrane jednostki w tekst. Zwraca dlugosc. Bajty sa traktowane
+ * jak jednostki 0..255, wiec odczyt i zapis sa symetryczne. */
+static uint32_t lfn_build(const struct lfn_acc *a, char *out, uint32_t cap)
+{
+    uint32_t n = 0, total = (uint32_t)a->count * LFN_CHARS_PER_PART;
+    if (!cap) return 0;
+    for (uint32_t i = 0; i < total && n + 1 < cap; i++) {
+        uint16_t u = a->units[i];
+        if (u == 0 || u == 0xFFFF) break;
+        out[n++] = (u < 0x100) ? (char)u : '?';
+    }
+    out[n] = 0;
+    return n;
+}
+
+static char up(char c)
+{
+    return (c >= 'a' && c <= 'z') ? (char)(c - 32) : c;
+}
+
+static int name_equal_ci(const char *a, const char *b)
+{
+    for (;;) {
+        char x = up(*a), y = up(*b);
+        if (x != y) return 0;
+        if (!*a) return 1;
+        a++;
+        b++;
+    }
+}
+
+/* Znaki dopuszczalne w nazwie 8.3 */
+static int is_short_char(char c)
+{
+    static const char extra[] = "!#$%&'()-@^_`{}~";
+    if (c >= '0' && c <= '9') return 1;
+    if (c >= 'A' && c <= 'Z') return 1;
+    for (const char *p = extra; *p; p++)
+        if (*p == c) return 1;
+    return 0;
+}
+
+/* Nazwa miesci sie w 8.3. allow_lower=1: male litery sa akceptowane
+ * (przy wyszukiwaniu), allow_lower=0: tylko wielkie (przy tworzeniu bez LFN). */
+static int fits_83(const char *name, int allow_lower)
+{
+    uint32_t base = 0, ext = 0;
+    int dot = 0;
+    for (const char *p = name; *p; p++) {
+        char c = *p;
+        if (c == '.') {
+            if (dot || base == 0) return 0;
+            dot = 1;
+            continue;
+        }
+        if (allow_lower) c = up(c);
+        if (!is_short_char(c)) return 0;
+        if (dot) {
+            if (++ext > 3) return 0;
+        } else if (++base > 8) {
+            return 0;
+        }
+    }
+    if (dot && ext == 0) return 0;
+    return base > 0;
+}
+
 static void make_name(const char *input, char output[11])
 {
     uint32_t i;
@@ -497,6 +659,7 @@ static void format_short_name(const char short_name[11], char name[13])
 struct dir_iter {
     uint32_t cluster, sec, lba, idx, hops;
     uint8_t loaded;
+    struct lfn_acc lfn;
     char buf[SECTOR_SIZE];
 };
 
@@ -508,6 +671,7 @@ static void dir_begin(struct dir_iter *it, uint32_t cluster)
     it->hops = 0;
     it->idx = ENTRIES_PER_SECTOR;
     it->loaded = 0;
+    lfn_reset(&it->lfn);
 }
 
 static struct fat32_entry *dir_next(struct dir_iter *it)
@@ -529,30 +693,276 @@ static struct fat32_entry *dir_next(struct dir_iter *it)
     return ((struct fat32_entry *)it->buf) + it->idx++;
 }
 
-/* Szuka wpisu w katalogu.
- * Zwraca: 1 = znaleziono (*out wskazuje do sector), 0 = nie ma, -1 = blad odczytu.
- * Rozroznienie 0/-1 jest potrzebne np. przy szukaniu wolnej nazwy. */
+/* Nastepny widoczny wpis z pelna nazwa (dlugą albo 8.3) w name_out.
+ * Zwraca wpis; wpis z name[0]==0 oznacza koniec katalogu. */
+static struct fat32_entry *dir_next_named(struct dir_iter *it, char *name_out, uint32_t cap)
+{
+    struct fat32_entry *e;
+    while ((e = dir_next(it))) {
+        if (e->name[0] == 0) return e;
+        if ((uint8_t)e->name[0] == 0xE5) {
+            lfn_reset(&it->lfn);
+            continue;
+        }
+        if (is_lfn_entry(e)) {
+            lfn_feed(&it->lfn, (const struct fat32_lfn *)e);
+            continue;
+        }
+        if (!is_listable(e)) {
+            lfn_reset(&it->lfn);
+            continue;
+        }
+        if (it->lfn.complete && it->lfn.checksum == lfn_checksum(e->name)) {
+            lfn_build(&it->lfn, name_out, cap);
+        } else {
+            format_short_name(e->name, name_out);
+        }
+        lfn_reset(&it->lfn);
+        return e;
+    }
+    return 0;
+}
+
+/* ---- Operacje na pozycjach slotow katalogu ---- */
+
+static uint32_t slot_lba(const struct slot_pos *p)
+{
+    return cluster_sector(p->cluster) + p->sec;
+}
+
+/* Przesuwa pozycje o jeden slot, podazajac lancuchem FAT. */
+static void pos_next(struct slot_pos *p)
+{
+    if (++p->idx < ENTRIES_PER_SECTOR) return;
+    p->idx = 0;
+    if (++p->sec < bpb.sectors_per_cluster) return;
+    p->sec = 0;
+    p->cluster = fat_entry(p->cluster);
+}
+
+/* Zapisuje 32-bajtowy rekord w danym slocie (odczyt-modyfikacja-zapis). */
+static int slot_store(const struct slot_pos *p, const uint8_t *rec)
+{
+    char buf[SECTOR_SIZE];
+    uint32_t lba = slot_lba(p);
+    uint8_t *dst;
+    if (dev_read(lba, 1, buf)) return -1;
+    dst = (uint8_t *)buf + p->idx * DIR_SLOT_SIZE;
+    for (uint32_t k = 0; k < DIR_SLOT_SIZE; k++) dst[k] = rec[k];
+    return dev_write(lba, 1, buf);
+}
+
+static void slot_mark_deleted(const struct slot_pos *p)
+{
+    char buf[SECTOR_SIZE];
+    uint32_t lba = slot_lba(p);
+    if (dev_read(lba, 1, buf)) return;
+    buf[p->idx * DIR_SLOT_SIZE] = (char)0xE5;
+    dev_write(lba, 1, buf);
+}
+
+/* Oznacza jako usuniete wszystkie wpisy LFN poprzedzajace wpis 8.3. */
+static void dir_mark_lfn_deleted(const struct dir_ref *ref)
+{
+    struct slot_pos p = ref->first;
+    for (uint32_t k = 0; k < ref->lfn_count; k++) {
+        slot_mark_deleted(&p);
+        pos_next(&p);
+    }
+}
+
+/* Szuka `need` kolejnych wolnych slotow w katalogu. Rozszerza katalog
+ * o nowy klaster, gdy trzeba. Zwraca 0 przy sukcesie. */
+static int dir_find_free_run(uint32_t directory, uint32_t need, struct slot_pos *out)
+{
+    char buf[SECTOR_SIZE];
+    struct fat32_entry *entries = (struct fat32_entry *)buf;
+    struct slot_pos start;
+    uint32_t cluster = directory, last = 0, hops = 0, run = 0;
+
+    if (!is_valid_cluster(directory)) return -1;
+    start.cluster = 0;
+    start.sec = 0;
+    start.idx = 0;
+
+    while (is_valid_cluster(cluster) && hops++ <= total_clusters) {
+        for (uint32_t s = 0; s < bpb.sectors_per_cluster; s++) {
+            if (dev_read(cluster_sector(cluster) + s, 1, buf)) return -1;
+            for (uint32_t i = 0; i < ENTRIES_PER_SECTOR; i++) {
+                uint8_t c0 = (uint8_t)entries[i].name[0];
+                if (c0 == 0 || c0 == 0xE5) {
+                    if (run == 0) {
+                        start.cluster = cluster;
+                        start.sec = s;
+                        start.idx = i;
+                    }
+                    if (++run >= need) {
+                        *out = start;
+                        return 0;
+                    }
+                } else {
+                    run = 0;
+                }
+            }
+        }
+        last = cluster;
+        cluster = fat_entry(cluster);
+    }
+
+    if (!last) return -1;
+    while (run < need) {
+        uint32_t c = alloc_cluster();
+        if (!c) return -1;
+        set_fat_entry(last, c);
+        if (run == 0) {
+            start.cluster = c;
+            start.sec = 0;
+            start.idx = 0;
+        }
+        run += bpb.sectors_per_cluster * ENTRIES_PER_SECTOR;
+        last = c;
+    }
+    *out = start;
+    return 0;
+}
+
+/* Czy w katalogu jest juz wpis 8.3 o takiej nazwie. */
+static int dir_has_short(uint32_t directory, const char short_name[11])
+{
+    struct dir_iter it;
+    struct fat32_entry *e;
+    dir_begin(&it, directory);
+    while ((e = dir_next(&it))) {
+        if (e->name[0] == 0) break;
+        if (is_listable(e) && memory_compare(e->name, short_name, 11) == 0) return 1;
+    }
+    return 0;
+}
+
+/* Tworzy unikalna nazwe 8.3 (np. LONGFI~1.TXT) dla dlugiej nazwy. */
+static int make_alias(const char *name, uint32_t directory, char out[11])
+{
+    char base[8], ext[3];
+    uint32_t blen = 0, elen = 0, len = 0, last_dot = LFN_MAX_CHARS + 1;
+
+    for (; name[len]; len++)
+        if (name[len] == '.') last_dot = len;
+
+    for (uint32_t i = 0; name[i]; i++) {
+        char c;
+        if (name[i] == '.' || name[i] == ' ') continue;
+        c = up(name[i]);
+        if (!is_short_char(c)) c = '_';
+        if (i < last_dot) {
+            if (blen < 8) base[blen++] = c;
+        } else if (elen < 3) {
+            ext[elen++] = c;
+        }
+    }
+    if (blen == 0) {
+        base[0] = '_';
+        blen = 1;
+    }
+
+    for (uint32_t n = 1; n <= 9999; n++) {
+        char sn[11], digits[6], tmp[6];
+        uint32_t dl = 0, tn = 0, v = n, keep, tl;
+
+        while (v) {
+            tmp[tn++] = (char)('0' + v % 10);
+            v /= 10;
+        }
+        while (tn) digits[dl++] = tmp[--tn];
+
+        tl = dl + 1;
+        keep = blen < 8 - tl ? blen : 8 - tl;
+
+        for (uint32_t k = 0; k < 11; k++) sn[k] = ' ';
+        for (uint32_t k = 0; k < keep; k++) sn[k] = base[k];
+        sn[keep] = '~';
+        for (uint32_t k = 0; k < dl; k++) sn[keep + 1 + k] = digits[k];
+        for (uint32_t k = 0; k < elen; k++) sn[8 + k] = ext[k];
+
+        if (!dir_has_short(directory, sn)) {
+            for (uint32_t k = 0; k < 11; k++) out[k] = sn[k];
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Szuka wpisu po dlugiej nazwie (bez rozrozniania wielkosci liter) albo po
+ * nazwie 8.3. Zwraca: 1 = znaleziono (*out wskazuje do sector), 0 = nie ma,
+ * -1 = blad odczytu. Jesli ref != NULL, wypelnia zakres wpisow LFN. */
 static int find_entry_ex(const char *name, uint32_t directory, char *sector,
-                         uint32_t *sector_number, struct fat32_entry **out)
+                         uint32_t *sector_number, struct fat32_entry **out,
+                         struct dir_ref *ref)
 {
     char wanted[11];
+    char lname[LFN_NAME_BUF];
     struct fat32_entry *entries = (struct fat32_entry *)sector;
+    struct lfn_acc acc;
+    struct slot_pos first_lfn;
     uint32_t hops = 0;
-    make_name(name, wanted);
+    int short_ok = fits_83(name, 1);
+
+    if (short_ok) make_name(name, wanted);
     *out = 0;
+    lfn_reset(&acc);
+    first_lfn.cluster = 0;
+    first_lfn.sec = 0;
+    first_lfn.idx = 0;
 
     while (is_valid_cluster(directory) && hops++ <= total_clusters) {
         for (uint32_t s = 0; s < bpb.sectors_per_cluster; s++) {
             uint32_t lba = cluster_sector(directory) + s;
             if (dev_read(lba, 1, sector)) return -1;
             for (uint32_t i = 0; i < ENTRIES_PER_SECTOR; i++) {
-                if (entries[i].name[0] == 0) return 0;
-                if (!is_listable(&entries[i])) continue;
-                if (memory_compare(entries[i].name, wanted, 11) == 0) {
+                struct fat32_entry *e = &entries[i];
+                struct slot_pos here;
+                int has_lfn, hit = 0;
+
+                if (e->name[0] == 0) return 0;
+                if ((uint8_t)e->name[0] == 0xE5) {
+                    lfn_reset(&acc);
+                    continue;
+                }
+                if (is_lfn_entry(e)) {
+                    if (!acc.active) {
+                        first_lfn.cluster = directory;
+                        first_lfn.sec = s;
+                        first_lfn.idx = i;
+                    }
+                    lfn_feed(&acc, (const struct fat32_lfn *)e);
+                    continue;
+                }
+                if (!is_listable(e)) {
+                    lfn_reset(&acc);
+                    continue;
+                }
+
+                here.cluster = directory;
+                here.sec = s;
+                here.idx = i;
+
+                has_lfn = acc.complete && acc.checksum == lfn_checksum(e->name);
+                if (has_lfn) {
+                    lfn_build(&acc, lname, sizeof lname);
+                    hit = name_equal_ci(lname, name);
+                }
+                if (!hit && short_ok && memory_compare(e->name, wanted, 11) == 0) hit = 1;
+
+                if (hit) {
                     *sector_number = lba;
-                    *out = &entries[i];
+                    *out = e;
+                    if (ref) {
+                        ref->self = here;
+                        ref->first = has_lfn ? first_lfn : here;
+                        ref->lfn_count = has_lfn ? acc.count : 0;
+                    }
                     return 1;
                 }
+                lfn_reset(&acc);
             }
         }
         directory = fat_entry(directory);
@@ -563,43 +973,71 @@ static int find_entry_ex(const char *name, uint32_t directory, char *sector,
 static struct fat32_entry *find_entry(const char *name, uint32_t directory, char *sector, uint32_t *sector_number)
 {
     struct fat32_entry *e = 0;
-    if (find_entry_ex(name, directory, sector, sector_number, &e) != 1) return 0;
+    if (find_entry_ex(name, directory, sector, sector_number, &e, 0) != 1) return 0;
     return e;
 }
 
+/* Buduje rekord LFN nr k (1..parts) dla nazwy. Pierwszy zapisany
+ * (k == parts) dostaje bit 0x40. */
+static void lfn_make_record(struct fat32_lfn *r, const char *name, uint32_t len,
+                            uint32_t parts, uint32_t k, uint8_t sum)
+{
+    uint16_t u[LFN_CHARS_PER_PART];
+    uint32_t base = (k - 1) * LFN_CHARS_PER_PART;
+
+    for (uint32_t j = 0; j < LFN_CHARS_PER_PART; j++) {
+        uint32_t idx = base + j;
+        if (idx < len) u[j] = (uint8_t)name[idx];
+        else if (idx == len) u[j] = 0x0000;
+        else u[j] = 0xFFFF;
+    }
+
+    r->order = (uint8_t)(k | (k == parts ? 0x40 : 0));
+    for (uint32_t j = 0; j < 5; j++) r->name1[j] = u[j];
+    for (uint32_t j = 0; j < 6; j++) r->name2[j] = u[5 + j];
+    for (uint32_t j = 0; j < 2; j++) r->name3[j] = u[11 + j];
+    r->attributes = 0x0F;
+    r->type = 0;
+    r->checksum = sum;
+    r->cluster = 0;
+}
+
+/* Tworzy wpis (LFN jesli trzeba + wpis 8.3). Wpis 8.3 jest czytany na nowo
+ * po zapisie LFN, zeby bufor sector nie nadpisal rekordow LFN. */
 static struct fat32_entry *new_entry(const char *name, uint8_t attributes, char *sector, uint32_t *sector_number)
 {
-    struct fat32_entry *entries = (struct fat32_entry *)sector;
-    uint32_t cluster = current_dir, last = 0, hops = 0, lba;
+    char short_name[11];
+    struct slot_pos pos;
+    uint32_t len = 0, parts = 0;
+    uint8_t sum;
     struct fat32_entry *e;
+    uint32_t lba;
 
-    while (is_valid_cluster(cluster) && hops++ <= total_clusters) {
-        for (uint32_t s = 0; s < bpb.sectors_per_cluster; s++) {
-            lba = cluster_sector(cluster) + s;
-            if (dev_read(lba, 1, sector)) return 0;
-            for (uint32_t i = 0; i < ENTRIES_PER_SECTOR; i++) {
-                e = &entries[i];
-                if (e->name[0] == 0 || (uint8_t)e->name[0] == 0xE5) {
-                    uint8_t *p = (uint8_t *)e;
-                    for (uint32_t k = 0; k < sizeof(*e); k++) p[k] = 0;
-                    make_name(name, e->name);
-                    e->attributes = attributes;
-                    *sector_number = lba;
-                    return e;
-                }
-            }
-        }
-        last = cluster;
-        cluster = fat_entry(cluster);
+    while (name[len]) len++;
+    if (len == 0 || len > LFN_MAX_CHARS) return 0;
+
+    if (fits_83(name, 0)) {
+        make_name(name, short_name);
+    } else {
+        parts = (len + LFN_CHARS_PER_PART - 1) / LFN_CHARS_PER_PART;
+        if (!make_alias(name, current_dir, short_name)) return 0;
     }
-    if (!last) return 0;
-    cluster = alloc_cluster();
-    if (!cluster) return 0;
-    set_fat_entry(last, cluster);
-    lba = cluster_sector(cluster);
+
+    if (dir_find_free_run(current_dir, parts + 1, &pos)) return 0;
+
+    sum = lfn_checksum(short_name);
+    for (uint32_t k = parts; k > 0; k--) {
+        struct fat32_lfn rec;
+        lfn_make_record(&rec, name, len, parts, k, sum);
+        if (slot_store(&pos, (const uint8_t *)&rec)) return 0;
+        pos_next(&pos);
+    }
+
+    lba = slot_lba(&pos);
     if (dev_read(lba, 1, sector)) return 0;
-    e = &entries[0];
-    make_name(name, e->name);
+    e = ((struct fat32_entry *)sector) + pos.idx;
+    for (uint32_t k = 0; k < sizeof(*e); k++) ((uint8_t *)e)[k] = 0;
+    for (uint32_t k = 0; k < 11; k++) e->name[k] = short_name[k];
     e->attributes = attributes;
     *sector_number = lba;
     return e;
@@ -615,6 +1053,17 @@ static int dir_is_empty(uint32_t cluster)
         if (is_listable(e)) return 0;
     }
     return 1;
+}
+
+static void copy_name(char *dst, uint32_t cap, const char *src)
+{
+    uint32_t i = 0;
+    if (!cap) return;
+    while (src[i] && i + 1 < cap) {
+        dst[i] = src[i];
+        i++;
+    }
+    dst[i] = 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -991,14 +1440,17 @@ int delete_file(const char *name)
 {
     char sector[SECTOR_SIZE];
     uint32_t sector_number;
+    struct fat32_entry *e = 0;
+    struct dir_ref ref;
     if (fs_use_cdrom || !FS_READY()) return -1;
-    struct fat32_entry *entry = find_entry(name, current_dir, sector, &sector_number);
-    if (!entry) return -1;
-    uint32_t cluster = entry_cluster(entry);
-    if ((entry->attributes & 0x10) && !dir_is_empty(cluster)) return -1;
+    if (find_entry_ex(name, current_dir, sector, &sector_number, &e, &ref) != 1) return -1;
+
+    uint32_t cluster = entry_cluster(e);
+    if ((e->attributes & 0x10) && !dir_is_empty(cluster)) return -1;
     free_chain(cluster);
-    entry->name[0] = (char)0xE5;
+    e->name[0] = (char)0xE5;
     dev_write(sector_number, 1, sector);
+    dir_mark_lfn_deleted(&ref);
     fs_sync();
     return 0;
 }
@@ -1024,14 +1476,14 @@ int fs_list_current(struct fs_entry_info *entries, int capacity)
     }
     struct dir_iter it;
     struct fat32_entry *e;
+    char name[LFN_NAME_BUF];
     int count = 0;
     if (!FS_READY()) return 0;
     dir_begin(&it, current_dir);
-    while ((e = dir_next(&it))) {
+    while ((e = dir_next_named(&it, name, sizeof name))) {
         if (e->name[0] == 0) break;
-        if (!is_listable(e)) continue;
         if (count >= capacity) break;
-        format_short_name(e->name, entries[count].name);
+        copy_name(entries[count].name, sizeof entries[count].name, name);
         entries[count].is_directory = (e->attributes & 0x10) != 0;
         count++;
     }
@@ -1050,7 +1502,7 @@ int ls(const char *dir)
     uint32_t sector_number, directory = current_dir;
     struct dir_iter it;
     struct fat32_entry *e;
-    char name[13];
+    char name[LFN_NAME_BUF];
     if (!FS_READY()) return -1;
     if (dir && *dir) {
         e = find_entry(dir, current_dir, sector, &sector_number);
@@ -1059,10 +1511,8 @@ int ls(const char *dir)
         if (directory < 2) directory = bpb.root_cluster;
     }
     dir_begin(&it, directory);
-    while ((e = dir_next(&it))) {
+    while ((e = dir_next_named(&it, name, sizeof name))) {
         if (e->name[0] == 0) break;
-        if (!is_listable(e)) continue;
-        format_short_name(e->name, name);
         kprint("%s\n", name);
     }
     return 0;
@@ -1150,18 +1600,15 @@ struct fat32_entry *fs_find_entry(const char *name, char *sector, uint32_t *sect
     return find_entry(name, current_dir, sector, sector_number);
 }
 
-static int name_of_child(uint32_t parent, uint32_t child, char *out)
+static int name_of_child(uint32_t parent, uint32_t child, char *out, uint32_t cap)
 {
     struct dir_iter it;
     struct fat32_entry *e;
     dir_begin(&it, parent);
-    while ((e = dir_next(&it))) {
+    while ((e = dir_next_named(&it, out, cap))) {
         if (e->name[0] == 0) break;
-        if (!is_listable(e) || !(e->attributes & 0x10)) continue;
-        if (entry_cluster(e) == child) {
-            format_short_name(e->name, out);
-            return 1;
-        }
+        if (!(e->attributes & 0x10)) continue;
+        if (entry_cluster(e) == child) return 1;
     }
     return 0;
 }
@@ -1177,8 +1624,8 @@ void fs_get_current_dir_name(char *buf)
     chain[directory_depth] = current_dir;
 
     for (uint32_t i = 1; i <= directory_depth; i++) {
-        char name[13];
-        if (!name_of_child(chain[i - 1], chain[i], name)) {
+        char name[LFN_NAME_BUF];
+        if (!name_of_child(chain[i - 1], chain[i], name, sizeof name)) {
             name[0] = '?';
             name[1] = 0;
         }
@@ -1201,7 +1648,7 @@ int fs_wolna_nazwa_numerowana(const char *ext, char out[13])
 {
     char sector[SECTOR_SIZE];
     uint32_t sector_number;
-    struct fat32_entry *e;
+    struct fat32_entry *e = 0;
     if (fs_use_cdrom || !FS_READY() || !ext || !ext[0]) return -1;
 
     for (uint32_t n = 1; n <= 9999; n++) {
@@ -1217,7 +1664,7 @@ int fs_wolna_nazwa_numerowana(const char *ext, char out[13])
         for (int i = 0; ext[i] && i < 3 && p < 12; i++) out[p++] = ext[i];
         out[p] = 0;
 
-        int found = find_entry_ex(out, current_dir, sector, &sector_number, &e);
+        int found = find_entry_ex(out, current_dir, sector, &sector_number, &e, 0);
         if (found == 0) return (int)n;
         if (found < 0) return -1;
     }
