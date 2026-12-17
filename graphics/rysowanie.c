@@ -144,7 +144,7 @@ static int kursor_wys(void) { return CURSOR_H * kursor_mnoznik(); }
 static void narysuj_kursor_bitmapa(int x, int y);
 
 uint32_t *obraz = (uint32_t *)0x00400000;
-#define TAPETA_BITMAPA_ADRES 0x02000000u
+#define TAPETA_BITMAPA_ADRES 0x07200000u
 /* rozmiar maksymalny: uklad pamieci nie zalezy od biezacej rozdzielczosci */
 #define TAPETA_BITMAPA_BAJTY (EKRAN_MAKS_SZEROKOSC * EKRAN_MAKS_WYSOKOSC * 4u)
 #define PLIK_TAPETA_CIEMNA "TAPETA.BMP"

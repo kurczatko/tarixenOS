@@ -196,7 +196,7 @@ protected_mode:
     mov fs, ax
     mov gs, ax
     mov ss, ax
-    mov esp, 0x02000000
+    mov esp, 0x01000000
     jmp CODE_SEG:0x100000
 
 times 512 * (1 + STAGE2_SECTORS) - ($ - $$) db 0
