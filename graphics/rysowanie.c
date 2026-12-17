@@ -153,11 +153,11 @@ uint32_t *obraz = (uint32_t *)0x00400000;
 #define PLIK_TRYB_CFG      "TRYB.CFG"
 static uint32_t *tapeta_bitmapa = (uint32_t *)TAPETA_BITMAPA_ADRES;
 static int tapeta_bitmapa_wczytana;
-static int tapeta_jasna;
+static int tapeta_jasna = 1;
 static uint32_t kolor_tapety = KOLOR_TLA;
 static int tapeta_gradientowa = 1;
 /* Nazwa aktualnej tapety-obrazu w biezacym katalogu (8.3 + kropka + ext). */
-static char tapeta_plik[13] = PLIK_TAPETA_CIEMNA;
+static char tapeta_plik[13] = PLIK_TAPETA_JASNA;
 
 /* Bufor na surowy plik obrazu tapety (zaraz za bitmapa tapety, zaokraglony do 1 MB). */
 #define TAPETA_BMP_BUF_ADRES (TAPETA_BITMAPA_ADRES + ((TAPETA_BITMAPA_BAJTY + 0xFFFFFu) & ~0xFFFFFu))
@@ -248,6 +248,11 @@ static void obraz_prost(int x, int y, int w, int h, uint32_t kolor)
 #define SZKLO_RIM_DOL      40          /* sila swiatla na dolnej krawedzi (0..255) */
 #define ROZM_MAX_W         (EKRAN_MAKS_SZEROKOSC + 2 * SZKLO_PAD_MAX)
 #define ROZM_MAX_H         (SZKLO_MAX_H + 2 * SZKLO_PAD_MAX)
+
+/* Panele o promieniu >= tej wartosci (dock) ida przez plynne szklo
+ * (zalamanie, aberracja, odbicia). Mniejsze promienie zostaja przy klasycznym
+ * rozmyciu (menu, pasek gorny). */
+#define SZKLO_PLYNNE_PROMIEN_MIN 16
 
 /* bufor roboczy: zrodlo z zapasem, rozmywane in-place */
 static uint32_t rozm_bufor[ROZM_MAX_H * ROZM_MAX_W];
@@ -477,10 +482,274 @@ static void rysuj_szklo_r(int x, int y, int w, int h, int promien, uint32_t tint
     }
 }
 
-/* Publiczne API: panel szkla z domyslnym promieniem rozmycia */
+#define SL_MARGINES     16     /* zapas tla wokol panelu */
+#define SL_PANEL_MAX_H  96     /* maksymalna wysokosc panelu */
+#define SL_MAX_W        (EKRAN_MAKS_SZEROKOSC + 2 * SL_MARGINES)
+#define SL_MAX_H        (SL_PANEL_MAX_H + 2 * SL_MARGINES)
+#define SL_RIM_PX       14     /* pas krawedzi, w ktorym dziala zalamanie */
+#define SL_LENS_PX      10     /* maks. przesuniecie probki na krawedzi */
+#define SL_CA           10     /* aberracja chromatyczna (10/256 ~ 4%) */
+#define SL_BLUR_R       6      /* promien rozmycia tla */
+#define SL_SAT          420    /* nasycenie tla (256 = brak zmiany) */
+#define SL_FRES_PX      6      /* szerokosc pasa Fresnela */
+#define SL_SPEC_PX      3      /* szerokosc odbicia kierunkowego */
+#define SL_LX           (-141) /* kierunek swiatla (gora-lewo), 8.8 */
+#define SL_LY           (-217)
+
+static uint32_t sl_src[SL_MAX_W * SL_MAX_H];
+static uint32_t sl_tmp[(SL_MAX_W > SL_MAX_H) ? SL_MAX_W : SL_MAX_H];
+static uint32_t sl_kol[SL_MAX_H];
+
+static int sl_klamp(int v, int lo, int hi)
+{
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+static int sl_abs(int v)
+{
+    return v < 0 ? -v : v;
+}
+
+static int sl_min(int a, int b)
+{
+    return a < b ? a : b;
+}
+
+static int sl_max(int a, int b)
+{
+    return a > b ? a : b;
+}
+
+static uint32_t sl_isqrt(uint32_t n)
+{
+    uint32_t r = 0;
+    uint32_t bit = 1u << 30;
+    while (bit > n) bit >>= 2;
+    while (bit) {
+        if (n >= r + bit) {
+            n -= r + bit;
+            r = (r >> 1) + bit;
+        } else {
+            r >>= 1;
+        }
+        bit >>= 2;
+    }
+    return r;
+}
+
+/* mieszanie kolorow: a = 0..255 (0 = d, 255 = s) */
+static uint32_t sl_mix(uint32_t d, uint32_t s, int a)
+{
+    uint32_t ua, ia;
+    if (a <= 0) return d;
+    if (a >= 255) return s;
+    ua = (uint32_t)a;
+    ia = 255u - ua;
+    uint32_t r = (((d >> 16) & 255u) * ia + ((s >> 16) & 255u) * ua) / 255u;
+    uint32_t g = (((d >> 8) & 255u) * ia + ((s >> 8) & 255u) * ua) / 255u;
+    uint32_t b = ((d & 255u) * ia + (s & 255u) * ua) / 255u;
+    return (r << 16) | (g << 8) | b;
+}
+
+static uint32_t sl_nasyc(int r, int g, int b, int s)
+{
+    int szar = (77 * r + 150 * g + 29 * b) >> 8;
+    r = szar + (r - szar) * s / 256;
+    g = szar + (g - szar) * s / 256;
+    b = szar + (b - szar) * s / 256;
+    r = sl_klamp(r, 0, 255);
+    g = sl_klamp(g, 0, 255);
+    b = sl_klamp(b, 0, 255);
+    return ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+}
+
+/* box blur jednej linii; sl_tmp jest buforem roboczym */
+static void sl_box_linia(uint32_t *lin, int n, int r)
+{
+    int dl = 2 * r + 1;
+    int sr = 0, sg = 0, sb = 0;
+
+    for (int k = -r; k <= r; k++) {
+        uint32_t p = lin[sl_klamp(k, 0, n - 1)];
+        sr += (int)((p >> 16) & 255u);
+        sg += (int)((p >> 8) & 255u);
+        sb += (int)(p & 255u);
+    }
+    for (int i = 0; i < n; i++) {
+        sl_tmp[i] = ((uint32_t)(sr / dl) << 16) |
+                    ((uint32_t)(sg / dl) << 8) |
+                    (uint32_t)(sb / dl);
+        uint32_t in  = lin[sl_klamp(i + r + 1, 0, n - 1)];
+        uint32_t out = lin[sl_klamp(i - r, 0, n - 1)];
+        sr += (int)((in >> 16) & 255u) - (int)((out >> 16) & 255u);
+        sg += (int)((in >> 8) & 255u) - (int)((out >> 8) & 255u);
+        sb += (int)(in & 255u) - (int)(out & 255u);
+    }
+    for (int i = 0; i < n; i++) lin[i] = sl_tmp[i];
+}
+
+static void sl_rozmyj(int sw, int sh, int r)
+{
+    for (int j = 0; j < sh; j++)
+        sl_box_linia(&sl_src[(uint32_t)j * sw], sw, r);
+
+    for (int i = 0; i < sw; i++) {
+        for (int j = 0; j < sh; j++)
+            sl_kol[j] = sl_src[(uint32_t)j * sw + i];
+        sl_box_linia(sl_kol, sh, r);
+        for (int j = 0; j < sh; j++)
+            sl_src[(uint32_t)j * sw + i] = sl_kol[j];
+    }
+}
+
+static int sl_fragment(int j, int i, int w, int h, int R2, int sw, int sh,
+                       uint32_t tint, int tint_a, uint32_t *out)
+{
+    /* wspolrzedne w polowkach piksela, srodek panelu w (w, h) */
+    int X = 2 * j + 1 - w;
+    int Y = 2 * i + 1 - h;
+    int qx = sl_abs(X) - (w - R2);
+    int qy = sl_abs(Y) - (h - R2);
+    int mx = qx > 0 ? qx : 0;
+    int my = qy > 0 ? qy : 0;
+    int wewn = sl_min(sl_max(qx, qy), 0);
+    int sd = (int)sl_isqrt((uint32_t)(mx * mx + my * my)) + wewn - R2;
+
+    int cov = 128 - sd * 128;
+    if (cov <= 0) return 0;
+    if (cov > 255) cov = 255;
+
+    int dpx = -sd / 2;                  /* odleglosc od krawedzi w px */
+    if (dpx < 0) dpx = 0;
+
+    /* normalna powierzchni w 8.8 */
+    int nx, ny;
+    int len2 = mx * mx + my * my;
+    if (len2 > 0) {
+        int len = (int)sl_isqrt((uint32_t)len2);
+        int rx = X >= 0 ? mx : -mx;
+        int ry = Y >= 0 ? my : -my;
+        nx = rx * 256 / len;
+        ny = ry * 256 / len;
+    } else if (qx > qy) {
+        nx = X >= 0 ? 256 : -256;
+        ny = 0;
+    } else {
+        nx = 0;
+        ny = Y >= 0 ? 256 : -256;
+    }
+
+    /* zalamanie: przy krawedzi probka jest przesunieta do srodka */
+    int m256 = 0;
+    if (dpx < SL_RIM_PX) {
+        int t = SL_RIM_PX - dpx;
+        m256 = SL_LENS_PX * 256 * t * t / (SL_RIM_PX * SL_RIM_PX);
+    }
+    int ox = -(nx * m256) / 256;
+    int oy = -(ny * m256) / 256;
+
+    /* probki R, G, B z roznym przesunieciem (aberracja) */
+    int cx = j + SL_MARGINES;
+    int cy = i + SL_MARGINES;
+    int skala_r = 256 + SL_CA;
+    int skala_b = 256 - SL_CA;
+
+    int xr = sl_klamp(cx + (ox * skala_r / 256) / 256, 0, sw - 1);
+    int yr = sl_klamp(cy + (oy * skala_r / 256) / 256, 0, sh - 1);
+    int xg = sl_klamp(cx + ox / 256, 0, sw - 1);
+    int yg = sl_klamp(cy + oy / 256, 0, sh - 1);
+    int xb = sl_klamp(cx + (ox * skala_b / 256) / 256, 0, sw - 1);
+    int yb = sl_klamp(cy + (oy * skala_b / 256) / 256, 0, sh - 1);
+
+    int r = (int)((sl_src[(uint32_t)yr * sw + xr] >> 16) & 255u);
+    int g = (int)((sl_src[(uint32_t)yg * sw + xg] >> 8) & 255u);
+    int b = (int)(sl_src[(uint32_t)yb * sw + xb] & 255u);
+
+    uint32_t c = sl_nasyc(r, g, b, SL_SAT);
+
+    /* tint szkla */
+    c = sl_mix(c, tint, tint_a * cov / 255);
+
+    /* Fresnel: jasna krawedz, mocniejsza w gornej polowie */
+    int te = 256 - dpx * 256 / SL_FRES_PX;
+    te = sl_klamp(te, 0, 256);
+    int fres = (te * te) >> 8;
+    int wy = (256 - ny) / 2;
+    int rim = (fres * (30 + wy * 140 / 256)) >> 8;
+    c = sl_mix(c, 0x00FFFFFF, sl_klamp(rim, 0, 255));
+
+    /* odbicie kierunkowe: iloczyn skalarny normalnej i swiatla, ~^8 */
+    int dl = (nx * SL_LX + ny * SL_LY) >> 8;
+    dl = sl_klamp(dl, 0, 256);
+    int spec = (dl * dl) >> 8;
+    spec = (spec * spec) >> 8;
+    spec = (spec * spec) >> 8;
+    int band = 256 - dpx * 256 / SL_SPEC_PX;
+    band = sl_klamp(band, 0, 256);
+    spec = ((spec * band) >> 8) * 200 / 256;
+    c = sl_mix(c, 0x00FFFFFF, sl_klamp(spec, 0, 255));
+
+    /* lekki cien przy dolnej krawedzi */
+    int dolna = ny > 0 ? ny : 0;
+    int cien = ((dolna * te) >> 8) * 48 / 256;
+    c = sl_mix(c, 0x00000000, sl_klamp(cien, 0, 255));
+
+    *out = c;
+    return cov;
+}
+
+static void szklo_plynne_rysuj(int x, int y, int w, int h, int promien,
+                               uint32_t tint, uint32_t tint_alfa)
+{
+    if (w <= 0 || h <= 0) return;
+    if (w > EKRAN_SZEROKOSC) w = EKRAN_SZEROKOSC;
+    if (h > SL_PANEL_MAX_H) h = SL_PANEL_MAX_H;
+    if (promien < 0) promien = 0;
+    if (promien > sl_min(w, h) / 2) promien = sl_min(w, h) / 2;
+
+    int R2 = 2 * promien;
+    int sw = w + 2 * SL_MARGINES;
+    int sh = h + 2 * SL_MARGINES;
+    int ox0 = x - SL_MARGINES;
+    int oy0 = y - SL_MARGINES;
+    int ta = tint_alfa > 255 ? 255 : (int)tint_alfa;
+
+    /* kopia tla z zapasem */
+    for (int sj = 0; sj < sh; sj++) {
+        int yy = sl_klamp(oy0 + sj, 0, EKRAN_WYSOKOSC - 1);
+        uint32_t wiersz = (uint32_t)yy * EKRAN_SZEROKOSC;
+        for (int si = 0; si < sw; si++) {
+            int xx = sl_klamp(ox0 + si, 0, EKRAN_SZEROKOSC - 1);
+            sl_src[(uint32_t)sj * sw + si] = obraz[wiersz + (uint32_t)xx];
+        }
+    }
+
+    sl_rozmyj(sw, sh, SL_BLUR_R);
+
+    for (int i = 0; i < h; i++) {
+        int py = y + i;
+        if (py < 0 || py >= EKRAN_WYSOKOSC) continue;
+        for (int j = 0; j < w; j++) {
+            int px = x + j;
+            if (px < 0 || px >= EKRAN_SZEROKOSC) continue;
+
+            uint32_t out = 0;
+            int cov = sl_fragment(j, i, w, h, R2, sw, sh, tint, ta, &out);
+            if (cov <= 0) continue;
+
+            uint32_t *dst = &obraz[(uint32_t)py * EKRAN_SZEROKOSC + (uint32_t)px];
+            *dst = sl_mix(*dst, out, cov);
+        }
+    }
+}
+
 void rysuj_szklo(int x, int y, int w, int h, int promien, uint32_t tint,
                  uint32_t alfa, int z_obrazu)
 {
+    if (promien >= SZKLO_PLYNNE_PROMIEN_MIN) {
+        szklo_plynne_rysuj(x, y, w, h, promien, tint, alfa);
+        return;
+    }
     rysuj_szklo_r(x, y, w, h, promien, tint, alfa, z_obrazu, SZKLO_R_DOMYSLNY);
 }
 
@@ -1307,7 +1576,7 @@ void tryb_klasyczny_ustaw(int klasyczny)
 int tapeta_wczytaj(void)
 {
     char buf[64];
-    char tryb = '2';
+    char tryb = '3';
     char nazwa[13] = "";
     char tb[4];
 
