@@ -2,6 +2,8 @@
 System tarixenOS to graficzny system napisany w C c++ rust i assemblerze który ma za zadanie być zamiennikiem dla systemów korporacyjnych lub tych cięższych, przez co nadaje się na stare komputery. Mile widziane są jakiekolwiek sugestie dotyczące systemu.
 jeżeli chcesz dodać jakąś funkcje śmiało wyślij zmiane a ja ją zatwierdze.
 
+UWAGA ZANIM SIE NA MNIE SPŁACZECIE ŻE W KOMENTARZU LICENCYJNYM JEST "PROSZE NIE KRASC" TO CHCE PWOIEDZIEC ZE CHODZILO MI O TO ZEBY NIE LAMAC WARUNKOW LICENCJI, A TO BYL SKROT MYSLOWY
+
 ## role
 
 - deweloper kernela
