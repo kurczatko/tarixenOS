@@ -329,7 +329,7 @@ static int hda_find_controller(void) {
                 if ((bar0 & 0x6) == 0x4) {          /* BAR 64-bit */
                     bar1 = pci_read_32((uint8_t)bus, (uint8_t)slot, (uint8_t)func, 0x14);
                     if (bar1) {
-                        kprint("intel hda: BAR powyzej 4GB nieobslugiwany");
+                        kprint("intel hda: BAR powyzej 4GB nieobslugiwany\n");
                         return 0;
                     }
                 }
@@ -563,22 +563,22 @@ static void hda_apply_volume(void) {
 /* ===================== API publiczne ===================== */
 
 int init_intel_hda(void) {
-    kprint("intel hda sie wlaczylo");
+    kprint("intel hda sie wlaczylo\n");
 
     if (!hda_find_controller()) {
-        kprint("intel hda: nie znaleziono kontrolera");
+        kprint("intel hda: nie znaleziono kontrolera\n");
         return 0;
     }
     if (!hda_reset()) {
-        kprint("intel hda: blad resetu kontrolera");
+        kprint("intel hda: blad resetu kontrolera\n");
         return 0;
     }
     if (!hda_detect_codec()) {
-        kprint("intel hda: nie wykryto kodeka");
+        kprint("intel hda: nie wykryto kodeka\n");
         return 0;
     }
     if (!hda_enumerate()) {
-        kprint("intel hda: nie znaleziono wyjscia audio");
+        kprint("intel hda: nie znaleziono wyjscia audio\n");
         return 0;
     }
 
@@ -589,9 +589,9 @@ int init_intel_hda(void) {
     hda_apply_volume();
 
     if (hda_hw_vol) {
-        kprint("intel hda: gotowe (glosnosc sprzetowa)");
+        kprint("intel hda: gotowe (glosnosc sprzetowa)\n");
     } else {
-        kprint("intel hda: gotowe (glosnosc programowa)");
+        kprint("intel hda: gotowe (glosnosc programowa)\n");
     }
     return 1;
 }

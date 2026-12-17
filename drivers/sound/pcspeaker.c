@@ -50,7 +50,7 @@ static void pcspk_delay_ms(uint32_t ms) {
 
 void pcspk_init(void) {
     pcspk_off();
-    kprint("pcspeaker: gotowy");
+    kprint("pcspeaker: gotowy\n");
 }
 
 /* Włącza ton o zadanej częstotliwości. freq = 0 wycisza. */

@@ -307,23 +307,23 @@ void __attribute__((section(".text.entry"))) kernel_main(void)
 
     pulp_init();
 
-    kprint("q");
+    kprint("q\n");
     pik_init();
-    kprint("w");
+    kprint("w\n");
     timer_init(100);
-    kprint("e");
+    kprint("e\n");
     pik_enable_irq(0);
-    kprint("r");
+    kprint("r\n");
     proces_init();
-    kprint("t");
+    kprint("t\n");
 
     driver_manager_init_all();
     gsm_init();
     telefon_init();
 
-    kprint("y");
+    kprint("y\n");
     if (!net_ready()) {
-        kprint("u");
+        kprint("u\n");
         net_init();
     }
     kprint("i");
@@ -334,7 +334,7 @@ void __attribute__((section(".text.entry"))) kernel_main(void)
 
     dzwiek_startowy();
 
-    kprint("system doszedl do glownej petli");
+    kprint("system doszedl do glownej petli\n");
 
     static uint32_t usb_reinit_counter = 0;
     while(1) {
