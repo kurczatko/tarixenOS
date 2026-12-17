@@ -71,6 +71,7 @@
 #include <kernel/sys/timer.h>
 #include <kernel/sys/pik.h>
 #include <drivers/video/qemu_vga.h>
+#include <drivers/network/rtl8111h.h>
 #include <drivers/internet/rtl8111f.h>
 #include <drivers/internet/rtl8111e.h>
 #include <drivers/internet/rtl8168b.h>
@@ -252,6 +253,7 @@ void __attribute__((section(".text.entry"))) kernel_main(void)
     driver_manager_register("kamera_quickcam", quickcam_driver_init, quickcam_driver_shutdown, quickcam_driver_poll, 5);
     driver_manager_register("intel_82578dc_wifi", intel_82578dc_driver_init, 0, 0, 4);
     driver_manager_register("qemu_vga", qemu_vga_init, 0, 0, 4);
+    driver_manager_register("rtl8111h_net", rtl8111h_init, rtl8111h_shutdown, 0, 2);
     driver_manager_register("rtl8111f_net", rtl8111f_init, rtl8111f_shutdown, 0, 2);
     driver_manager_register("rtl8111e_net", rtl8111e_init, 0, 0, 2);
     driver_manager_register("rtl8168b_net", rtl8168b_init, 0, 0, 2);

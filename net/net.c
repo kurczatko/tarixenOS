@@ -6,6 +6,7 @@
 */
 
 #include <net/net.h>
+#include <drivers/network/rtl8111h.h>
 #include <drivers/network/rtl8111.h>
 #include <drivers/network/e1000.h>
 #include <drivers/network/e1000e.h>
@@ -274,6 +275,9 @@ int net_init(void)
     } else if (mt7921_init() && mt7921_get_mac(mac_address)) {
         net_send_fn = mt7921_send;
         net_receive_fn = mt7921_receive;
+    } else if (rtl8111h_init() && rtl8111h_get_mac(mac_address)) {
+        net_send_fn = rtl8111h_send;
+        net_receive_fn = rtl8111h_receive;
     } else if (rtl8111_init() && rtl8111_get_mac(mac_address)) {
         net_send_fn = rtl8111_send;
         net_receive_fn = rtl8111_receive;
