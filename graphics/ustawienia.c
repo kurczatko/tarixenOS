@@ -35,10 +35,10 @@ extern int kursor_pobierz_skale(void);
 #define PLIK_KURSOR_CFG "KURSOR.CFG"
 
 #define OKNO_USTAW_W 300
-#define OKNO_USTAW_H 450
+#define OKNO_USTAW_H 480
 
 /* uklad zawartosci okna (wspolrzedne wzgledem obszaru zawartosci,
- * obszar ma 412 px wysokosci: 450 - pasek tytulu) */
+ * obszar ma 450 px wysokosci: 480 - pasek tytulu) */
 #define STYL_Y      20      /* pierwszy wiersz wyboru stylu */
 #define STYL_KROK   22
 #define LICZBA_STYLI 2
@@ -52,7 +52,7 @@ extern int kursor_pobierz_skale(void);
 #define LISTA_Y     (ROZ_Y + 34)
 #define LISTA_KROK  22
 #define LISTA_SZER  260
-#define INFO_Y      (LISTA_Y + 8 * LISTA_KROK + 6)
+#define INFO_Y      (LISTA_Y + LICZBA_PRESETOW * LISTA_KROK + 6)
 #define PRZYCISK_X  0
 #define PRZYCISK_Y  (INFO_Y + 34)
 #define PRZYCISK_W  190
@@ -68,7 +68,7 @@ struct preset {
     const char *nazwa;
 };
 
-#define LICZBA_PRESETOW 8
+#define LICZBA_PRESETOW 9
 static const struct preset presety[LICZBA_PRESETOW] = {
     {  640,  480, "640 x 480"   },
     {  800,  600, "800 x 600"   },
@@ -77,6 +77,7 @@ static const struct preset presety[LICZBA_PRESETOW] = {
     { 1280, 1024, "1280 x 1024" },
     { 1366,  768, "1366 x 768"  },
     { 1600,  900, "1600 x 900"  },
+    { 1680, 1050, "1680 x 1050" },
     { 1920, 1080, "1920 x 1080" }
 };
 

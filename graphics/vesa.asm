@@ -2,8 +2,8 @@ VBE_INFO_BUFFER     equ 0x9400
 VBE_CONTROLLER_BUFFER equ 0x9000
 VBE_HANDOFF_BUFFER  equ 0x0500
 
-; Liczba presetow w preset_table (musi byc zgodna z ustawienia.c)
-PRESET_COUNT        equ 8
+; Liczba presetow w preset_table
+PRESET_COUNT        equ 9
 
     mov word [selected_vbe_mode], 0
     mov word [target_w], 1920
@@ -182,6 +182,7 @@ preset_table:
     dw 1280, 1024
     dw 1366, 768
     dw 1600, 900
+    dw 1680, 1050
     dw 1920, 1080
 
 video_mode_ready:
