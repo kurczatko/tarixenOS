@@ -7,37 +7,24 @@
 
 #![no_std]
 
-use core::slice;
-
-mod events;
 mod calibration;
 mod driver;
+mod events;
 
-use crate::driver::{TouchScreenController, TouchConfig};
+use crate::driver::TouchConfig;
 use crate::events::TouchEvent;
 
 pub use driver::{
-    touch_driver_init,
-    touch_driver_shutdown,
-    touch_driver_detected,
-    touch_driver_is_initialized,
-    touch_driver_poll,
-    touch_driver_interrupt,
-    touch_driver_read_event,
-    touch_driver_peek_event,
-    touch_driver_event_count,
-    touch_driver_clear_events,
-    touch_driver_set_calibration_point,
-    touch_driver_compute_calibration,
-    touch_driver_is_calibrated,
-    touch_driver_reset_calibration,
-    touch_driver_map_to_screen,
-    touch_driver_total_events,
-    touch_driver_error_count,
+    touch_driver_clear_events, touch_driver_compute_calibration, touch_driver_detected,
+    touch_driver_dropped_events, touch_driver_error_count, touch_driver_event_count, touch_driver_init,
+    touch_driver_interrupt, touch_driver_is_calibrated, touch_driver_is_initialized, touch_driver_map_to_screen,
+    touch_driver_peek_event, touch_driver_poll, touch_driver_read_event, touch_driver_reset_calibration,
+    touch_driver_set_calibration_point, touch_driver_shutdown, touch_driver_total_events,
 };
 
 pub use crate::events::TouchEventType;
 
+/// Ustawia konfigurację przed touch_driver_init(). Zwraca false po inicjalizacji.
 pub fn touch_driver_register_config(
     mode: u32,
     irq_number: u32,
@@ -47,21 +34,18 @@ pub fn touch_driver_register_config(
     enable_gestures: u8,
     enable_multi_touch: u8,
     touch_threshold: u16,
-) {
-    unsafe {
-        let ctrl = driver::ctrl_instance();
-        ctrl.config = TouchConfig {
-            mode,
-            irq_number,
-            poll_interval_ms,
-            screen_width,
-            screen_height,
-            enable_gestures,
-            enable_multi_touch,
-            touch_threshold,
-            reserved: [0; 2],
-        };
-    }
+) -> bool {
+    driver::touch_driver_configure(TouchConfig {
+        mode,
+        irq_number,
+        poll_interval_ms,
+        screen_width,
+        screen_height,
+        enable_gestures,
+        enable_multi_touch,
+        touch_threshold,
+        reserved: [0; 2],
+    })
 }
 
 #[repr(C)]
@@ -147,7 +131,7 @@ pub extern "C" fn touch_driver_read_event_c(out: *mut TouchEvent) -> bool {
     }
     match touch_driver_read_event() {
         Some(event) => {
-            unsafe { out.write(event); }
+            unsafe { out.write(event) };
             true
         }
         None => false,
@@ -161,7 +145,7 @@ pub extern "C" fn touch_driver_peek_event_c(out: *mut TouchEvent) -> bool {
     }
     match touch_driver_peek_event() {
         Some(event) => {
-            unsafe { out.write(event); }
+            unsafe { out.write(event) };
             true
         }
         None => false,
@@ -171,6 +155,11 @@ pub extern "C" fn touch_driver_peek_event_c(out: *mut TouchEvent) -> bool {
 #[no_mangle]
 pub extern "C" fn touch_driver_event_count_c() -> u32 {
     touch_driver_event_count()
+}
+
+#[no_mangle]
+pub extern "C" fn touch_driver_dropped_events_c() -> u32 {
+    touch_driver_dropped_events()
 }
 
 #[no_mangle]

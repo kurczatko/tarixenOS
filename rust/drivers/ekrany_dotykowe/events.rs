@@ -5,7 +5,8 @@
 * kurczatkojestslodkie@gmail.com
 */
 
-#![no_std]
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +77,7 @@ pub struct TouchEvent {
     pub pressure: u8,
     pub width: u16,
     pub height: u16,
+    /// Znacznik czasu w tickach systemu (z poll_tick / ostatniego ticka).
     pub timestamp: u64,
     pub gesture_id: u8,
     pub reserved: [u8; 3],
@@ -117,65 +119,93 @@ impl TouchEvent {
 }
 
 pub const MAX_TOUCH_POINTS: usize = 10;
-pub const EVENT_QUEUE_SIZE: usize = 64;
+pub const EVENT_QUEUE_SIZE: usize = 128;
 
-#[repr(C)]
+const EMPTY_SLOT: UnsafeCell<TouchEvent> = UnsafeCell::new(TouchEvent::new());
+
+/// Kolejka SPSC: dokładnie jeden producent (ścieżka przerwania albo pętli
+/// odpytywania) i jeden konsument (aplikacja). Indeksy są monotonicznymi
+/// licznikami u32, więc zawijanie nie psuje pełności/pustości.
+///
+/// Gdy kolejka jest pełna, NOWE zdarzenie jest odrzucane i liczone w `dropped`.
+/// Producent nie może ruszać `head`, bo to wyłączne prawo konsumenta.
 pub struct TouchEventQueue {
-    pub buffer: [TouchEvent; EVENT_QUEUE_SIZE],
-    pub head: u32,
-    pub tail: u32,
-    pub count: u32,
+    buffer: [UnsafeCell<TouchEvent>; EVENT_QUEUE_SIZE],
+    head: AtomicU32,
+    tail: AtomicU32,
+    dropped: AtomicU32,
 }
+
+// Bezpieczne tylko przy zachowaniu kontraktu SPSC opisanego wyżej.
+unsafe impl Sync for TouchEventQueue {}
 
 impl TouchEventQueue {
     pub const fn new() -> Self {
         TouchEventQueue {
-            buffer: [TouchEvent::new(); EVENT_QUEUE_SIZE],
-            head: 0,
-            tail: 0,
-            count: 0,
+            buffer: [EMPTY_SLOT; EVENT_QUEUE_SIZE],
+            head: AtomicU32::new(0),
+            tail: AtomicU32::new(0),
+            dropped: AtomicU32::new(0),
         }
     }
 
-    pub fn push(&mut self, event: TouchEvent) -> bool {
-        if self.count >= EVENT_QUEUE_SIZE as u32 {
+    /// Wywołuje tylko producent.
+    pub fn push(&self, event: TouchEvent) -> bool {
+        let tail = self.tail.load(Ordering::Relaxed);
+        let head = self.head.load(Ordering::Acquire);
+        if tail.wrapping_sub(head) >= EVENT_QUEUE_SIZE as u32 {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        self.buffer[self.tail as usize] = event;
-        self.tail = (self.tail + 1) % EVENT_QUEUE_SIZE as u32;
-        self.count += 1;
+        let slot = &self.buffer[(tail as usize) % EVENT_QUEUE_SIZE];
+        // Slot nie jest czytany przez konsumenta, bo tail jeszcze go nie publikuje.
+        unsafe {
+            *slot.get() = event;
+        }
+        self.tail.store(tail.wrapping_add(1), Ordering::Release);
         true
     }
 
-    pub fn pop(&mut self) -> Option<TouchEvent> {
-        if self.count == 0 {
+    /// Wywołuje tylko konsument.
+    pub fn pop(&self) -> Option<TouchEvent> {
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Acquire);
+        if tail == head {
             return None;
         }
-        let event = self.buffer[self.head as usize];
-        self.head = (self.head + 1) % EVENT_QUEUE_SIZE as u32;
-        self.count -= 1;
+        let event = unsafe { *self.buffer[(head as usize) % EVENT_QUEUE_SIZE].get() };
+        self.head.store(head.wrapping_add(1), Ordering::Release);
         Some(event)
     }
 
+    /// Wywołuje tylko konsument.
     pub fn peek(&self) -> Option<TouchEvent> {
-        if self.count == 0 {
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Acquire);
+        if tail == head {
             return None;
         }
-        Some(self.buffer[self.head as usize])
+        Some(unsafe { *self.buffer[(head as usize) % EVENT_QUEUE_SIZE].get() })
     }
 
     pub fn len(&self) -> u32 {
-        self.count
+        self.tail
+            .load(Ordering::Acquire)
+            .wrapping_sub(self.head.load(Ordering::Acquire))
     }
 
     pub fn is_empty(&self) -> bool {
-        self.count == 0
+        self.len() == 0
     }
 
-    pub fn clear(&mut self) {
-        self.head = 0;
-        self.tail = 0;
-        self.count = 0;
+    pub fn dropped(&self) -> u32 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
+    /// Wywołuje tylko konsument: przesuwa head do tail.
+    pub fn clear(&self) {
+        let tail = self.tail.load(Ordering::Acquire);
+        self.head.store(tail, Ordering::Release);
     }
 }
 
@@ -212,9 +242,5 @@ impl TouchState {
             }
         }
         None
-    }
-
-    pub fn active_points(&self) -> impl Iterator<Item = &TouchPoint> {
-        self.points.iter().filter(|p| p.active != 0)
     }
 }
