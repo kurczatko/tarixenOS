@@ -14,6 +14,10 @@
 
 /* tryb klasyczny (lata 90) - definicja w rysowanie.c */
 extern int tryb_klasyczny;
+/* bufor obrazu (scena) - definicja w rysowanie.c */
+extern uint32_t *obraz;
+/* pozycja ikony okna na docku - definicja w menu_start.c */
+extern int menu_start_srodek_ikony_docka(const struct okno *o, int *cx);
 
 /* --- uklad gornego paska i docka (musi byc zgodny z menu_start.c i rysowanie.c) --- */
 #ifndef PASEK_GORNY_WYSOKOSC
@@ -29,6 +33,8 @@ extern int tryb_klasyczny;
 /* gorna krawedz samego szkla docka (w trybie klasycznym: gorna krawedz paska zadan) */
 #define DOCK_SZKLO_Y        (tryb_klasyczny ? DOCK_PAS_Y : (DOCK_PAS_Y + DOCK_MAG_GORA))
 #define OKNA_DOL_MAKS       (tryb_klasyczny ? DOCK_SZKLO_Y : (DOCK_SZKLO_Y - 6))
+/* srodek ikony na docku w pionie (ikona jest 32 px, zaczyna sie 9 px pod szklem) */
+#define DOCK_IKONA_SRODEK_Y (DOCK_SZKLO_Y + 9 + 16)
 extern void menu_start_rysuj_dock(void);
 extern int menu_start_czy_w_docku(int x, int y);
 void okno_odrysuj_dolny_pas(void);
@@ -826,35 +832,41 @@ void okno_zakoncz_przeciaganie(void)
  *
  * Okno jest dzielone na poziome wiersze. Kazdy wiersz dostaje wlasna
  * pozycje i szerokosc, wyliczone z krzywej S laczacej oryginalne
- * krawedzie okna z waska "szyjka" przy docku. Dolna czesc okna
+ * krawedzie okna z waska "szyjka" nad ikona na docku. Dolna czesc okna
  * leci pierwsza i sie zweza, gorna rusza z opoznieniem, na koncu cala
- * zaslona zapada sie do szyjki. Obliczenia sa stalopozycyjne (bez float).
+ * zaslona zapada sie do szyjki.
  *
- * Liczba klatek jest dobierana do liczby okien lezacych pod animowanym
- * oknem: gdy nic go nie przeslania, jest pelne GENIE_KLATKI.
+ * Zrodlem tresci jest migawka: ostatnia klatka okna (tapeta + okno),
+ * zapisana tuz przed animacja. Dzieki temu efekt pokazuje to, co bylo
+ * widoczne, a nie aktualny stan aplikacji.
+ *
+ * Srodek szyjki lezy na ikonie tego okna na docku (menu_start.c). Obliczenia
+ * sa stalopozycyjne (bez float).
  *
  * W trybie klasycznym animacji nie ma (okno znika od razu).
  * ==================================================================== */
 
 #define GENIE_FP 1024
 
+/* Migawka: pelna klatka okna (tapeta + okno) zapisana przed animacja.
+ * Rozmiar liczony z maksymalnej rozdzielczosci, zeby objac kazde okno.
+ * Przy duzych oknach (wieksze niz bufor) animacja wraca do trybu bez migawki. */
 #ifndef GENIE_MIGAWKA
-#define GENIE_MIGAWKA 0
+#define GENIE_MIGAWKA 1
 #endif
 #ifndef GENIE_MIGAWKA_PIKSELE
-#define GENIE_MIGAWKA_PIKSELE (1024 * 768)
+#define GENIE_MIGAWKA_PIKSELE ((uint32_t)EKRAN_MAKS_SZEROKOSC * (uint32_t)EKRAN_MAKS_WYSOKOSC)
 #endif
 
 #if GENIE_MIGAWKA
-#if !defined(GENIE_CZYTAJ_PIKSEL) || !defined(GENIE_PISZ_PIKSEL)
-#error "uwu"
-#endif
+#define GENIE_CZYTAJ_PIKSEL(x, y) (obraz[(uint32_t)(y) * EKRAN_SZEROKOSC + (uint32_t)(x)])
+#define GENIE_PISZ_PIKSEL(x, y, c) rysuj_piksel((x), (y), (c))
 static uint32_t genie_migawka[GENIE_MIGAWKA_PIKSELE];
 #endif
 
 struct genie {
     int sx, sy, sw, sh;     /* okno zrodlowe */
-    int tl, tr, ty;         /* cel: lewa i prawa krawedz szyjki, gorna krawedz docka */
+    int tl, tr, ty;         /* cel: lewa i prawa krawedz szyjki, srodek ikony na docku */
     int bx, by, bw, bh;     /* obszar zajety w poprzedniej klatce */
     int migawka;            /* 1 = uzywamy zdjecia okna */
     int top, wys;           /* biezaca klatka: gorna krawedz i wysokosc zaslony */
@@ -925,10 +937,12 @@ static void genie_odswiez_obszar(struct okno *okno, int x, int y, int w, int h, 
 }
 
 #if GENIE_MIGAWKA
-/* robi zdjecie okna (okno + tlo pulpitu) do bufora; zwraca 1 gdy sie udalo */
+/* Zapisuje ostatnia klatke okna (tapeta + okno) do migawki. Okno rysujemy
+ * na swiezej tapecie, zeby nie zabrac pikseli okien lezacych pod spodem.
+ * Zwraca 1 gdy sie udalo, 0 gdy okno nie miesci sie w buforze. */
 static int genie_zrob_migawke(struct okno *okno, const struct genie *g)
 {
-    if (g->sw * g->sh > GENIE_MIGAWKA_PIKSELE) return 0;
+    if ((uint32_t)g->sw * (uint32_t)g->sh > GENIE_MIGAWKA_PIKSELE) return 0;
     uint8_t zmin = okno->zminimalizowane;
     okno->zminimalizowane = 0;
     odtworz_fragment_tla_bufor(g->sx, g->sy, g->sw, g->sh);
@@ -936,15 +950,17 @@ static int genie_zrob_migawke(struct okno *okno, const struct genie *g)
     okno->zminimalizowane = zmin;
     for (int y = 0; y < g->sh; y++)
         for (int x = 0; x < g->sw; x++)
-            genie_migawka[y * g->sw + x] = (uint32_t)GENIE_CZYTAJ_PIKSEL(g->sx + x, g->sy + y);
+            genie_migawka[(uint32_t)y * (uint32_t)g->sw + (uint32_t)x] =
+                (uint32_t)GENIE_CZYTAJ_PIKSEL(g->sx + x, g->sy + y);
     return 1;
 }
 
+/* jeden wiersz migawki (v) przeskalowany do przedzialu [lx, lx + rw) na wysokosci y */
 static void genie_wiersz_migawka(const struct genie *g, int v, int y, int lx, int rw)
 {
-    const uint32_t *src = &genie_migawka[v * g->sw];
+    const uint32_t *src = &genie_migawka[(uint32_t)v * (uint32_t)g->sw];
     for (int x = 0; x < rw; x++)
-        GENIE_PISZ_PIKSEL(lx + x, y, src[x * g->sw / rw]);
+        GENIE_PISZ_PIKSEL(lx + x, y, src[(uint32_t)x * (uint32_t)g->sw / (uint32_t)rw]);
 }
 #else
 static int genie_zrob_migawke(struct okno *okno, const struct genie *g)
@@ -1056,7 +1072,8 @@ static void genie_klatka(struct okno *okno, struct genie *g, int k)
                 genie_wiersz(okno, v, g->sw, g->sh, top + i, lx, rw);
             }
         }
-        /* tytul tylko gdy zaslona jest jeszcze prawie nieodksztalcona */
+        /* tytul tylko gdy zaslona jest jeszcze prawie nieodksztalcona (bez migawki,
+         * bo migawka ma tytul juz w sobie) */
         if (!g->migawka && nh * 10 >= g->sh * 9) {
             int lx, rw;
             int yt = top + 8 * (nh - 1) / (g->sh - 1);
@@ -1076,6 +1093,18 @@ static void genie_klatka(struct okno *okno, struct genie *g, int k)
     g->bh = nh;
 }
 
+/* Ustawia szyjke lejka nad ikona okna na docku. Gdy okno nie ma slotu
+ * (np. tryb klasyczny), szyjka zostaje w srodku okna jak dawniej. */
+static void genie_ustaw_cel(struct genie *g, const struct okno *okno)
+{
+    int cx;
+    if (!menu_start_srodek_ikony_docka(okno, &cx))
+        cx = g->sx + g->sw / 2;
+    g->tl = cx - GENIE_ICON_W / 2;
+    g->tr = g->tl + GENIE_ICON_W;
+    g->ty = DOCK_IKONA_SRODEK_Y;
+}
+
 /*
  * odwrotnie = 0: minimalizacja (okno zwija sie do docka)
  * odwrotnie = 1: przywracanie  (okno wylania sie z docka)
@@ -1087,9 +1116,7 @@ static void okno_genie_animuj(struct okno *okno, int odwrotnie)
     g.sy = okno->y;
     g.sw = okno->szerokosc;
     g.sh = okno->wysokosc;
-    g.tl = g.sx + g.sw / 2 - GENIE_ICON_W / 2;
-    g.tr = g.tl + GENIE_ICON_W;
-    g.ty = DOCK_SZKLO_Y;
+    genie_ustaw_cel(&g, okno);
     g.bx = g.sx;
     g.by = g.sy;
     g.bw = g.sw;

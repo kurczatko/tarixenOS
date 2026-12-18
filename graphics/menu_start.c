@@ -1008,7 +1008,7 @@ static void klik_95(int x, int y)
     }
 }
 
-/* Wywolywane z rysowanie.c po przelaczeniu trybu. */
+/* Wywolywane z rysowie.c po przelaczeniu trybu. */
 void menu_start_reset(void)
 {
     menu_otwarte = 0;
@@ -1179,6 +1179,36 @@ void menu_start_dock_hover(int x, int y)
 void menu_start_dock_hover_toggle(void)
 {
     dock_hover_wylaczone = !dock_hover_wylaczone;
+}
+
+
+int menu_start_srodek_ikony_docka(const struct okno *o, int *cx)
+{
+    int n;
+    int lewy, szer;
+    int idx = -1;
+
+    if (!o || !cx || tryb_klasyczny) return 0;
+
+    n = dock_licz_min();
+    if (o->zminimalizowane) {
+        for (int j = 0; j < n; j++) {
+            if (dock_okno_min(j) == o) {
+                idx = DOCK_APEK + j;
+                break;
+            }
+        }
+        if (idx < 0) return 0;
+        dock_uloz(0, -100000, n, &lewy, &szer);
+    } else {
+        /* nowy slot: po wszystkich zminimalizowanych, max 16 */
+        if (n >= 16) return 0;
+        idx = DOCK_APEK + n;
+        dock_uloz(0, -100000, n + 1, &lewy, &szer);
+    }
+
+    *cx = dock_p[idx].x + dock_p[idx].w / 2;
+    return 1;
 }
 
 /* ====================================================================

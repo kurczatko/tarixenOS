@@ -62,6 +62,12 @@ extern void pulp_rysuj_ikony_w_obszarze(int x, int y, int w, int h);
 #define KOLOR_SZKLO_GORNE 0x001E293B
 #define SZKLO_GORNE_ALFA  130
 
+/* Gorny pasek: szklo zanika od gory do dolu. Na samej gorze tint ma alfe
+ * GORNY_ALFA_SZKLO, na dolnym pikselu paska alfa spada do 0 i widac tylko tapete. */
+#define GORNY_ALFA_SZKLO  120   /* przezroczystosc szkla na gornej krawedzi (0..255) */
+#define GORNY_TINT_ALFA   110   /* ile koloru szkla jest w rozmytym tle */
+#define GORNY_R           8     /* promien rozmycia tla paska (px) */
+
 /* paleta lata 90 */
 #define K95_TLO      0x00C0C0C0
 #define K95_JASNY    0x00DFDFDF
@@ -796,16 +802,43 @@ void rysuj_szklo(int x, int y, int w, int h, int promien, uint32_t tint,
 
 static void szklo_gorne(int x, int w)
 {
+    int h = PASEK_GORNY_WYSOKOSC;
+
     if (tryb_klasyczny) {
         /* tryb klasyczny: plaski granatowy pasek zamiast szkla */
         obraz_prost(x, 0, w, PASEK_GORNY_WYSOKOSC - 1, K95_GRANAT);
         obraz_prost(x, PASEK_GORNY_WYSOKOSC - 1, w, 1, K95_CIEN);
         return;
     }
-    rysuj_szklo(x, 0, w, PASEK_GORNY_WYSOKOSC, 0, KOLOR_SZKLO_GORNE,
-                SZKLO_GORNE_ALFA, 0);
-    rysuj_prostokat_polprzezroczysty(x, PASEK_GORNY_WYSOKOSC - 1, w, 1,
-                                    0x00000000, 70);
+    if (w <= 0 || h <= 1) return;
+    if (x < 0) {
+        w += x;
+        x = 0;
+    }
+    if (x + w > EKRAN_SZEROKOSC) w = EKRAN_SZEROKOSC - x;
+    if (w <= 0) return;
+
+    int r = GORNY_R;
+    int zapas = 3 * r;
+    int pw = w + 2 * zapas;
+    int ph = h + 2 * zapas;
+
+    rozm_wypelnij(x, 0, zapas, pw, ph, 0);
+    rozm_rozmyj(pw, ph, r);
+
+    for (int i = 0; i < h; i++) {
+        const uint32_t *zrodlo_wiersz = &rozm_bufor[(uint32_t)(i + zapas) * pw + zapas];
+        /* alfa szkla: 255 * (h-1-i)/(h-1) skalowane do GORNY_ALFA_SZKLO */
+        uint32_t k = (uint32_t)(GORNY_ALFA_SZKLO * (h - 1 - i) / (h - 1));
+
+        for (int j = 0; j < w; j++) {
+            int px = x + j;
+            uint32_t raw = tapeta_piksel(px, i);
+            uint32_t szklo = mieszaj_alfa(szklo_nasyc(zrodlo_wiersz[j], SZKLO_NASYCENIE),
+                                          KOLOR_SZKLO_GORNE, GORNY_TINT_ALFA);
+            obraz[(uint32_t)i * EKRAN_SZEROKOSC + (uint32_t)px] = mieszaj_alfa(raw, szklo, k);
+        }
+    }
 }
 
 /* ====================================================================
