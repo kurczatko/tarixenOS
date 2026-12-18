@@ -68,6 +68,8 @@ void pasek_zadan_rysuj_ikone(int x, int y, const char *tytul);
 void kursor_tekstowy_tick(void);
 uint8_t kursor_tekstowy_widoczny(void);
 void kursor_tekstowy_rysuj(int x, int y);
+void rysuj_ramke_95(int x, int y, int w, int h, int styl);
+void rysuj_przycisk_95(int x, int y, int w, int h, const char *tekst, int wcisniety);
 
 #define KAMERA_IKONA_X (EKRAN_SZEROKOSC - 74)
 #define KAMERA_IKONA_Y (EKRAN_WYSOKOSC - PASEK_ZADAN_WYSOKOSC + 4)
