@@ -153,7 +153,7 @@ struct browser_tab {
 };
 
 struct okno browser_window;
-static char address[256] = "http://contemporary-home-computing.org/";
+static char address[256] = "https://pl.wikipedia.org/w/index.php?title=System_operacyjny&action=render";
 static char response[BROWSER_RESPONSE_MAX];
 static char page[BROWSER_PAGE_MAX];
 static uint32_t page_colors[BROWSER_PAGE_MAX];
