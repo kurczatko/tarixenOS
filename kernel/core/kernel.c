@@ -87,6 +87,7 @@
 #include <drivers/kontrolery/intel_rst_vmd.h>
 #include <drivers/kontrolery/thunderbolt4.h>
 #include <include/printf/kprint.h>
+#include <kernel/memory/paging.h>
 
 bool amd_r7_265_driver_init(void);
 bool amd_r7_265_driver_detected(void);

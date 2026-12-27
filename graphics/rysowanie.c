@@ -929,22 +929,50 @@ void pasek_zadan_rysuj_ikony_minimalizowanych(void)
 {
 }
 
+static int framebuffer_ma_standardowy_32bit(void)
+{
+    return framebuffer_bytes_per_pixel == 4 &&
+           (framebuffer_pitch & 3u) == 0 &&
+           red_mask_size == 8 && red_field_position == 16 &&
+           green_mask_size == 8 && green_field_position == 8 &&
+           blue_mask_size == 8 && blue_field_position == 0;
+}
+
 static void zapisz_piksel_framebuffera(int x, int y, uint32_t kolor)
 {
     if (hal_gfx_mial_sterownik()) {
         hal_gfx_putpixel((uint32_t)x, (uint32_t)y, kolor);
         return;
     }
+    if (x < 0 || x >= EKRAN_SZEROKOSC || y < 0 || y >= EKRAN_WYSOKOSC) return;
+    volatile uint8_t *piksel = pamiec_graficzna + (uint32_t)y * framebuffer_pitch +
+                               (uint32_t)x * framebuffer_bytes_per_pixel;
+
+    if (framebuffer_ma_standardowy_32bit()) {
+        *(volatile uint32_t *)piksel = kolor & 0x00FFFFFFu;
+        return;
+    }
+    if (framebuffer_bytes_per_pixel == 3 &&
+        red_mask_size == 8 && red_field_position == 16 &&
+        green_mask_size == 8 && green_field_position == 8 &&
+        blue_mask_size == 8 && blue_field_position == 0) {
+        piksel[0] = (uint8_t)(kolor & 0xFFu);
+        piksel[1] = (uint8_t)((kolor >> 8) & 0xFFu);
+        piksel[2] = (uint8_t)((kolor >> 16) & 0xFFu);
+        return;
+    }
+
     uint32_t czerwony = (kolor >> 16) & 0xFF;
     uint32_t zielony = (kolor >> 8) & 0xFF;
     uint32_t niebieski = kolor & 0xFF;
     uint32_t wartosc = 0;
-    volatile uint8_t *piksel = pamiec_graficzna + (uint32_t)y * framebuffer_pitch +
-                               (uint32_t)x * framebuffer_bytes_per_pixel;
 
-    if (red_mask_size) wartosc |= (czerwony >> (8 - red_mask_size)) << red_field_position;
-    if (green_mask_size) wartosc |= (zielony >> (8 - green_mask_size)) << green_field_position;
-    if (blue_mask_size) wartosc |= (niebieski >> (8 - blue_mask_size)) << blue_field_position;
+    if (red_mask_size > 0 && red_mask_size <= 8)
+        wartosc |= (czerwony >> (8 - red_mask_size)) << red_field_position;
+    if (green_mask_size > 0 && green_mask_size <= 8)
+        wartosc |= (zielony >> (8 - green_mask_size)) << green_field_position;
+    if (blue_mask_size > 0 && blue_mask_size <= 8)
+        wartosc |= (niebieski >> (8 - blue_mask_size)) << blue_field_position;
     for (uint8_t bajt = 0; bajt < framebuffer_bytes_per_pixel; bajt++)
         piksel[bajt] = (uint8_t)(wartosc >> (bajt * 8));
 }
@@ -958,11 +986,8 @@ static void kopiuj_pamiec(volatile uint8_t *dst, const uint32_t *src, uint32_t b
 
 static int framebuffer_ma_szybki_format(void)
 {
-    return framebuffer_bytes_per_pixel == 4 &&
-           framebuffer_pitch == (uint32_t)EKRAN_SZEROKOSC * 4 &&
-           red_mask_size == 8 && red_field_position == 16 &&
-           green_mask_size == 8 && green_field_position == 8 &&
-           blue_mask_size == 8 && blue_field_position == 0;
+    return framebuffer_ma_standardowy_32bit() &&
+           framebuffer_pitch == (uint32_t)EKRAN_SZEROKOSC * 4;
 }
 
 void odswiez_fragment_widoku(int x, int y, int szerokosc, int wysokosc)
@@ -991,12 +1016,14 @@ void odswiez_fragment_widoku(int x, int y, int szerokosc, int wysokosc)
     if (szerokosc <= 0 || wysokosc <= 0) return;
 
     for (int wiersz = 0; wiersz < wysokosc; wiersz++) {
-        uint32_t offset = (uint32_t)(y + wiersz) * EKRAN_SZEROKOSC + (uint32_t)x;
-        if (framebuffer_ma_szybki_format()) {
-            kopiuj_pamiec(&pamiec_graficzna[offset * 4], &obraz[offset], szerokosc * 4);
+        int py = y + wiersz;
+        uint32_t offset = (uint32_t)py * EKRAN_SZEROKOSC + (uint32_t)x;
+        if (framebuffer_ma_standardowy_32bit()) {
+            volatile uint8_t *dst = pamiec_graficzna + (uint32_t)py * framebuffer_pitch + (uint32_t)x * 4;
+            kopiuj_pamiec(dst, &obraz[offset], (uint32_t)szerokosc * 4);
         } else {
             for (int kolumna = 0; kolumna < szerokosc; kolumna++)
-                zapisz_piksel_framebuffera(x + kolumna, y + wiersz, obraz[offset + kolumna]);
+                zapisz_piksel_framebuffera(x + kolumna, py, obraz[offset + kolumna]);
         }
     }
     narysuj_kursor_bitmapa(kursor_x, kursor_y);
@@ -1019,6 +1046,11 @@ void odswiez_widok(void)
     }
     if (framebuffer_ma_szybki_format()) {
         kopiuj_pamiec(pamiec_graficzna, obraz, (uint32_t)EKRAN_SZEROKOSC * EKRAN_WYSOKOSC * 4);
+    } else if (framebuffer_ma_standardowy_32bit()) {
+        for (int y = 0; y < EKRAN_WYSOKOSC; y++) {
+            volatile uint8_t *dst = pamiec_graficzna + (uint32_t)y * framebuffer_pitch;
+            kopiuj_pamiec(dst, &obraz[(uint32_t)y * EKRAN_SZEROKOSC], (uint32_t)EKRAN_SZEROKOSC * 4);
+        }
     } else {
         for (int y = 0; y < EKRAN_WYSOKOSC; y++) {
             uint32_t offset = (uint32_t)y * EKRAN_SZEROKOSC;
@@ -1820,8 +1852,18 @@ void rysowanie_init(void)
         }
 
         pamiec_graficzna = (volatile uint8_t *)lfb_address;
+        uint8_t bpp = vbe_read8(mode_info, 0x19);
+        if (bpp == 24) {
+            framebuffer_bytes_per_pixel = 3;
+        } else if (bpp == 32) {
+            framebuffer_bytes_per_pixel = 4;
+        } else {
+            uint8_t calc_bpp = (uint8_t)((bpp + 7) / 8);
+            framebuffer_bytes_per_pixel = (calc_bpp >= 1 && calc_bpp <= 4) ? calc_bpp : 4;
+        }
+
+        uint32_t min_pitch = (uint32_t)ekran_szerokosc * framebuffer_bytes_per_pixel;
         framebuffer_pitch = (uint16_t)(vbe_read8(mode_info, 0x10) | (vbe_read8(mode_info, 0x11) << 8));
-        framebuffer_bytes_per_pixel = (vbe_read8(mode_info, 0x19) + 7) / 8;
         red_mask_size = vbe_read8(mode_info, 0x1F);
         red_field_position = vbe_read8(mode_info, 0x20);
         green_mask_size = vbe_read8(mode_info, 0x21);
@@ -1830,19 +1872,28 @@ void rysowanie_init(void)
         blue_field_position = vbe_read8(mode_info, 0x24);
         if (wersja_vbe >= 3) {
             liniowy_pitch = (uint16_t)(vbe_read8(mode_info, 0x32) | (vbe_read8(mode_info, 0x33) << 8));
-            if (liniowy_pitch) framebuffer_pitch = liniowy_pitch;
-            if (vbe_read8(mode_info, 0x36)) {
+            if (liniowy_pitch >= min_pitch) framebuffer_pitch = liniowy_pitch;
+            if (vbe_read8(mode_info, 0x36) >= 1 && vbe_read8(mode_info, 0x36) <= 8) {
                 red_mask_size = vbe_read8(mode_info, 0x36);
                 red_field_position = vbe_read8(mode_info, 0x37);
             }
-            if (vbe_read8(mode_info, 0x38)) {
+            if (vbe_read8(mode_info, 0x38) >= 1 && vbe_read8(mode_info, 0x38) <= 8) {
                 green_mask_size = vbe_read8(mode_info, 0x38);
                 green_field_position = vbe_read8(mode_info, 0x39);
             }
-            if (vbe_read8(mode_info, 0x3A)) {
+            if (vbe_read8(mode_info, 0x3A) >= 1 && vbe_read8(mode_info, 0x3A) <= 8) {
                 blue_mask_size = vbe_read8(mode_info, 0x3A);
                 blue_field_position = vbe_read8(mode_info, 0x3B);
             }
+        }
+        if (framebuffer_pitch < min_pitch) framebuffer_pitch = min_pitch;
+        uint8_t maks_bity = (uint8_t)(framebuffer_bytes_per_pixel * 8);
+        if (red_mask_size == 0 || red_mask_size > 8 || red_field_position + red_mask_size > maks_bity ||
+            green_mask_size == 0 || green_mask_size > 8 || green_field_position + green_mask_size > maks_bity ||
+            blue_mask_size == 0 || blue_mask_size > 8 || blue_field_position + blue_mask_size > maks_bity) {
+            red_mask_size = 8;   red_field_position = 16;
+            green_mask_size = 8; green_field_position = 8;
+            blue_mask_size = 8;  blue_field_position = 0;
         }
 #pragma GCC diagnostic pop
     }
