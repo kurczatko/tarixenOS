@@ -41,6 +41,7 @@
 #include <drivers/bluetooth/bluetooth.h>
 #include <drivers/baterie/bateria.h>
 #include <drivers/acpi/acpi.h>
+#include <drivers/acpi/acpi_sleep.h>
 #include <drivers/karty_graficzne/amd/r6000.h>
 #include <drivers/karty_graficzne/nvidia/gtx3070.h>
 #include <drivers/karty_graficzne/nvidia/gtx3080.h>
@@ -276,6 +277,7 @@ void __attribute__((section(".text.entry"))) kernel_main(void)
     driver_manager_register("quanta_acer_hd_cam", quanta_acer_hd_init, quanta_acer_hd_shutdown, quanta_acer_hd_poll, 2);
     driver_manager_register("bateria", bateria_init, 0, bateria_poll, 2);
     driver_manager_register("acpi", acpi_init, 0, acpi_odswiez, 2);
+    driver_manager_register("acpi_sleep", acpi_sleep_init, acpi_sleep_shutdown, 0, 2);
     driver_manager_register("radeon_hd6000", radeon_hd6000_init, 0, 0, 4);
     driver_manager_register("gtx3070", gtx3070_init, 0, 0, 4);
     driver_manager_register("gtx3080", gtx3080_init, 0, 0, 4);
@@ -344,6 +346,7 @@ void __attribute__((section(".text.entry"))) kernel_main(void)
         /* browser_anim_tick() NIE jest tu wolane - animacje taktuje
          * wylacznie blok oparty na timerze ponizej (100 Hz = 10 ms/tick). */
         driver_manager_poll_all();
+        acpi_sleep_poll();
         gsm_poll();
         mouse_poll();
         usb_poll();
