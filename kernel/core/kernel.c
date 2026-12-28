@@ -158,6 +158,8 @@ static int klawiatura_dane_dostepne(void)
     return keyboard_dane_dostepne() || usb_keyboard_dane_dostepne();
 }
 
+extern void debug_dialog_otworz(void);
+
 void klawiatura_obsługa_aktywnego_okna(void)
 {
     char znak;
@@ -186,6 +188,10 @@ void klawiatura_obsługa_aktywnego_okna(void)
 
     if (ctrl && alt && (znak == 'd' || znak == 'D')) {
         menu_start_dock_hover_toggle();
+    }
+
+    if (ctrl && alt && (znak == 'p' || znak == 'P')) {
+        debug_dialog_otworz();
     }
 }
 
