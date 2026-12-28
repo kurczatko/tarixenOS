@@ -317,6 +317,7 @@ void __attribute__((section(".text.entry"))) kernel_main(void)
     kprint("e\n");
     pik_enable_irq(0);
     kprint("r\n");
+    __asm__ volatile ("sti" ::: "memory");
     proces_init();
     kprint("t\n");
 
@@ -336,7 +337,7 @@ void __attribute__((section(".text.entry"))) kernel_main(void)
     konta_start_systemu();
 
     dzwiek_startowy();
-
+    
     kprint("system doszedl do glownej petli\n");
 
     static uint32_t usb_reinit_counter = 0;

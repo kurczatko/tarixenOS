@@ -9,6 +9,7 @@
 #include <kernel/sys/timer.h>
 #include <kernel/memory/idt.h>
 #include <kernel/memory/gdt.h>
+#include <include/printf/kprint.h>
 
 #define OOM_ADJ_MIN    (-1000)
 #define OOM_ADJ_MAX    (1000)
@@ -99,6 +100,10 @@ static_assert(SMP_MAX_CPUS <= 32, "maski CPU sa 32-bitowe");
 void sched_enqueue(struct proces *p);
 void sched_dequeue(struct proces *p, uint32_t cpu);
 void sched_finish_switch(uint32_t cpu);
+void proces_sleep_until(uint64_t ticks);
+void sched_init_cpu_idle(uint32_t c);
+static int sched_try_dequeue(struct proces *p);
+static void proces_free_user_space(uint32_t *pd);
 static void oom_init(void);
 static void oom_tick(uint64_t now);
 static void oom_reap_current(uint32_t cpu);
@@ -113,28 +118,50 @@ struct cl_u32 { uint32_t v; } __attribute__((aligned(64)));
 struct cl_ptr { struct proces *v; } __attribute__((aligned(64)));
 
 static struct cl_u64 g_ticks;
+static struct cl_u32 g_tick_seq;
 static struct cl_u32 g_busy;
 static struct cl_u32 g_over;
 static struct cl_u32 g_parked;
-#define global_ticks    (g_ticks.v)
+#define global_ticks    (ticks_read())
 #define rq_busy_mask    (g_busy.v)    /* bit c = kolejka c ma zadania (aktualizowane pod blokada kolejki) */
 #define cpu_over_mask   (g_over.v)    /* bit c = CPU przeciazony (tryb EAS wylaczony, wraca klasyczne rownowazenie) */
 #define cpu_parked_mask (g_parked.v)
 
+/* Na i386 odczyt 64 bitow nie jest atomowy - seqlock chroni przed "rozerwana" wartoscia. */
+static inline uint64_t ticks_read(void) {
+    uint32_t s;
+    uint64_t v;
+    do {
+        s = __atomic_load_n(&g_tick_seq.v, __ATOMIC_ACQUIRE);
+        v = g_ticks.v;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    } while ((s & 1U) || s != __atomic_load_n(&g_tick_seq.v, __ATOMIC_RELAXED));
+    return v;
+}
+
+/* Jedyny piszacy: CPU 0 w proces_tick (z wylaczonymi przerwaniami). */
+static inline void ticks_inc(void) {
+    __atomic_fetch_add(&g_tick_seq.v, 1U, __ATOMIC_ACQ_REL);
+    g_ticks.v = g_ticks.v + 1ULL;
+    __atomic_fetch_add(&g_tick_seq.v, 1U, __ATOMIC_RELEASE);
+}
+
 struct proces process_table[MAX_PROCESSES];
 struct proces *current_cpu[SMP_MAX_CPUS] = {0};
-struct proces *current_process = 0;
+struct proces *current_process = 0;       
 
 static uint32_t next_pid = 1;
 static uint32_t process_count = 0;
 static uint32_t kernel_page_dir_phys = 0;
 uint32_t smp_cpu_count = 1;
 uint32_t cpu_online_mask = 1;
-uint32_t smp_this_cpu = 0;
+uint32_t smp_this_cpu = 0;                 /* nieuzywane przez scheduler (zostaje dla zgodnosci bo jestem leniem) */
 
-static uint32_t driver_kernel_stacks[64][1024] __attribute__((aligned(16)));
 static uint32_t user_kernel_stacks[MAX_PROCESSES][1024] __attribute__((aligned(16)));
-static uint32_t driver_stack_count = 0;
+
+/* Mapowanie APIC ID <-> numer logiczny CPU. Wartosci przesuniete o 1 (0 = brak). */
+static uint32_t cpu_apic[SMP_MAX_CPUS];
+static uint8_t apic_cpu[256];
 
 /* Ticket lock: uczciwy, bez glodzenia rdzeni przy rywalizacji. */
 typedef union {
@@ -194,12 +221,53 @@ static struct proces *wait_head = 0;
 static struct proces *wait_tail = 0;
 static struct proces *sleep_head = 0;
 static struct proces *sleep_tail = 0;
-static tlock_t waitq_lock;
+static tlock_t waitq_lock;   /* chroni listy oczekiwania ORAZ przejscia blokada/wybudzenie/zabicie */
 static tlock_t table_lock;
 static struct proces *idle_task[SMP_MAX_CPUS] = {0};
 
-uint32_t cpu_id(void) {
-    return smp_this_cpu;
+/* ------------------------------------------------------------------------- */
+/* Identyfikacja CPU                                                         */
+/* ------------------------------------------------------------------------- */
+
+static inline void cpuid_raw(uint32_t leaf, uint32_t sub, uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d) {
+    __asm__ volatile("cpuid" : "=a"(*a), "=b"(*b), "=c"(*c), "=d"(*d) : "a"(leaf), "c"(sub));
+}
+
+static inline uint32_t apic_id_raw(void) {
+    uint32_t a, b, c, d;
+    cpuid_raw(1, 0, &a, &b, &c, &d);
+    return b >> 24;
+}
+
+/* Dla kodu SMP: mozna z gory przypisac numery (np. z ACPI MADT) przed startem AP. */
+void sched_bind_apic_id(uint32_t cpu, uint32_t apic_id) {
+    if (cpu >= SMP_MAX_CPUS || apic_id > 255U) return;
+    cpu_apic[cpu] = apic_id + 1U;
+    __atomic_store_n(&apic_cpu[apic_id], (uint8_t)(cpu + 1U), __ATOMIC_RELEASE);
+}
+
+/* APIC ID dla numeru logicznego (np. do wysylania IPI). */
+uint32_t sched_cpu_apic_id(uint32_t cpu) {
+    if (cpu >= SMP_MAX_CPUS || !cpu_apic[cpu]) return 0xFFFFFFFFU;
+    return cpu_apic[cpu] - 1U;
+}
+
+/* Przydziela pierwszy wolny numer logiczny rdzeniowi, ktory jeszcze go nie ma. */
+static int sched_bind_this_cpu(void) {
+    uint32_t id = apic_id_raw();
+    if (__atomic_load_n(&apic_cpu[id], __ATOMIC_ACQUIRE)) return 1;
+    for (uint32_t c = 0; c < SMP_MAX_CPUS; c++) {
+        uint32_t expected = 0;
+        if (__atomic_compare_exchange_n(&cpu_apic[c], &expected, id + 1U, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&apic_cpu[id], (uint8_t)(c + 1U), __ATOMIC_RELEASE);
+            return 1;
+        }
+    }
+    return 0;
+}
+    if (smp_cpu_count <= 1U) return 0;
+    uint32_t v = __atomic_load_n(&apic_cpu[apic_id_raw()], __ATOMIC_ACQUIRE);
+    return v ? v - 1U : 0U;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -255,6 +323,28 @@ static inline int prio_clamp(int p) {
 
 static inline struct proces_ext *ext_of(struct proces *p) {
     return &proc_ext[p - process_table];
+}
+
+static inline int state_is(struct proces *p, decltype(p->state) s) {
+    decltype(p->state) v;
+    __atomic_load(&p->state, &v, __ATOMIC_SEQ_CST);
+    return v == s;
+}
+
+static inline void state_set(struct proces *p, decltype(p->state) s) {
+    __atomic_store(&p->state, &s, __ATOMIC_SEQ_CST);
+}
+
+/* Zmiana stanu tylko, jesli nikt inny nie zmienil go w miedzyczasie (np. nie zabil zadania). */
+static inline int state_cas(struct proces *p, decltype(p->state) from, decltype(p->state) to) {
+    return __atomic_compare_exchange(&p->state, &from, &to, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+
+static inline int is_idle_task(struct proces *p) {
+    for (uint32_t c = 0; c < SMP_MAX_CPUS; c++) {
+        if (idle_task[c] == p) return 1;
+    }
+    return 0;
 }
 
 static inline uint32_t ncpus(void) {
@@ -385,8 +475,18 @@ static inline void rq_update_min_vruntime(struct runqueue *rq, struct proces *a,
 /* Wolajacy trzyma blokade cpu_rq[cpu]. */
 static void runq_enqueue_locked(struct proces *p, uint32_t cpu) {
     struct proces_ext *e = ext_of(p);
-    if (e->rq_cpu != NO_CPU) return;           /* juz w kolejce - ochrona przed podwojnym wstawieniem */
     if (cpu >= SMP_MAX_CPUS) cpu = 0;
+
+    /* Atomowe zajecie: dwa CPU z roznymi blokadami nie wstawia zadania do dwoch kolejek. */
+    uint32_t expected = NO_CPU;
+    if (!__atomic_compare_exchange_n(&e->rq_cpu, &expected, cpu, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) return;
+    /* Zabite / zablokowane zadanie i atrapa okna (bez stosu) nie moga trafic do kolejki.
+     * Kolejnosc rq_cpu -> state jest parowana z state -> rq_cpu w proces_kill. */
+    if (!p->kernel_stack || !state_is(p, PROCES_READY)) {
+        __atomic_store_n(&e->rq_cpu, NO_CPU, __ATOMIC_SEQ_CST);
+        return;
+    }
+
     struct runqueue *rq = &cpu_rq[cpu];
     int prio = prio_clamp(p->priority);
 
@@ -411,7 +511,6 @@ static void runq_enqueue_locked(struct proces *p, uint32_t cpu) {
     rq->nr_running++;
     __atomic_fetch_or(&rq_busy_mask, 1U << cpu, __ATOMIC_RELAXED);
 
-    e->rq_cpu = cpu;
     e->qprio = prio;
     e->qutil = e->util;
     e->qperf = (task_wants_perf(p) && e->util >= SCHED_PERF_DEMAND_UTIL) ? 1U : 0U;
@@ -433,7 +532,7 @@ static void runq_dequeue_locked(struct proces *p, struct runqueue *rq) {
     if (!rq->nr_running) __atomic_fetch_and(&rq_busy_mask, ~(1U << (uint32_t)(rq - cpu_rq)), __ATOMIC_RELAXED);
     rq->util_sum = rq->util_sum >= e->qutil ? rq->util_sum - e->qutil : 0;
     rq->nr_perf = rq->nr_perf >= e->qperf ? rq->nr_perf - e->qperf : 0;
-    e->rq_cpu = NO_CPU;
+    __atomic_store_n(&e->rq_cpu, NO_CPU, __ATOMIC_SEQ_CST);
 }
 
 /* Zdejmuje najlepsze zadanie o priorytecie <= limit, pomijajac te, ktore sa
@@ -826,10 +925,6 @@ static void energy_manage(void) {
 /* Topologia CPU                                                             */
 /* ------------------------------------------------------------------------- */
 
-static inline void cpuid_raw(uint32_t leaf, uint32_t sub, uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d) {
-    __asm__ volatile("cpuid" : "=a"(*a), "=b"(*b), "=c"(*c), "=d"(*d) : "a"(leaf), "c"(sub));
-}
-
 /* Jedno miejsce ustawiajace metadane rdzenia (typ, pojemnosc, odwrotnosc, koszt energii). */
 static void cpu_apply_meta(uint32_t cpu, uint32_t type, uint32_t cap) {
     if (!cap) cap = SCHED_CAP_PERF;
@@ -844,9 +939,9 @@ static void cpu_apply_meta(uint32_t cpu, uint32_t type, uint32_t cap) {
 static void cpu_apply_core(uint32_t cpu, uint32_t core) {
     uint32_t tag = core + 1U;
     uint32_t sib = 0;
-    __atomic_store_n(&cpu_meta[cpu].core_tag, tag, __ATOMIC_RELAXED);
+    __atomic_store_n(&cpu_meta[cpu].core_tag, tag, __ATOMIC_SEQ_CST);
     for (uint32_t c = 0; c < SMP_MAX_CPUS; c++) {
-        if (c == cpu || __atomic_load_n(&cpu_meta[c].core_tag, __ATOMIC_RELAXED) != tag) continue;
+        if (c == cpu || __atomic_load_n(&cpu_meta[c].core_tag, __ATOMIC_SEQ_CST) != tag) continue;
         sib |= 1U << c;
         __atomic_fetch_or(&cpu_meta[c].smt_mask, 1U << cpu, __ATOMIC_RELAXED);
     }
@@ -871,8 +966,8 @@ void cpu_set_energy(uint32_t cpu, uint32_t epu) {
 }
 
 void sched_register_this_cpu(void) {
-    uint32_t cpu = cpu_id();
-    if (cpu >= SMP_MAX_CPUS) return;
+    if (!sched_bind_this_cpu()) return;        /* wiecej rdzeni niz SMP_MAX_CPUS */
+    uint32_t cpu = (uint32_t)apic_cpu[apic_id_raw()] - 1U;
     uint32_t a, b, c, d;
     uint32_t type = SCHED_CPU_PERF;
     uint32_t cap = SCHED_CAP_PERF;
@@ -895,6 +990,8 @@ void sched_register_this_cpu(void) {
     }
     cpu_apply_meta(cpu, type, cap);
     cpu_apply_core(cpu, core);
+    /* AP zarejestrowany po proces_init() dostaje tu swoje zadanie idle. */
+    if (kernel_page_dir_phys) sched_init_cpu_idle(cpu);
 }
 
 uint32_t sched_cpu_util(uint32_t cpu) {
@@ -971,12 +1068,19 @@ void proces_ustaw_stos(struct proces *p, uint32_t entry_point, uint32_t arg) {
     p->regs.eip = entry_point;
 }
 
-static void proces_ustaw_stos_jadra(struct proces *p, uint32_t entry_point) {
+static void proces_watek_jadra_koniec(void) {
+    proces_zakoncz(proces_pobierz_pid());
+    for (;;) __asm__ volatile("cli; hlt" ::: "memory");
+}
+
+static void proces_ustaw_stos_jadra(struct proces *p, uint32_t entry_point, uint32_t arg) {
     uint32_t *stack = (uint32_t *)p->kernel_stack;
+    *--stack = arg;
+    *--stack = (uint32_t)proces_watek_jadra_koniec;
     *--stack = 0x202U;
     *--stack = GDT_RING0_CODE;
     *--stack = entry_point;
-    *--stack = 0; /* eax */
+    *--stack = arg; /* eax */
     *--stack = 0; /* ebx */
     *--stack = 0; /* ecx */
     *--stack = 0; /* edx */
@@ -989,7 +1093,8 @@ static void proces_ustaw_stos_jadra(struct proces *p, uint32_t entry_point) {
     *--stack = GDT_RING0_DATA; /* gs */
     p->regs.esp = (uint32_t)stack;
     p->regs.ebp = 0;
-    p->regs.eax = p->regs.ebx = p->regs.ecx = p->regs.edx = 0;
+    p->regs.eax = arg;
+    p->regs.ebx = p->regs.ecx = p->regs.edx = 0;
     p->regs.esi = p->regs.edi = 0;
     p->regs.eflags = 0x202U;
     p->regs.cs = GDT_RING0_CODE;
@@ -997,6 +1102,7 @@ static void proces_ustaw_stos_jadra(struct proces *p, uint32_t entry_point) {
     p->regs.ss = GDT_RING0_DATA;
     p->regs.eip = entry_point;
 }
+
 
 static void proces_idle_loop(void) {
     for (;;) __asm__ volatile("sti; hlt" ::: "memory");
@@ -1042,7 +1148,8 @@ extern "C" void proces_bootstrap_bind(uint32_t *interrupt_frame) {
 
     bootstrap->kernel_stack = gdt_kernel_stack_top();
     bootstrap->regs.esp = (uint32_t)interrupt_frame;
-    bootstrap->state = PROCES_RUNNING;
+    ext_of(bootstrap)->on_cpu = 1U;
+    state_set(bootstrap, PROCES_RUNNING);
     current_cpu[cpu] = bootstrap;
     current_process = bootstrap;
     gdt_tss()->esp0 = bootstrap->kernel_stack;
@@ -1051,7 +1158,8 @@ extern "C" void proces_bootstrap_bind(uint32_t *interrupt_frame) {
 /* Zwalnia zadanie wylaczone z CPU w POPRZEDNIM przelaczeniu. Wolac:
  *  - na poczatku schedule_cpu (fallback), oraz
  *  - najlepiej zaraz po faktycznym przelaczeniu kontekstu (kod asm / powrot z IRQ),
- *    zeby inny CPU mogl od razu przejac zadanie. */
+ *    zeby inny CPU mogl od razu przejac zadanie.
+ * NIGDY nie wolac, gdy CPU wciaz dziala na stosie poprzedniego zadania. */
 void sched_finish_switch(uint32_t cpu) {
     if (cpu >= SMP_MAX_CPUS) return;
     struct proces *prev = last_prev_s[cpu].v;
@@ -1063,7 +1171,20 @@ void sched_finish_switch(uint32_t cpu) {
     if (pd) proces_free_user_space(pd);
 }
 
-/* Wolane z wylaczonymi przerwaniami. */
+/* Przejmuje zadanie zdjete z kolejki. Jesli inny CPU je w tym czasie zabil, zwraca 0.
+ * Najpierw on_cpu, potem state - odwrotnie niz w proces_kill. */
+static struct proces *sched_claim(struct proces *p) {
+    if (!p) return 0;
+    struct proces_ext *e = ext_of(p);
+    __atomic_store_n(&e->on_cpu, 1U, __ATOMIC_SEQ_CST);
+    if (state_cas(p, PROCES_READY, PROCES_RUNNING)) return p;
+    __atomic_store_n(&e->on_cpu, 0U, __ATOMIC_SEQ_CST);
+    uint32_t *pd = __atomic_exchange_n(&e->reap_pd, (uint32_t *)0, __ATOMIC_SEQ_CST);
+    if (pd) proces_free_user_space(pd);
+    return 0;
+}
+
+/* Wolane z wylaczonymi przerwaniami. NAJWYZEJ RAZ na jedno wejscie w przerwanie. */
 static void schedule_cpu(uint32_t cpu, int yield) {
     struct runqueue *rq = &cpu_rq[cpu];
     struct proces *cur = current_cpu[cpu];
@@ -1071,7 +1192,7 @@ static void schedule_cpu(uint32_t cpu, int yield) {
 
     sched_finish_switch(cpu);
 
-    int cur_runnable = cur && cur->state == PROCES_RUNNING;
+    int cur_runnable = cur && state_is(cur, PROCES_RUNNING);
     int cur_is_idle = cur && cur == idle;
     int expired = yield || (cur_runnable && cur->time_slice == 0);
 
@@ -1108,27 +1229,31 @@ static void schedule_cpu(uint32_t cpu, int yield) {
             int cp = prio_clamp(cur->priority);
             limit = expired ? cp : cp - 1;
         }
-        if (limit >= 0) next = rq_pop_best_locked(rq, limit);
+        if (limit >= 0) next = sched_claim(rq_pop_best_locked(rq, limit));
 
         rq_update_min_vruntime(rq, next, (cur_runnable && !cur_is_idle) ? cur : 0);
 
         if (cur_runnable && expired && cur->time_slice == 0) cur->time_slice = time_slice_for(cur);
 
         if (next && cur_runnable && !cur_is_idle && mig == NO_CPU) {
-            cur->state = PROCES_READY;
-            runq_enqueue_locked(cur, cpu);        /* affinity sprawdzone wyzej, jeszcze pod blokada */
+            /* CAS: nie wskrzeszamy zadania zabitego w miedzyczasie przez inny CPU */
+            if (state_cas(cur, PROCES_RUNNING, PROCES_READY)) runq_enqueue_locked(cur, cpu);
         }
         tlock_unlock(&rq->lock);
     }
 
     if (!next && (!cur_runnable || cur_is_idle || mig != NO_CPU)) {
-        next = balance_pull(cpu);
-        if (!next && !cur_is_idle) next = idle;
+        next = sched_claim(balance_pull(cpu));
+        if (!next && !cur_is_idle && idle) {
+            next = idle;
+            __atomic_store_n(&ext_of(idle)->on_cpu, 1U, __ATOMIC_RELEASE);
+            state_set(idle, PROCES_RUNNING);
+        }
     }
 
     if (next && next != cur) {
-        if (cur && cur_runnable && !cur_is_idle && mig != NO_CPU) {
-            cur->state = PROCES_READY;
+        if (cur && cur_runnable && !cur_is_idle && mig != NO_CPU &&
+            state_cas(cur, PROCES_RUNNING, PROCES_READY)) {
             cur->cpu = mig;
             cur->nr_migrations++;
             sched_enqueue(cur);               /* on_cpu=1 chroni je przed przejeciem przed koncem przelaczenia */
@@ -1137,14 +1262,18 @@ static void schedule_cpu(uint32_t cpu, int yield) {
             cur->ctx_switches++;
             if (!cur_is_idle) last_prev_s[cpu].v = cur;
         }
-        __atomic_store_n(&ext_of(next)->on_cpu, 1U, __ATOMIC_RELEASE);
         current_cpu[cpu] = next;
         current_process = next;
         next->cpu = cpu;
         next->exec_start = global_ticks;
         gdt_tss()->esp0 = next->kernel_stack;
+        /* kazde przelaczenie kontekstu */
+        kprint("[sched] ");
+        kprint(cur ? cur->name : "(brak)");
+        kprint(" -> ");
+        kprint(next->name);
+        kprint("\n");
     }
-    if (next) next->state = PROCES_RUNNING;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1156,12 +1285,15 @@ static struct proces *proces_claim_slot(void) {
     struct proces *p = 0;
     uint32_t f = tlock_irqsave(&table_lock);
     for (uint32_t i = 0; i < MAX_PROCESSES; i++) {
-        if ((process_table[i].state == PROCES_TERMINATED || process_table[i].pid == 0) &&
+        /* tylko pid == 0: proces_kill zeruje pid na samym koncu */
+        if (__atomic_load_n(&process_table[i].pid, __ATOMIC_ACQUIRE) == 0 &&
             !__atomic_load_n(&proc_ext[i].on_cpu, __ATOMIC_ACQUIRE) &&
             !__atomic_load_n(&proc_ext[i].reap_pd, __ATOMIC_ACQUIRE)) {
             p = &process_table[i];
+            p->kernel_stack = 0;
+            p->page_directory = 0;
+            state_set(p, PROCES_READY);
             p->pid = next_pid++;
-            p->state = PROCES_READY;
             break;
         }
     }
@@ -1171,8 +1303,8 @@ static struct proces *proces_claim_slot(void) {
 }
 
 static void proces_release_slot(struct proces *p) {
-    p->state = PROCES_TERMINATED;
-    p->pid = 0;
+    state_set(p, PROCES_TERMINATED);
+    __atomic_store_n(&p->pid, 0, __ATOMIC_RELEASE);
     __atomic_fetch_sub(&process_count, 1U, __ATOMIC_SEQ_CST);
 }
 
@@ -1245,17 +1377,19 @@ static void proces_init_common(struct proces *p, uint32_t entry_point, uint32_t 
     for (uint32_t i = 0; i < MAX_OKNA_PROCESU; i++) p->okna_uzyte[i] = 0;
 }
 
+/* Idle nigdy nie trafia do kolejki (inaczej inny CPU moglby je przejac w trakcie tworzenia). */
 void sched_init_cpu_idle(uint32_t c) {
     if (c >= SMP_MAX_CPUS || idle_task[c]) return;
-    struct proces *idle = proces_stworz(0, "idle", 0);
+    struct proces *idle = proces_claim_slot();
     if (!idle) return;
-    sched_dequeue(idle, idle->cpu);
-    proces_ustaw_stos_jadra(idle, (uint32_t)proces_idle_loop);
+    proces_init_common(idle, (uint32_t)proces_idle_loop, 0, "idle");
+    idle->page_directory = (uint32_t *)kernel_page_dir_phys;
+    idle->kernel_stack = (uint32_t)&user_kernel_stacks[idle - process_table][1024];
+    proces_ustaw_stos_jadra(idle, (uint32_t)proces_idle_loop, 0);
     idle->sched_class = SCHED_IDLE;
     idle->priority = IDLE_PRIORITY;
     idle->static_priority = IDLE_PRIORITY;
     idle->time_slice = 1U;
-    idle->state = PROCES_READY;
     idle->cpu = c;
     ext_of(idle)->affinity = 1U << c;
     idle_task[c] = idle;
@@ -1319,7 +1453,8 @@ void proces_init(void) {
     current_process = 0;
     next_pid = 1;
     process_count = 0;
-    global_ticks = 0;
+    g_ticks.v = 0;
+    g_tick_seq.v = 0;
 
     asm volatile("mov %%cr3, %0" : "=r"(kernel_page_dir_phys));
 
@@ -1352,36 +1487,35 @@ struct proces *proces_stworz(uint32_t entry_point, const char *name, uint32_t ar
     return p;
 }
 
-void proces_zakoncz(uint32_t pid) {
-    if (!pid) return;
-    uint32_t cpu = cpu_id();
-    uint32_t f = irq_save();
+/* Zabija proces BEZ przelaczania kontekstu (przerwania wylaczone).
+ * Zwraca 1, jesli zabity zostal proces biezacy - wolajacy musi wtedy wywolac schedule_cpu. */
+static int proces_kill(uint32_t pid, uint32_t cpu) {
+    tlock_lock(&waitq_lock);                   /* jeden zabojca naraz + brak wyscigu z wakeup/block */
     struct proces *p = proces_find(pid);
-    if (!p) {
-        irq_restore(f);
-        return;
+    if (!p || is_idle_task(p) || state_is(p, PROCES_TERMINATED)) {
+        tlock_unlock(&waitq_lock);
+        return 0;
     }
 
+    struct proces_ext *e = ext_of(p);
     int was_current = (current_cpu[cpu] == p);
-    sched_dequeue(p, p->cpu);                   /* bezpieczne: no-op, jesli nie w kolejce */
-    if (p->state == PROCES_BLOCKED || p->state == PROCES_SLEEPING) {
-        tlock_lock(&waitq_lock);
+    if (p->kernel_stack && (p->state == PROCES_BLOCKED || p->state == PROCES_SLEEPING)) {
         wait_remove_any_locked(p);
-        tlock_unlock(&waitq_lock);
     }
     uint32_t *pd = p->page_directory;
     p->page_directory = 0;
-    p->state = PROCES_TERMINATED;
-    p->pid = 0;
-    __atomic_fetch_sub(&process_count, 1U, __ATOMIC_SEQ_CST);
-
     if (pd && pd != (uint32_t *)kernel_page_dir_phys) {
-        struct proces_ext *e = ext_of(p);
         __atomic_store_n(&e->reap_pd, pd, __ATOMIC_SEQ_CST);
-        if (!__atomic_load_n(&e->on_cpu, __ATOMIC_SEQ_CST)) {
-            uint32_t *mine = __atomic_exchange_n(&e->reap_pd, (uint32_t *)0, __ATOMIC_SEQ_CST);
-            if (mine) proces_free_user_space(mine);
-        }
+    }
+    state_set(p, PROCES_TERMINATED);           /* od teraz nikt go nie wstawi ani nie przejmie */
+    sched_try_dequeue(p);
+    __atomic_store_n(&p->pid, 0, __ATOMIC_RELEASE);
+    __atomic_fetch_sub(&process_count, 1U, __ATOMIC_SEQ_CST);
+    tlock_unlock(&waitq_lock);
+
+    if (!__atomic_load_n(&e->on_cpu, __ATOMIC_SEQ_CST)) {
+        uint32_t *mine = __atomic_exchange_n(&e->reap_pd, (uint32_t *)0, __ATOMIC_SEQ_CST);
+        if (mine) proces_free_user_space(mine);
     }
 
     if (smp_send_resched_ipi && !was_current) {
@@ -1389,16 +1523,28 @@ void proces_zakoncz(uint32_t pid) {
             if (c != cpu && current_cpu[c] == p) smp_send_resched_ipi(c);
         }
     }
+    return was_current;
+}
 
-    if (was_current) schedule_cpu(cpu, 0);
+extern "C" void kontekst_przelacz_recznie(void);
+
+extern "C" void schedule_cpu_wrapper(void) {
+    schedule_cpu(cpu_id(), 1);
+}
+
+void proces_zakoncz(uint32_t pid) {
+    if (!pid) return;
+    uint32_t f = irq_save();
+    uint32_t cpu = cpu_id();
+    if (proces_kill(pid, cpu)) kontekst_przelacz_recznie();
     irq_restore(f);
 }
 
 void proces_tick(void) {
-    uint32_t cpu = cpu_id();
     uint32_t f = irq_save();
+    uint32_t cpu = cpu_id();
 
-    if (cpu == 0) global_ticks += 1ULL;
+    if (cpu == 0) ticks_inc();
     uint64_t now = global_ticks;
 
     struct proces *sh = __atomic_load_n(&sleep_head, __ATOMIC_RELAXED);
@@ -1407,7 +1553,7 @@ void proces_tick(void) {
             struct proces *w = sleep_head;
             sleep_remove_locked(w);
             w->sleep_until = 0;
-            w->state = PROCES_READY;
+            state_set(w, PROCES_READY);
             w->nr_wakeups++;
             util_decay(w);
             uint32_t target = select_cpu(w);
@@ -1419,7 +1565,7 @@ void proces_tick(void) {
     }
 
     if (cpu == 0 && (((uint32_t)now) & (OOM_CHECK_INTERVAL - 1U)) == 0U) oom_tick(now);
-    oom_reap_current(cpu);
+    oom_reap_current(cpu);                      /* tylko zabija; przelaczy schedule_cpu na koncu */
 
     struct proces *cur = current_cpu[cpu];
     int busy = cur && cur != idle_task[cpu] && cur->state == PROCES_RUNNING;
@@ -1473,25 +1619,48 @@ void proces_tick(void) {
 }
 
 struct proces *proces_aktualny(void) {
-    return current_cpu[cpu_id()];
+    uint32_t f = irq_save();                   /* bez migracji miedzy cpu_id() a odczytem */
+    struct proces *p = current_cpu[cpu_id()];
+    irq_restore(f);
+    return p;
 }
 
 void proces_yield(void) {
-    uint32_t cpu = cpu_id();
     uint32_t f = irq_save();
-    if (current_cpu[cpu]) schedule_cpu(cpu, 1);
+    uint32_t cpu = cpu_id();
+    struct proces *cur = current_cpu[cpu];
+    if (!cur) {
+        irq_restore(f);
+        return;
+    }
+
+    /* Sterownik odpytujacy w petli spi przez swoj poll_interval (w tickach),
+     * zamiast zajmowac rdzen z priorytetem 10. */
+    if (cur->is_driver && cur->driver_poll_interval) {
+        uint64_t until = global_ticks + cur->driver_poll_interval;
+        irq_restore(f);
+        proces_sleep_until(until);
+        return;
+    }
+
+    kontekst_przelacz_recznie();
+    if (current_cpu[cpu] == cur && (f & 0x200U)) {
+        /* nie ma komu oddac CPU: spij do najblizszego przerwania zamiast krecic petla.
+         * "sti; hlt" jest atomowe - przerwanie nie zgubi sie pomiedzy. */
+        __asm__ volatile("sti; hlt" ::: "memory");
+        return;
+    }
     irq_restore(f);
 }
-
 uint32_t proces_pobierz_pid(void) {
-    struct proces *p = current_cpu[cpu_id()];
+    struct proces *p = proces_aktualny();
     if (p) return p->pid;
     return 0;
 }
 
 void proces_sleep_until(uint64_t ticks) {
-    uint32_t cpu = cpu_id();
     uint32_t f = irq_save();
+    uint32_t cpu = cpu_id();
     struct proces *cur = current_cpu[cpu];
     if (!cur || cur == idle_task[cpu] || ticks <= global_ticks) {
         irq_restore(f);
@@ -1499,19 +1668,20 @@ void proces_sleep_until(uint64_t ticks) {
     }
 
     tlock_lock(&waitq_lock);
-    cur->state = PROCES_SLEEPING;
-    cur->sleep_until = ticks;
-    cur->sleep_ticks++;
-    sleep_insert_locked(cur);
+    if (state_cas(cur, PROCES_RUNNING, PROCES_SLEEPING)) {   /* nie wskrzeszaj zabitego */
+        cur->sleep_until = ticks;
+        cur->sleep_ticks++;
+        sleep_insert_locked(cur);
+    }
     tlock_unlock(&waitq_lock);
 
-    schedule_cpu(cpu, 0);
+    kontekst_przelacz_recznie();
     irq_restore(f);
 }
 
 void proces_block(void) {
-    uint32_t cpu = cpu_id();
     uint32_t f = irq_save();
+    uint32_t cpu = cpu_id();
     struct proces *cur = current_cpu[cpu];
     if (!cur || cur == idle_task[cpu]) {
         irq_restore(f);
@@ -1519,22 +1689,23 @@ void proces_block(void) {
     }
 
     tlock_lock(&waitq_lock);
-    cur->state = PROCES_BLOCKED;
-    cur->nr_blocked++;
-    waitq_enqueue_locked(cur);
+    if (state_cas(cur, PROCES_RUNNING, PROCES_BLOCKED)) {
+        cur->nr_blocked++;
+        waitq_enqueue_locked(cur);
+    }
     tlock_unlock(&waitq_lock);
 
-    schedule_cpu(cpu, 0);
+    kontekst_przelacz_recznie();
     irq_restore(f);
 }
 
 void proces_wakeup(struct proces *p) {
     if (!p) return;
     uint32_t f = tlock_irqsave(&waitq_lock);
-    if (p->state == PROCES_BLOCKED || p->state == PROCES_SLEEPING) {
+    if (p->kernel_stack && (p->state == PROCES_BLOCKED || p->state == PROCES_SLEEPING)) {
         wait_remove_any_locked(p);
         p->sleep_until = 0;
-        p->state = PROCES_READY;
+        state_set(p, PROCES_READY);
         p->nr_wakeups++;
         util_decay(p);
         uint32_t target = select_cpu(p);
@@ -1549,8 +1720,7 @@ int proces_set_priority(uint32_t pid, int32_t priority) {
     struct proces *p = proces_find(pid);
     if (!p) return -1;
     uint32_t f = irq_save();
-    int queued = ext_of(p)->rq_cpu != NO_CPU;
-    if (queued) sched_dequeue(p, p->cpu);
+    int queued = sched_try_dequeue(p);         /* wstawiamy z powrotem tylko to, co sami zdjelismy */
     int old = p->priority;
     p->priority = priority;
     p->original_prio = priority;
@@ -1564,8 +1734,7 @@ int proces_set_sched_class(uint32_t pid, sched_class_t cls) {
     struct proces *p = proces_find(pid);
     if (!p) return -1;
     uint32_t f = irq_save();
-    int queued = ext_of(p)->rq_cpu != NO_CPU;
-    if (queued) sched_dequeue(p, p->cpu);
+    int queued = sched_try_dequeue(p);
     p->sched_class = cls;
     p->time_slice = time_slice_for(p);
     if (queued) {
@@ -1580,12 +1749,11 @@ int proces_set_affinity(uint32_t pid, uint32_t mask) {
     mask &= mask_cpus();
     if (!mask) return -1;
     struct proces *p = proces_find(pid);
-    if (!p) return -1;
+    if (!p || is_idle_task(p)) return -1;
     uint32_t f = irq_save();
     ext_of(p)->affinity = mask;
     /* zadanie w kolejce na zlym CPU przenosimy od razu; dzialajace - schedule_cpu przy najblizszym ticku */
-    if (ext_of(p)->rq_cpu != NO_CPU && !((mask >> p->cpu) & 1U)) {
-        sched_dequeue(p, p->cpu);
+    if (!((mask >> p->cpu) & 1U) && sched_try_dequeue(p)) {
         p->cpu = select_cpu(p);
         p->nr_migrations++;
         sched_enqueue(p);
@@ -1649,9 +1817,6 @@ struct proces *proces_stworz_sterownik(uint32_t entry_point, const char *name, u
 {
     if (process_count >= MAX_PROCESSES) return 0;
 
-    uint32_t stack_idx = __atomic_fetch_add(&driver_stack_count, 1U, __ATOMIC_SEQ_CST);
-    if (stack_idx >= 64U) return 0;
-
     struct proces *p = proces_claim_slot();
     if (!p) return 0;
 
@@ -1665,36 +1830,9 @@ struct proces *proces_stworz_sterownik(uint32_t entry_point, const char *name, u
     p->is_driver = 1;
     p->driver_poll_interval = poll_interval;
 
-    p->kernel_stack = (uint32_t)&driver_kernel_stacks[stack_idx][0] + 4096U - 16U;
-
-    uint32_t *stack = (uint32_t *)p->kernel_stack;
-    stack--;
-    *stack = GDT_RING0_DATA;
-    stack--;
-    *stack = 0U;
-    stack--;
-    *stack = 0x202U;
-    stack--;
-    *stack = GDT_RING0_CODE;
-    stack--;
-    *stack = entry_point;
-
-    p->regs.esp = (uint32_t)(stack + 4);
-    p->regs.ebp = (uint32_t)(stack + 4);
-    p->regs.eax = arg;
-    p->regs.ebx = 0;
-    p->regs.ecx = 0;
-    p->regs.edx = 0;
-    p->regs.esi = 0;
-    p->regs.edi = 0;
-    p->regs.eflags = 0x202U;
-    p->regs.cs = GDT_RING0_CODE;
-    p->regs.ds = GDT_RING0_DATA;
-    p->regs.es = GDT_RING0_DATA;
-    p->regs.fs = GDT_RING0_DATA;
-    p->regs.gs = GDT_RING0_DATA;
-    p->regs.ss = GDT_RING0_DATA;
-    p->regs.eip = entry_point;
+    /* stos przypisany do slotu (zwalnia sie razem z nim) i ta sama ramka co reszta zadan jadra */
+    p->kernel_stack = (uint32_t)&user_kernel_stacks[p - process_table][1024];
+    proces_ustaw_stos_jadra(p, entry_point, arg);
 
     p->cpu = select_cpu(p);
     sched_enqueue(p);
@@ -1718,15 +1856,13 @@ void proces_rejestruj_okno(const char *nazwa, struct okno *okno) {
         }
     }
 
+    /* Atrapa trzymajaca okno: nie ma kodu ani stosu, wiec NIE moze byc uruchomiona. */
     struct proces *p = proces_claim_slot();
     if (!p) return;
     proces_init_common(p, 0, 0, nazwa);
     p->window = okno;
-    p->kernel_stack = 0;
     p->user_stack = 0;
-    p->page_directory = 0;
-    p->cpu = select_cpu(p);
-    sched_enqueue(p);
+    state_set(p, PROCES_BLOCKED);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1755,22 +1891,27 @@ void sched_enqueue(struct proces *p) {
     }
 }
 
-/* Parametr cpu jest tylko podpowiedzia: faktyczna kolejka wynika z rq_cpu,
- * wiec wyscig z migracja (pull_from / drain_cpu) nie psuje list. */
-void sched_dequeue(struct proces *p, uint32_t cpu) {
-    (void)cpu;
+/* Wyscig z migracja (pull_from / drain_cpu) nie psuje list: kolejka wynika z rq_cpu.
+ * Zwraca 1 tylko, jesli to TO wywolanie zdjelo zadanie z kolejki. */
+static int sched_try_dequeue(struct proces *p) {
     struct proces_ext *e = ext_of(p);
     for (;;) {
-        uint32_t c = __atomic_load_n(&e->rq_cpu, __ATOMIC_ACQUIRE);
-        if (c >= SMP_MAX_CPUS) return;         /* NO_CPU: nie jest w zadnej kolejce */
+        uint32_t c = __atomic_load_n(&e->rq_cpu, __ATOMIC_SEQ_CST);
+        if (c >= SMP_MAX_CPUS) return 0;       /* NO_CPU: nie jest w zadnej kolejce */
         uint32_t f = tlock_irqsave(&cpu_rq[c].lock);
         if (e->rq_cpu == c) {
             runq_dequeue_locked(p, &cpu_rq[c]);
             tlock_irqrestore(&cpu_rq[c].lock, f);
-            return;
+            return 1;
         }
         tlock_irqrestore(&cpu_rq[c].lock, f);  /* zmienila sie w miedzyczasie - sprobuj ponownie */
     }
+}
+
+
+void sched_dequeue(struct proces *p, uint32_t cpu) {
+    (void)cpu;
+    sched_try_dequeue(p);
 }
 
 struct proces *sched_pick_next(uint32_t cpu) {
@@ -1834,9 +1975,7 @@ static uint32_t oom_badness(struct proces *p, uint32_t total) {
     if (p->sched_class == SCHED_REALTIME || p->sched_class == SCHED_CRITICAL) return 0;
     if (!p->page_directory || p->page_directory == (uint32_t *)kernel_page_dir_phys) return 0;
     if (e->oom_adj <= OOM_ADJ_IMMUNE || e->oom_skip) return 0;
-    for (uint32_t c = 0; c < SMP_MAX_CPUS; c++) {
-        if (idle_task[c] == p) return 0;
-    }
+    if (is_idle_task(p)) return 0;
 
     if (total > (1U << 20)) total = 1U << 20;
     uint32_t rss = e->rss_pages > (1U << 20) ? (1U << 20) : e->rss_pages;
@@ -1857,13 +1996,15 @@ static uint32_t oom_points_to_permille(uint32_t pts) {
 static int oom_kill_one(uint32_t want_pages, const char *reason, int *self_killed) {
     (void)want_pages;
     if (self_killed) *self_killed = 0;
-    if (!tlock_trylock(&oom_lock)) return -1;
+    /* przerwania wylaczone, poki trzymamy oom_lock (inaczej oom_get_stats moze sie zakleszczyc) */
+    uint32_t flags = irq_save();
+    if (!tlock_trylock(&oom_lock)) { irq_restore(flags); return -1; }
 
     uint64_t now = global_ticks;
     if (oom_victim_pid) {
         struct proces *pv = proces_find(oom_victim_pid);
         if (pv && now < oom_victim_deadline) {
-            tlock_unlock(&oom_lock);
+            tlock_irqrestore(&oom_lock, flags);
             return -1;
         }
         if (pv) ext_of(pv)->oom_skip = 1;
@@ -1889,13 +2030,13 @@ static int oom_kill_one(uint32_t want_pages, const char *reason, int *self_kille
     tlock_irqrestore(&table_lock, f);
 
     if (!best_pid) {
-        tlock_unlock(&oom_lock);
+        tlock_irqrestore(&oom_lock, flags);
         return 0;
     }
 
     struct proces *v = proces_find(best_pid);
     if (!v) {
-        tlock_unlock(&oom_lock);
+        tlock_irqrestore(&oom_lock, flags);
         return 1;
     }
 
@@ -1909,7 +2050,7 @@ static int oom_kill_one(uint32_t want_pages, const char *reason, int *self_kille
             else if (smp_send_resched_ipi) smp_send_resched_ipi(c);
         }
     } else {
-        proces_zakoncz(best_pid);
+        proces_kill(best_pid, me);
     }
 
     oom_victim_pid = best_pid;
@@ -1921,7 +2062,7 @@ static int oom_kill_one(uint32_t want_pages, const char *reason, int *self_kille
     oom_stat.last_tick = now;
     uint32_t score = oom_stat.last_score;
     oom_log_fn lg = oom_logger;
-    tlock_unlock(&oom_lock);
+    tlock_irqrestore(&oom_lock, flags);
 
     if (lg) lg(name, best_pid, score, best_rss, reason);
     return 1;
@@ -1938,15 +2079,19 @@ static uint32_t oom_run_shrinkers(uint32_t want) {
     return freed;
 }
 
+/* Wolane z proces_tick (CPU 0, przerwania wylaczone). */
 static void oom_tick(uint64_t now) {
-    if (oom_victim_pid) {
-        struct proces *pv = proces_find(oom_victim_pid);
-        if (!pv) {
-            oom_victim_pid = 0;
-        } else if (__atomic_load_n(&ext_of(pv)->oom_doomed, __ATOMIC_ACQUIRE) && !oom_task_running(pv)) {
-            ext_of(pv)->oom_doomed = 0;
-            proces_zakoncz(oom_victim_pid);
+    if (tlock_trylock(&oom_lock)) {
+        if (oom_victim_pid) {
+            struct proces *pv = proces_find(oom_victim_pid);
+            if (!pv) {
+                oom_victim_pid = 0;
+            } else if (__atomic_load_n(&ext_of(pv)->oom_doomed, __ATOMIC_ACQUIRE) && !oom_task_running(pv)) {
+                ext_of(pv)->oom_doomed = 0;
+                proces_kill(oom_victim_pid, cpu_id());
+            }
         }
+        tlock_unlock(&oom_lock);
     }
 
     if (!paging_free_frame_count) return;
@@ -1984,6 +2129,7 @@ static void oom_tick(uint64_t now) {
     }
 }
 
+/* Wolane z proces_tick: NIE przelacza kontekstu (robi to jedno schedule_cpu na koncu ticku). */
 static void oom_reap_current(uint32_t cpu) {
     struct proces *c = current_cpu[cpu];
     if (!c || c == idle_task[cpu]) return;
@@ -1991,7 +2137,7 @@ static void oom_reap_current(uint32_t cpu) {
     if (!__atomic_load_n(&e->oom_doomed, __ATOMIC_ACQUIRE)) return;
     uint32_t pid = c->pid;
     e->oom_doomed = 0;
-    if (pid) proces_zakoncz(pid);
+    if (pid) proces_kill(pid, cpu);
 }
 
 void *oom_alloc_frame(void) {
@@ -1999,13 +2145,10 @@ void *oom_alloc_frame(void) {
     if (f) return f;
     __atomic_fetch_add(&oom_stat.alloc_failures, 1U, __ATOMIC_RELAXED);
 
-    uint32_t cpu = cpu_id();
-    struct proces *me = current_cpu[cpu];
+    struct proces *me = proces_aktualny();
     if (me && __atomic_load_n(&ext_of(me)->oom_doomed, __ATOMIC_ACQUIRE)) return 0;
 
     for (uint32_t attempt = 0; attempt < OOM_ALLOC_RETRIES; attempt++) {
-        sched_finish_switch(cpu);
-
         if (oom_run_shrinkers(1U)) {
             f = paging_alloc_frame();
             if (f) {
@@ -2050,7 +2193,7 @@ void oom_account(struct proces *p, int32_t delta_pages) {
 }
 
 void oom_account_current(int32_t delta_pages) {
-    oom_account(current_cpu[cpu_id()], delta_pages);
+    oom_account(proces_aktualny(), delta_pages);
 }
 
 int oom_register_shrinker(oom_shrinker_fn fn, void *ctx) {

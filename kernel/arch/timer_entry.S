@@ -50,3 +50,46 @@ timer_entry:
     outb %al, $0x20                  /* EOI */
 
     jmp kontekst_przywroc
+
+.extern schedule_cpu_wrapper
+.global kontekst_przelacz_recznie
+
+/* Wywolywane z C (yield, sleep, block, exit).
+ * Buduje na stosie ramke identyczna jak przerwanie + 11 pushy,
+ * zapisuje ESP do current_process->regs.esp, wywoluje scheduler
+ * i skacze do kontekst_przywroc. */
+kontekst_przelacz_recznie:
+    /* Najpierw zamieniamy stos tak, jakby przyszlo przerwanie:
+     * na stosie mamy teraz [ret_addr], a chcemy miec [eip, cs, eflags] dla iret */
+    popl %eax                        /* adres powrotu do funkcji C */
+    pushfl                           /* eflags */
+    pushl $0x08                      /* cs (GDT_RING0_CODE) */
+    pushl %eax                       /* eip */
+
+    /* Teraz te same 11 pushy co w timer_entry */
+    pushl %eax
+    pushl %ebx
+    pushl %ecx
+    pushl %edx
+    pushl %esi
+    pushl %edi
+    pushl %ebp
+    pushl %ds
+    pushl %es
+    pushl %fs
+    pushl %gs
+
+    movw $0x10, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %fs
+    movw %ax, %gs
+
+    /* Zapisz ESP bieżącego procesu do current_process->regs.esp */
+    movl current_process, %edx
+    testl %edx, %edx
+    jz 1f
+    movl %esp, (%edx)
+1:
+    call schedule_cpu_wrapper
+    jmp kontekst_przywroc
