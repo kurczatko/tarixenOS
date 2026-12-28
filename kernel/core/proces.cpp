@@ -265,6 +265,8 @@ static int sched_bind_this_cpu(void) {
     }
     return 0;
 }
+
+uint32_t cpu_id(void) {
     if (smp_cpu_count <= 1U) return 0;
     uint32_t v = __atomic_load_n(&apic_cpu[apic_id_raw()], __ATOMIC_ACQUIRE);
     return v ? v - 1U : 0U;
