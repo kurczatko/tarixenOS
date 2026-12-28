@@ -99,12 +99,12 @@ static uint8_t hal_wrap_stub_czy_gotowy(void)
 
 static uint32_t hal_wrap_stub_get_szerokosc(void)
 {
-    return 1920;
+    return 1024;
 }
 
 static uint32_t hal_wrap_stub_get_wysokosc(void)
 {
-    return 1080;
+    return 768;
 }
 
 /* ------------------------------------------------------------------

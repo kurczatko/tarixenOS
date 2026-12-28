@@ -10,8 +10,8 @@ extern "C" {
 struct okno;
 
 #define PASEK_ICON_START_X 80
-#define EKRAN_MAKS_SZEROKOSC 1920
-#define EKRAN_MAKS_WYSOKOSC  1080
+#define EKRAN_MAKS_SZEROKOSC 1024
+#define EKRAN_MAKS_WYSOKOSC  768
 
 extern int ekran_szerokosc;
 extern int ekran_wysokosc;

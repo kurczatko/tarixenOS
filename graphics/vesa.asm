@@ -15,8 +15,8 @@ PRESET_COUNT        equ 9
     mov word [best_fb24_mode], 0
     mov dword [best_fb32_area], 0
     mov dword [best_fb24_area], 0
-    mov word [target_w], 1920
-    mov word [target_h], 1080
+    mov word [target_w], 1024
+    mov word [target_h], 768
 
     ; --- wybrana rozdzielczosc zapisana w CMOS przez aplikacje USTAWIENIA ---
     ; 0x7D = magic 0xA5, 0x7E = numer presetu, 0x7F = ~numer presetu
@@ -136,16 +136,16 @@ video_mode_loop:
     jne video_mode_next
 .depth_ok:
 
-    ; kernel obsluguje tylko rozdzielczosci od 640x480 do 1920x1080
+    ; kernel obsluguje tylko rozdzielczosci od 640x480 do 1024x768
     mov ax, [VBE_INFO_BUFFER + 0x12]
     mov dx, [VBE_INFO_BUFFER + 0x14]
     cmp ax, 640
     jb video_mode_next
-    cmp ax, 1920
+    cmp ax, 1024
     ja video_mode_next
     cmp dx, 480
     jb video_mode_next
-    cmp dx, 1080
+    cmp dx, 768
     ja video_mode_next
 
     ; dokladne dopasowanie do target_w x target_h?
