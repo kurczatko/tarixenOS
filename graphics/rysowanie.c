@@ -23,9 +23,9 @@
 int ekran_szerokosc = EKRAN_MAKS_SZEROKOSC;
 int ekran_wysokosc = EKRAN_MAKS_WYSOKOSC;
 
-/* 0 = tryb nowoczesny (domyslny), 1 = tryb klasyczny (lata 90).
+/* 0 = tryb nowoczesny, 1 = tryb klasyczny (lata 90, domyslny).
  * Zapisywany w TRYB.CFG, zmieniany przez tryb_klasyczny_ustaw(). */
-int tryb_klasyczny = 0;
+int tryb_klasyczny = 1;
 
 /* --- uklad gornego paska i docka (musi byc zgodny z menu_start.c i okno.c) --- */
 #ifndef PASEK_GORNY_WYSOKOSC
@@ -1688,7 +1688,7 @@ int tapeta_wczytaj(void)
 
     fs_reset_directory();
     int tn = read_file(PLIK_TRYB_CFG, tb, 3);
-    tryb_klasyczny = (tn > 0 && tb[0] == '1') ? 1 : 0;
+    if (tn > 0) tryb_klasyczny = (tb[0] == '1') ? 1 : 0;
 
     fs_reset_directory();
     int n = read_file(PLIK_TAPETA_CFG, buf, sizeof(buf) - 1);
