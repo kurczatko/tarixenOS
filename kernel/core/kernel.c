@@ -89,6 +89,7 @@
 #include <drivers/kontrolery/thunderbolt4.h>
 #include <include/printf/kprint.h>
 #include <kernel/memory/paging.h>
+#include <kernel/security/mem_guard.h>
 
 bool amd_r7_265_driver_init(void);
 bool amd_r7_265_driver_detected(void);
@@ -213,6 +214,7 @@ void __attribute__((section(".text.entry"))) kernel_main(void)
         *bss = 0;
     }
 
+    mem_guard_init();
     gdt_install();
     idt_install();
 
@@ -239,6 +241,7 @@ void __attribute__((section(".text.entry"))) kernel_main(void)
     __asm__ volatile ("movb $'D', %%al; movw $0x3F8, %%dx; outb %%al, %%dx" ::: "eax", "edx");
 
     init_fs();
+    mem_guard_check();
 
     driver_manager_register("pcspeaker", pcspk_init, 0, 0, 4);
     driver_manager_register("floppy", floppy_init, 0, 0, 4);
@@ -325,9 +328,11 @@ void __attribute__((section(".text.entry"))) kernel_main(void)
     kprint("r\n");
     __asm__ volatile ("sti" ::: "memory");
     proces_init();
+    mem_guard_check();
     kprint("t\n");
 
     driver_manager_init_all();
+    mem_guard_check();
     gsm_init();
     telefon_init();
 
@@ -343,6 +348,7 @@ void __attribute__((section(".text.entry"))) kernel_main(void)
     konta_start_systemu();
 
     dzwiek_startowy();
+    mem_guard_check();
     
     kprint("system doszedl do glownej petli\n");
 

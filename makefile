@@ -133,7 +133,8 @@ $(KERNEL_ELF64): $(KERNEL_OBJECTS64) linker64.ld | $(BUILD_DIR)
 $(KERNEL_BIN32): $(KERNEL_ELF32)
 	$(OBJCOPY) -O binary $< $@
 
-$(OS_IMAGE): $(BOOT_BIN32) $(KERNEL_BIN32) $(TAPETA_BMP) $(TAPETA_JASNA_BMP) $(USER_APPS) | $(BUILD_DIR)
+$(OS_IMAGE): $(BOOT_BIN32) $(KERNEL_BIN32) $(TAPETA_BMP) $(TAPETA_JASNA_BMP) $(USER_APPS) scripts/check_kernel_memory.py | $(BUILD_DIR)
+	python3 scripts/check_kernel_memory.py $(KERNEL_ELF32) $(KERNEL_BIN32) $(KERNEL_MAX_SECTORS)
 	dd if=/dev/zero of=$@ bs=$(FLOPPY_SIZE) count=1 status=none
 	dd if=/dev/zero of=$(BUILD_DIR)/fat32.img bs=512 count=$(FAT32_SECTORS) status=none
 	@if command -v mkfs.fat >/dev/null 2>&1; then \

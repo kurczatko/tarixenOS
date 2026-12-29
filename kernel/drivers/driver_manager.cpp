@@ -16,6 +16,20 @@ static void driver_idle_poll(void)
     }
 }
 
+static void driver_poll_loop(void)
+{
+    struct proces *cur = proces_aktualny();
+    while (1) {
+        if (cur) {
+            struct driver_desc *d = driver_manager_find_by_pid(cur->pid);
+            if (d && d->poll && !d->shutdown_requested) {
+                d->poll();
+            }
+        }
+        proces_yield();
+    }
+}
+
 static struct driver_desc g_drivers[MAX_DRIVERS];
 static uint32_t g_driver_count = 0;
 static uint32_t g_global_ticks = 0;
@@ -58,7 +72,7 @@ int driver_manager_init_all(void) {
         d->hardware_detected = 1;
 
         struct proces *p = proces_stworz_sterownik(
-            (uint32_t)(d->poll ? d->poll : driver_idle_poll),
+            (uint32_t)(d->poll ? driver_poll_loop : driver_idle_poll),
             d->name,
             (uint32_t)d,
             d->poll_interval
