@@ -685,8 +685,8 @@ static void dock_uruchom(int indeks);
 
 #define TB_H         TASKBAR95_H
 #define TB_START_X   2
-#define TB_START_W   60
-#define TB_ZAD_X0    72
+#define TB_START_W   70
+#define TB_ZAD_X0    82
 #define TB_TRAY_W    56
 #define TB_MAX_ZAD   16
 
@@ -784,6 +784,47 @@ void menu_start_odswiez_tray(void)
     odswiez_fragment_widoku(EKRAN_SZEROKOSC - TB_TRAY_W - 4, DOCK_Y, TB_TRAY_W + 4, TB_H);
 }
 
+/* 16x16 wielokolorowa bitmapa ananasa dla przycisku Start w trybie klasycznym */
+static void tb_rysuj_ananas(int x, int y)
+{
+    static const char *const bmp[16] = {
+        ".......gL.......",
+        "....g..GL..g....",
+        "....GLgGLgLG....",
+        "..g.GLGLLGLG.g..",
+        "..GLgGGGGGGgLG..",
+        "...gGLLGGLLGg...",
+        "....oooooooo....",
+        "...ohymdymdmo...",
+        "..ohyydmmmdmmo..",
+        "..oyydhyymdmmo..",
+        "..oymdhyyydmmo..",
+        "..oyydmddmmddo..",
+        "..omydmmydmddo..",
+        "...ommdmmddmo...",
+        "....oddmdddo....",
+        ".....oooooo....."
+    };
+
+    for (int py = 0; py < 16; py++) {
+        for (int px = 0; px < 16; px++) {
+            uint32_t c;
+            switch (bmp[py][px]) {
+            case 'g': c = 0x0014532D; break; /* ciemny zielony kontur/cien lisci */
+            case 'G': c = 0x0016A34A; break; /* bazowa zielen korony */
+            case 'L': c = 0x004ADE80; break; /* jasny zielony blysk lisci */
+            case 'o': c = 0x00451A03; break; /* ciemny brazowy kontur owocu */
+            case 'd': c = 0x0092400E; break; /* ciemny bursztyn (kratka/cien) */
+            case 'm': c = 0x00D97706; break; /* zloty pomarancz */
+            case 'y': c = 0x00F59E0B; break; /* jasny zolty */
+            case 'h': c = 0x00FDE047; break; /* najjasniejszy blysk */
+            default:  continue;
+            }
+            rysuj_piksel(x + px, y + py, c);
+        }
+    }
+}
+
 static void tb_rysuj(void)
 {
     int y0 = DOCK_Y;
@@ -793,17 +834,16 @@ static void tb_rysuj(void)
     rysuj_prostokat(0, y0, EKRAN_SZEROKOSC, 1, K95_JASNY);
     rysuj_prostokat(0, y0 + 1, EKRAN_SZEROKOSC, 1, K95_BIALY);
 
-    /* przycisk Start: tylko napis, bez ikony */
+    /* przycisk Start: 2D bitmapa ananasa + napis */
     {
         int bx = TB_START_X;
         int by = y0 + 4;
         int wc = sm_otwarte ? 1 : 0;
         rysuj_prostokat(bx, by, TB_START_W, 22, K95_TLO);
         rysuj_ramke_95(bx, by, TB_START_W, 22, wc ? 2 : 0);
-        rysuj_tekst_chicago(bx + (TB_START_W - 5 * 8) / 2 + wc,
-                            by + 7 + wc, "Start", K95_CZARNY);
-        rysuj_tekst_chicago(bx + (TB_START_W - 5 * 8) / 2 + 1 + wc,
-                            by + 7 + wc, "Start", K95_CZARNY);
+        tb_rysuj_ananas(bx + 4 + wc, by + 3 + wc);
+        rysuj_tekst_chicago(bx + 23 + wc, by + 7 + wc, "Start", K95_CZARNY);
+        rysuj_tekst_chicago(bx + 24 + wc, by + 7 + wc, "Start", K95_CZARNY);
     }
 
     /* grawerowany separator */
