@@ -363,6 +363,12 @@ static int utworz_katalogi(const char *kat, uint32_t *klaster)
         create_dir(kat);
         if (cd(kat) == 0) {
             create_dir("PULPIT");
+            if (cd("PULPIT") == 0) {
+                if (create_file("README.TXT", 0) == 0) {
+                    write_file("README.TXT", "witamy w systemie tarixenOS!", 28);
+                }
+                cd("..");
+            }
             create_dir("DOKUMENT");
             if (klaster) *klaster = fs_get_current_dir();
             ok = 1;
