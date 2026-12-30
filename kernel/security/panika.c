@@ -7,6 +7,7 @@
 
 #include <kernel/security/panika.h>
 #include <include/printf/kprint.h>
+#include <drivers/sound/pcspeaker.h>
 
 /* ====================================================================
  * Trampolina: tryb chroniony -> rzeczywisty -> int 10h (tryb 3) -> powrot.
@@ -150,7 +151,7 @@ static int przelacz_na_tekst_vga(void)
  * ==================================================================== */
 #define VGA_KOLUMNY 80
 #define VGA_WIERSZE 25
-#define VGA_KOLOR   0x4F    /* bialy na czerwonym */
+#define VGA_KOLOR   0x2A
 
 static int vga_x;
 static int vga_y;
@@ -191,95 +192,21 @@ static void szeregowy_pisz(const char *s)
 }
 
 /* ====================================================================
- * Raport: jedna tresc, dwa wyjscia
+ * Ekran paniki: wiersz po wierszu, dwa wyjscia
  * ==================================================================== */
 typedef void (*wyjscie_t)(const char *);
 
-static void wypisz_hex(wyjscie_t out, uint32_t wartosc, int cyfry)
+static void wypisz_komunikat(wyjscie_t out, const char *powod)
 {
-    static const char hex[] = "0123456789ABCDEF";
-    char buf[11];
-    buf[0] = '0';
-    buf[1] = 'x';
-    for (int i = 0; i < cyfry; i++)
-        buf[2 + i] = hex[(wartosc >> ((cyfry - 1 - i) * 4)) & 0xF];
-    buf[2 + cyfry] = '\0';
-    out(buf);
-}
-
-static void wypisz_dec(wyjscie_t out, uint32_t wartosc)
-{
-    char buf[11];
-    int i = 10;
-    buf[i] = '\0';
-    do {
-        buf[--i] = (char)('0' + wartosc % 10);
-        wartosc /= 10;
-    } while (wartosc);
-    out(&buf[i]);
-}
-
-static void wypisz_rejestr(wyjscie_t out, const char *nazwa, uint32_t wartosc, int cyfry)
-{
-    out(" ");
-    out(nazwa);
-    out("=");
-    wypisz_hex(out, wartosc, cyfry);
-}
-
-static void wypisz_rejestry(wyjscie_t out, const panika_rejestry_t *r)
-{
-    if (r->ma_wyjatek) {
-        out(" wyjatek: ");
-        wypisz_dec(out, (uint32_t)r->numer_wyjatku);
-        out("  kod bledu: ");
-        wypisz_hex(out, r->kod_bledu, 8);
-        out("\n");
-    }
-
-    wypisz_rejestr(out, "EAX", r->eax, 8);
-    wypisz_rejestr(out, "EBX", r->ebx, 8);
-    wypisz_rejestr(out, "ECX", r->ecx, 8);
-    wypisz_rejestr(out, "EDX", r->edx, 8);
+    out(":(\n");
     out("\n");
-
-    wypisz_rejestr(out, "ESI", r->esi, 8);
-    wypisz_rejestr(out, "EDI", r->edi, 8);
-    wypisz_rejestr(out, "EBP", r->ebp, 8);
-    wypisz_rejestr(out, "ESP", r->esp, 8);
     out("\n");
-
-    wypisz_rejestr(out, "EIP", r->eip, 8);
-    wypisz_rejestr(out, "EFLAGS", r->eflags, 8);
     out("\n");
-
-    wypisz_rejestr(out, "CS", r->cs, 4);
-    wypisz_rejestr(out, "DS", r->ds, 4);
-    wypisz_rejestr(out, "ES", r->es, 4);
-    wypisz_rejestr(out, "FS", r->fs, 4);
-    wypisz_rejestr(out, "GS", r->gs, 4);
-    wypisz_rejestr(out, "SS", r->ss, 4);
-    out("\n");
-
-    wypisz_rejestr(out, "CR0", r->cr0, 8);
-    wypisz_rejestr(out, "CR2", r->cr2, 8);
-    wypisz_rejestr(out, "CR3", r->cr3, 8);
-    out("\n");
-}
-
-static void wypisz_raport(wyjscie_t out, const char *powod, const panika_rejestry_t *r)
-{
-    out(" !!!!!!!!!!!!!!!!!!!\n");
-    out(" system sie popsul\n");
-    out(" ");
-    out(powod ? powod : "this is the end");
-    out("\n ==================\n");
-    if (r) {
-        wypisz_rejestry(out, r);
-        out(" ==================\n");
-    }
-    out(" jesli system sie popsul bo uzyles do tego komendy to ok\n");
-    out(" jesli samo to wyslij to (skarge) na kurczatkojestslodkie@gmail.com\n");
+    out("PRZYCZYNA: ");
+    out(powod ? powod : "nieznana\n");
+    out("\nSYSTEM SIE POPSUL\n");
+    out("nie stresuj sie, wejdz w stan glebokiej nirwany, zen i medytacji\n");
+    out("komputer spi, zrob sobie herbate i go zrestartuj.\n");
 }
 
 static void zatrzymaj(void)
@@ -297,13 +224,18 @@ void panika_z_rejestrami(const char *powod, const panika_rejestry_t *rejestry)
     if (juz_panikujemy) zatrzymaj();   /* panika w panice */
     juz_panikujemy = 1;
 
+    (void)rejestry;
+
     /* najpierw port szeregowy, bo przelaczanie ekranu moze sie nie udac */
-    wypisz_raport(szeregowy_pisz, powod, rejestry);
+    wypisz_komunikat(szeregowy_pisz, powod);
 
     if (przelacz_na_tekst_vga()) {
         vga_wyczysc();
-        wypisz_raport(vga_pisz, powod, rejestry);
+        wypisz_komunikat(vga_pisz, powod);
     }
+
+    /* pisk na glosniku PC zanim system zasyje */
+    pcspk_beep(1000, 800);
 
     zatrzymaj();
 }
