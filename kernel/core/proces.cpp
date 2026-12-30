@@ -15,6 +15,8 @@
 #define SCHED_TRACE 0
 #define SCHED_STACK_WORDS 4096U
 #define SCHED_STACK_MAGIC 0x57ACCA4EU
+#define OKNO_REFRESH_NS 16000000ULL
+#define OKNO_REFRESH_TICKS ((OKNO_REFRESH_NS + (uint64_t)TICK_NS - 1ULL) / (uint64_t)TICK_NS)
 
 #define OOM_ADJ_MIN    (-1000)
 #define OOM_ADJ_MAX    (1000)
@@ -1228,6 +1230,8 @@ static void sched_blad_stosu(const char *powod, struct proces *p, const uint32_t
 }
 
 static void sched_sprawdz_stos(struct proces *p) {
+    /* bootstrap (idle po proces_bootstrap_bind) dziala na stosie jadra, ale
+     * magic w jego slocie pozostaje nietkniety, wiec test jest dla niego bezpieczny */
     if (user_kernel_stacks[p - process_table][0] != SCHED_STACK_MAGIC)
         sched_blad_stosu("PRZEPELNIONY STOS", p, 0);
 }
@@ -1240,6 +1244,7 @@ static void sched_sprawdz_ramke(struct proces *p) {
     if (f[11] < 0x100000U || (cs != GDT_RING0_CODE && cs != GDT_SEL_RING3_CODE))
         sched_blad_stosu("USZKODZONA RAMKA", p, f);
 }
+
 static void schedule_cpu(uint32_t cpu, int yield) {
     struct runqueue *rq = &cpu_rq[cpu];
     struct proces *cur = current_cpu[cpu];
@@ -1974,7 +1979,8 @@ struct proces *proces_stworz_sterownik(uint32_t entry_point, const char *name, u
     p->time_slice = 4U;
     p->original_prio = p->priority;
     p->is_driver = 1;
-    p->driver_poll_interval = poll_interval;
+    /* 0 oznaczaloby petle z priorytetem 10, ktora glodzi okna (priorytet 120) */
+    p->driver_poll_interval = poll_interval ? poll_interval : 1U;
 
     /* stos przypisany do slotu (zwalnia sie razem z nim) i ta sama ramka co reszta zadan jadra */
     p->kernel_stack = (uint32_t)&user_kernel_stacks[p - process_table][SCHED_STACK_WORDS];
@@ -1997,14 +2003,15 @@ void okno_ustaw_obsluge(okno_obsluga_fn fn) {
     __atomic_store_n(&okno_obsluga, fn, __ATOMIC_RELEASE);
 }
 
-/* Spi do proces_wakeup(). */
+/* Spi do proces_wakeup(), najdluzej OKNO_REFRESH_TICKS. */
 static void okno_czekaj(void) {
     uint32_t f = irq_save();
     struct proces *cur = current_cpu[cpu_id()];
     tlock_lock(&waitq_lock);
-    if (!ext_of(cur)->okno_event && state_cas(cur, PROCES_RUNNING, PROCES_BLOCKED)) {
-        cur->nr_blocked++;
-        waitq_enqueue_locked(cur);
+    if (!ext_of(cur)->okno_event && state_cas(cur, PROCES_RUNNING, PROCES_SLEEPING)) {
+        cur->sleep_until = global_ticks + OKNO_REFRESH_TICKS;
+        cur->sleep_ticks++;
+        sleep_insert_locked(cur);
     }
     ext_of(cur)->okno_event = 0;
     tlock_unlock(&waitq_lock);
