@@ -25,7 +25,7 @@ int ekran_wysokosc = EKRAN_MAKS_WYSOKOSC;
 
 /* 0 = tryb nowoczesny, 1 = tryb klasyczny (lata 90, domyslny).
  * Zapisywany w TRYB.CFG, zmieniany przez tryb_klasyczny_ustaw(). */
-int tryb_klasyczny = 1;
+int tryb_klasyczny = 0;
 
 /* --- uklad gornego paska i docka (musi byc zgodny z menu_start.c i okno.c) --- */
 #ifndef PASEK_GORNY_WYSOKOSC
@@ -151,8 +151,8 @@ static void narysuj_kursor_bitmapa(int x, int y);
 
 uint32_t *obraz = (uint32_t *)0x00400000;
 #define TAPETA_BITMAPA_ADRES 0x07200000u
-/* rozmiar maksymalny: uklad pamieci nie zalezy od biezacej rozdzielczosci */
-#define TAPETA_BITMAPA_BAJTY (EKRAN_MAKS_SZEROKOSC * EKRAN_MAKS_WYSOKOSC * 4u)
+/* rozmiar maksymalny bufora tapety: pelny HD (1920x1080 x 4 bajty = ok. 8.3 MB) */
+#define TAPETA_BITMAPA_BAJTY (1920u * 1080u * 4u)
 #define PLIK_TAPETA_CIEMNA "TAPETA.BMP"
 #define PLIK_TAPETA_JASNA  "TAPETAJ.BMP"
 #define PLIK_TAPETA_CFG    "TAPETA.CFG"
