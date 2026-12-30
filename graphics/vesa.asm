@@ -136,17 +136,13 @@ video_mode_loop:
     jne video_mode_next
 .depth_ok:
 
-    ; kernel obsluguje tylko rozdzielczosci od 640x480 do 1024x768
+    ; minimalna rozdzielczosc: 640x480 (gora nieograniczona)
     mov ax, [VBE_INFO_BUFFER + 0x12]
     mov dx, [VBE_INFO_BUFFER + 0x14]
     cmp ax, 640
     jb video_mode_next
-    cmp ax, 1024
-    ja video_mode_next
     cmp dx, 480
     jb video_mode_next
-    cmp dx, 768
-    ja video_mode_next
 
     ; dokladne dopasowanie do target_w x target_h?
     cmp ax, [target_w]

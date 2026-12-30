@@ -1846,7 +1846,7 @@ void rysowanie_init(void)
         /* rzeczywista rozdzielczosc trybu ustawionego przez vesa.asm */
         uint32_t szer = (uint32_t)vbe_read8(mode_info, 0x12) | ((uint32_t)vbe_read8(mode_info, 0x13) << 8);
         uint32_t wys = (uint32_t)vbe_read8(mode_info, 0x14) | ((uint32_t)vbe_read8(mode_info, 0x15) << 8);
-        if (szer >= 640 && szer <= EKRAN_MAKS_SZEROKOSC && wys >= 480 && wys <= EKRAN_MAKS_WYSOKOSC) {
+        if (szer >= 640 && wys >= 480) {
             ekran_szerokosc = (int)szer;
             ekran_wysokosc = (int)wys;
         }
