@@ -206,6 +206,7 @@ void proces_uruchom_pierwszy(struct proces *p) {
     uint32_t eip = p->regs.eip;
     uint32_t esp = p->regs.esp;
     userspace_uruchom(eip, esp);
+    kprint("[system] uruchomiono pierwszy proces\n");
 }
 
 void __attribute__((section(".text.entry"))) kernel_main(void)
@@ -216,7 +217,9 @@ void __attribute__((section(".text.entry"))) kernel_main(void)
 
     mem_guard_init();
     gdt_install();
+    kprint("[system] zainstalowano GDT\n");
     idt_install();
+    kprint("[system] zainstalowano IDT\n");
 
     __asm__ volatile ("fninit" ::: "memory");
     uint32_t cr0_val;
@@ -236,6 +239,7 @@ void __attribute__((section(".text.entry"))) kernel_main(void)
     }
 
     init_fs();
+    kprint("[system] zainicjowano system plikow\n");
     mem_guard_check();
 
     driver_manager_register("pcspeaker", pcspk_init, 0, 0, 4);
@@ -317,12 +321,18 @@ void __attribute__((section(".text.entry"))) kernel_main(void)
     pik_init();
     timer_init(100);
     pik_enable_irq(0);
+    kprint("[system] zainicjowano timer (100 Hz)\n");
     __asm__ volatile ("sti" ::: "memory");
+    kprint("[system] wlaczono przerwania\n");
     proces_init();
+    kprint("[system] zainicjowano procesy\n");
     mem_guard_check();
-
+    kprint("[system] sprawdzono pamiec\n");
+    kprint("[system] uruchamianie sterownikow...\n");
     driver_manager_init_all();
+    kprint("[system] zainicjowano wszystkie sterowniki\n");
     mem_guard_check();
+    kprint("[system] sprawdzono pamiec\n");
     gsm_init();
     telefon_init();
 
@@ -336,7 +346,8 @@ void __attribute__((section(".text.entry"))) kernel_main(void)
 
     dzwiek_startowy();
     mem_guard_check();
-    
+    kprint("[system] zainicjowano dzwiek\n");
+
     kprint("[system] doszedl do glownej petli\n");
 
     static uint32_t usb_reinit_counter = 0;
