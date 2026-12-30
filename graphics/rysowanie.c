@@ -25,7 +25,7 @@ int ekran_wysokosc = EKRAN_MAKS_WYSOKOSC;
 
 /* 0 = tryb nowoczesny, 1 = tryb klasyczny (lata 90, domyslny).
  * Zapisywany w TRYB.CFG, zmieniany przez tryb_klasyczny_ustaw(). */
-int tryb_klasyczny = 0;
+int tryb_klasyczny = 1;
 
 /* --- uklad gornego paska i docka (musi byc zgodny z menu_start.c i okno.c) --- */
 #ifndef PASEK_GORNY_WYSOKOSC

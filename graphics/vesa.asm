@@ -15,8 +15,8 @@ PRESET_COUNT        equ 9
     mov word [best_fb24_mode], 0
     mov dword [best_fb32_area], 0
     mov dword [best_fb24_area], 0
-    mov word [target_w], 1920
-    mov word [target_h], 1080
+    mov word [target_w], 1024
+    mov word [target_h], 768
 
     ; --- wybrana rozdzielczosc zapisana w CMOS przez aplikacje USTAWIENIA ---
     ; 0x7D = magic 0xA5, 0x7E = numer presetu, 0x7F = ~numer presetu
