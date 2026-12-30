@@ -70,6 +70,25 @@ void okno_odrysuj_dolny_pas(void);
 #define B95_H        14
 #define B95_Y        6
 
+/* --- kafelkowanie / split view --- */
+#define KAFEL_BRAK       0
+#define KAFEL_LEWY       1
+#define KAFEL_PRAWY      2
+#define KAFEL_CALY       3
+#define SPLIT_MIN_W      200   /* najmniejsza szerokosc polowki */
+#define SPLIT_UCHWYT     5     /* +- px wokol granicy, za ktore mozna zlapac */
+#define KRAWEDZ_LEWA     8
+#define KRAWEDZ_PRAWA    40    /* kursor w skali 3x zatrzymuje sie 36 px od brzegu */
+#define KRAWEDZ_GORA     2
+#define PROG_ODPIECIA    8     /* tyle px trzeba pociagnac, zeby odpiac okno */
+#define POPUP_BRAK       0
+#define POPUP_MENU       1     /* menu po najechaniu na zielony przycisk */
+#define POPUP_WYBOR      2     /* wybor okna na druga polowe */
+#define POPUP_MAKS_POZ   8
+#define POPUP_W          184
+#define POPUP_POZ_H      22
+#define POPUP_NAGL_H     20
+
 /* 1 = dwa przebiegi rozmycia tresci okna (jak dawniej), 0 = jeden przebieg.
  * Drugi przebieg wplywa na ok. 12% koloru tresci, wiec praktycznie go nie widac,
  * a kosztuje tyle co pierwszy. */
@@ -96,6 +115,20 @@ static uint8_t zmienianie_rozmiaru;
 static int kierunek_zmiany;
 static char schowek[512];
 static int schowek_dlugosc;
+
+static struct okno *split_lewe;
+static struct okno *split_prawe;
+static int split_x;                 /* granica miedzy polowkami */
+static uint8_t przeciaganie_dzielnika;
+static int snap_cel;                /* podglad przy przeciaganiu do krawedzi */
+static int start_x, start_y;        /* pozycja okna przed przeciaganiem */
+
+static int popup_typ;
+static int popup_x, popup_y, popup_h;
+static struct okno *popup_okno;     /* okno, ktorego dotyczy menu */
+static int popup_strona;            /* strona wypelniana przez wybor okna */
+static struct okno *popup_pozycje[POPUP_MAKS_POZ];
+static int popup_n;
 
 static struct okno *okno_z_listy(int indeks)
 {
@@ -395,6 +428,57 @@ static void narysuj_okno_bez_odswiezania(struct okno *okno)
     }
 }
 
+/* ====================================================================
+ * Nakladki: ramka podgladu kafelka, menu kafelkowania, wybor okna
+ * ==================================================================== */
+static void kafel_prostokat(int strona, int *x, int *y, int *w, int *h)
+{
+    int granica = EKRAN_SZEROKOSC / 2;
+    *x = strona == KAFEL_PRAWY ? granica : 0;
+    *y = PASEK_GORNY_WYSOKOSC;
+    *w = strona == KAFEL_CALY ? EKRAN_SZEROKOSC :
+         (strona == KAFEL_PRAWY ? EKRAN_SZEROKOSC - granica : granica);
+    *h = OKNA_DOL_MAKS - PASEK_GORNY_WYSOKOSC;
+}
+
+static const char *popup_napis(int i)
+{
+    if (popup_typ == POPUP_WYBOR) return popup_pozycje[i]->tytul;
+    if (i == 0) return "Lewa polowa";
+    if (i == 1) return "Prawa polowa";
+    return (popup_okno && popup_okno->zmaksymalizowane) ? "Przywroc" : "Maksymalizuj";
+}
+
+static void rysuj_nakladki(void)
+{
+    uint32_t tlo = tryb_klasyczny ? K95_TLO : 0x001E293B;
+    uint32_t tekst = tryb_klasyczny ? K95_CZARNY : 0x00FFFFFF;
+    int nagl = popup_typ == POPUP_WYBOR ? POPUP_NAGL_H : 0;
+
+    if (snap_cel) {
+        int x, y, w, h;
+        kafel_prostokat(snap_cel, &x, &y, &w, &h);
+        k_prost(x, y, w, 3, KOLOR_PASKA_AKTYWNE);
+        k_prost(x, y + h - 3, w, 3, KOLOR_PASKA_AKTYWNE);
+        k_prost(x, y, 3, h, KOLOR_PASKA_AKTYWNE);
+        k_prost(x + w - 3, y, 3, h, KOLOR_PASKA_AKTYWNE);
+    }
+    if (!popup_typ || !klip_przecina(popup_x, popup_y, POPUP_W, popup_h)) return;
+
+    k_prost(popup_x, popup_y, POPUP_W, popup_h, tlo);
+    if (tryb_klasyczny) k_ramka(popup_x, popup_y, POPUP_W, popup_h, 0);
+    if (nagl)
+        rysuj_tekst_chicago(popup_x + 10, popup_y + 8, "WYBIERZ OKNO:", tekst);
+    for (int i = 0; i < popup_n; i++) {
+        char buf[22];
+        const char *s = popup_napis(i);
+        int n = 0;
+        while (s && s[n] && n < 20) { buf[n] = s[n]; n++; }
+        buf[n] = 0;
+        rysuj_tekst_chicago(popup_x + 12, popup_y + nagl + 4 + i * POPUP_POZ_H + 7, buf, tekst);
+    }
+}
+
 static int okno_przenies_na_wierzch(struct okno *okno)
 {
     int indeks;
@@ -427,6 +511,7 @@ static void odrysuj_okna_surowe(int x, int y, int szerokosc, int wysokosc,
             okno->y + okno->wysokosc <= y) continue;
         narysuj_okno_bez_odswiezania(okno);
     }
+    rysuj_nakladki();
     klip_wylacz();
 }
 
@@ -514,9 +599,134 @@ void okno_odrysuj_wszystkie(void)
         if (okno && okno->otwarte && !okno->zminimalizowane)
             narysuj_okno_bez_odswiezania(okno);
     }
+    rysuj_nakladki();
     pasek_zadan_rysuj_ikony_minimalizowanych();
     narysuj_pasek_zadan();      /* gorny pasek + dock (dock rozmywa scene pod soba) */
     odswiez_widok();
+}
+
+
+/* czysci cale tlo i rysuje wszystko od nowa (po zmianie geometrii okien) */
+static void odswiez_caly_ekran(void)
+{
+    odtworz_fragment_tla_bufor(0, 0, EKRAN_SZEROKOSC, EKRAN_WYSOKOSC);
+    okno_odrysuj_wszystkie();
+}
+
+static void popup_zamknij(void)
+{
+    if (!popup_typ) return;
+    popup_typ = POPUP_BRAK;
+    odswiez_obszar(popup_x, popup_y, POPUP_W, popup_h);
+}
+
+/* ustawia geometrie kafelka; okno przypiete liczy sie jako zmaksymalizowane,
+ * wiec zielony przycisk przywraca poprzedni rozmiar */
+static void kafel_ustaw(struct okno *okno, int strona)
+{
+    if (!okno->zmaksymalizowane) {
+        okno->x_poprzednie = okno->x;
+        okno->y_poprzednie = okno->y;
+        okno->szerokosc_poprzednia = okno->szerokosc;
+        okno->wysokosc_poprzednia = okno->wysokosc;
+    }
+    kafel_prostokat(strona, &okno->x, &okno->y, &okno->szerokosc, &okno->wysokosc);
+    okno->zmaksymalizowane = 1;
+}
+
+static int split_wazny(void)
+{
+    struct okno *l = split_lewe, *p = split_prawe;
+    return l && p && l != p &&
+           l->otwarte && !l->zminimalizowane && l->zmaksymalizowane &&
+           p->otwarte && !p->zminimalizowane && p->zmaksymalizowane &&
+           l->x == 0 && l->szerokosc == split_x && p->x == split_x;
+}
+
+/* przypina okno do polowy i proponuje inne okna na druga polowe */
+static void split_przypnij(struct okno *okno, int strona)
+{
+    int druga = strona == KAFEL_LEWY ? KAFEL_PRAWY : KAFEL_LEWY;
+    int x, y, w, h;
+
+    if (!okno || !okno->otwarte || okno->zminimalizowane || okno->pelnoekranowy) return;
+    popup_typ = POPUP_BRAK;
+    split_x = EKRAN_SZEROKOSC / 2;
+    split_lewe = 0;
+    split_prawe = 0;
+    kafel_ustaw(okno, strona);
+    okno_przenies_na_wierzch(okno);
+    if (strona == KAFEL_LEWY) split_lewe = okno;
+    else split_prawe = okno;
+
+    popup_n = 0;
+    for (int i = liczba_okien - 1; i >= 0 && popup_n < POPUP_MAKS_POZ; i--) {
+        struct okno *o = okno_z_listy(i);
+        if (o && o != okno && o->otwarte && !o->pelnoekranowy)
+            popup_pozycje[popup_n++] = o;
+    }
+    if (popup_n > 0) {
+        kafel_prostokat(druga, &x, &y, &w, &h);
+        popup_typ = POPUP_WYBOR;
+        popup_strona = druga;
+        popup_h = POPUP_NAGL_H + popup_n * POPUP_POZ_H + 8;
+        popup_x = x + (w - POPUP_W) / 2;
+        popup_y = y + (h - popup_h) / 2;
+    }
+    pulp_zglosz_zmiane();
+    odswiez_caly_ekran();
+}
+
+static void popup_otworz_menu(struct okno *okno)
+{
+    int bx = tryb_klasyczny ? b95_x(okno, 2) : okno->x + BTN_X(2);
+    popup_typ = POPUP_MENU;
+    popup_okno = okno;
+    popup_n = 3;
+    popup_h = popup_n * POPUP_POZ_H + 8;
+    popup_x = bx - 8;
+    popup_y = okno->y + 20;
+    if (popup_x + POPUP_W > EKRAN_SZEROKOSC) popup_x = EKRAN_SZEROKOSC - POPUP_W;
+    if (popup_x < 0) popup_x = 0;
+    if (popup_y + popup_h > OKNA_DOL_MAKS) popup_y = OKNA_DOL_MAKS - popup_h;
+    odswiez_obszar(popup_x, popup_y, POPUP_W, popup_h);
+}
+
+/* zwraca 1, gdy klikniecie zostalo obsluzone przez menu */
+static int popup_klik(int x, int y)
+{
+    int typ = popup_typ;
+    int gora = popup_y + (typ == POPUP_WYBOR ? POPUP_NAGL_H : 0) + 4;
+    int i;
+
+    if (x < popup_x || x >= popup_x + POPUP_W || y < popup_y || y >= popup_y + popup_h) {
+        popup_zamknij();
+        return 0;
+    }
+    if (y < gora) return 1;
+    i = (y - gora) / POPUP_POZ_H;
+    if (i >= popup_n) return 1;
+    popup_zamknij();
+
+    if (typ == POPUP_MENU) {
+        struct okno *o = popup_okno;
+        if (!o || !o->otwarte) return 1;
+        if (i == 0) split_przypnij(o, KAFEL_LEWY);
+        else if (i == 1) split_przypnij(o, KAFEL_PRAWY);
+        else if (o->zmaksymalizowane) okno_przywroc_rozmiar(o);
+        else okno_maksymalizuj(o);
+    } else {
+        struct okno *o = popup_pozycje[i];
+        if (!o || !o->otwarte) return 1;
+        o->zminimalizowane = 0;
+        kafel_ustaw(o, popup_strona);
+        okno_przenies_na_wierzch(o);
+        if (popup_strona == KAFEL_LEWY) split_lewe = o;
+        else split_prawe = o;
+        pulp_zglosz_zmiane();
+        odswiez_caly_ekran();
+    }
+    return 1;
 }
 
 void okno_ustaw_aktywne(struct okno *okno)
@@ -530,20 +740,10 @@ int okno_czy_aktywne(const struct okno *okno)
     return okno && okno == aktywne_okno && okno->otwarte && !okno->zminimalizowane;
 }
 
-void okno_stworz(struct okno *okno, int x, int y, int szerokosc, int wysokosc,
-                 const char *tytul, okno_rysuj_zawartosc rysuj_zawartosc)
+/* wspolne zerowanie pol nowego okna */
+static void okno_inicjuj(struct okno *okno, const char *tytul,
+                         okno_rysuj_zawartosc rysuj_zawartosc)
 {
-    /* okno nie moze zaczynac sie pod gornym paskiem ani zjechac pod dock */
-    if (y + wysokosc > OKNA_DOL_MAKS) y = OKNA_DOL_MAKS - wysokosc;
-    if (y < PASEK_GORNY_WYSOKOSC) y = PASEK_GORNY_WYSOKOSC;
-    okno->x = x;
-    okno->y = y;
-    okno->szerokosc = szerokosc;
-    okno->wysokosc = wysokosc;
-    okno->x_poprzednie = x;
-    okno->y_poprzednie = y;
-    okno->szerokosc_poprzednia = szerokosc;
-    okno->wysokosc_poprzednia = wysokosc;
     okno->tytul = tytul;
     okno->rysuj_zawartosc = rysuj_zawartosc;
     okno->obsluz_klik = 0;
@@ -562,16 +762,40 @@ void okno_stworz(struct okno *okno, int x, int y, int szerokosc, int wysokosc,
     okno->tekst_bufor = 0;
     okno->tekst_dlugosc = 0;
     okno->tekst_maks = 0;
+}
+
+void okno_stworz(struct okno *okno, int x, int y, int szerokosc, int wysokosc,
+                 const char *tytul, okno_rysuj_zawartosc rysuj_zawartosc)
+{
+    popup_zamknij();
+    /* okno nie moze zaczynac sie pod gornym paskiem ani zjechac pod dock */
+    if (szerokosc > EKRAN_SZEROKOSC) szerokosc = EKRAN_SZEROKOSC;
+    if (wysokosc > OKNA_DOL_MAKS - PASEK_GORNY_WYSOKOSC)
+        wysokosc = OKNA_DOL_MAKS - PASEK_GORNY_WYSOKOSC;
+    if (x + szerokosc > EKRAN_SZEROKOSC) x = EKRAN_SZEROKOSC - szerokosc;
+    if (y + wysokosc > OKNA_DOL_MAKS) y = OKNA_DOL_MAKS - wysokosc;
+    if (x < 0) x = 0;
+    if (y < PASEK_GORNY_WYSOKOSC) y = PASEK_GORNY_WYSOKOSC;
+    okno->x = x;
+    okno->y = y;
+    okno->szerokosc = szerokosc;
+    okno->wysokosc = wysokosc;
+    okno->x_poprzednie = x;
+    okno->y_poprzednie = y;
+    okno->szerokosc_poprzednia = szerokosc;
+    okno->wysokosc_poprzednia = wysokosc;
+    okno_inicjuj(okno, tytul, rysuj_zawartosc);
     if (!okno_przenies_na_wierzch(okno)) {
         okno->otwarte = 0;
         return;
     }
     pulp_zglosz_zmiane();
-    okno_odrysuj_wszystkie();
+    odswiez_caly_ekran();   /* ta sama struktura mogla byc wczesniej gdzie indziej */
 }
 
 void okno_stworz_pelnoekranowy(struct okno *okno, const char *tytul, okno_rysuj_zawartosc rysuj_zawartosc)
 {
+    popup_zamknij();
     okno->x = 0;
     okno->y = PASEK_GORNY_WYSOKOSC;
     okno->szerokosc = EKRAN_SZEROKOSC;
@@ -580,24 +804,8 @@ void okno_stworz_pelnoekranowy(struct okno *okno, const char *tytul, okno_rysuj_
     okno->y_poprzednie = PASEK_GORNY_WYSOKOSC;
     okno->szerokosc_poprzednia = EKRAN_SZEROKOSC;
     okno->wysokosc_poprzednia = OKNA_DOL_MAKS - PASEK_GORNY_WYSOKOSC;
-    okno->tytul = tytul;
-    okno->rysuj_zawartosc = rysuj_zawartosc;
-    okno->obsluz_klik = 0;
-    okno->obsluz_ruch = 0;
-    okno->pole_tekstowe_enter = 0;
-    okno->pole_tekstowe_wyjdz = 0;
-    okno->pole_tekstowe_znak = 0;
-    okno->otwarte = 1;
-    okno->zminimalizowane = 0;
-    okno->zmaksymalizowane = 0;
+    okno_inicjuj(okno, tytul, rysuj_zawartosc);
     okno->pelnoekranowy = 1;
-    okno->w_polu_tekstowym = 0;
-    okno->kursor_pozycja = 0;
-    okno->zaznacz_poczatek = -1;
-    okno->zaznacz_koniec = -1;
-    okno->tekst_bufor = 0;
-    okno->tekst_dlugosc = 0;
-    okno->tekst_maks = 0;
     if (!okno_przenies_na_wierzch(okno)) {
         okno->otwarte = 0;
         return;
@@ -625,11 +833,17 @@ void okno_narysuj(struct okno *okno)
 void okno_zamknij(struct okno *okno)
 {
     if (!okno || !okno->otwarte) return;
+    popup_zamknij();
     if (przeciaganie && aktywne_okno == okno) {
         okno_zakoncz_przeciaganie();
     }
     if (zmienianie_rozmiaru && aktywne_okno == okno) {
         zmienianie_rozmiaru = 0;
+    }
+    if (okno == split_lewe || okno == split_prawe) {
+        przeciaganie_dzielnika = 0;
+        split_lewe = 0;
+        split_prawe = 0;
     }
     int zamkniety_x = okno->x;
     int zamkniety_y = okno->y;
@@ -660,20 +874,29 @@ void okno_zamknij(struct okno *okno)
     okno_odrysuj_wszystkie();
 }
 
-int okno_obsluz_klikniecie(int x, int y)
+static struct okno *okno_pod_punktem(int x, int y)
 {
-    struct okno *trafione = 0;
-    /* dock / pasek zadan jest ponad oknami: klik w niego nie trafia w okno pod nim */
-    if (menu_start_czy_w_docku(x, y)) return 0;
     for (int indeks = liczba_okien - 1; indeks >= 0; indeks--) {
         struct okno *kandydat = okno_z_listy(indeks);
         if (kandydat && kandydat->otwarte && !kandydat->zminimalizowane && x >= kandydat->x &&
             x < kandydat->x + kandydat->szerokosc && y >= kandydat->y &&
-            y < kandydat->y + kandydat->wysokosc) {
-            trafione = kandydat;
-            break;
-        }
+            y < kandydat->y + kandydat->wysokosc)
+            return kandydat;
     }
+    return 0;
+}
+
+int okno_obsluz_klikniecie(int x, int y)
+{
+    struct okno *trafione;
+    /* dock / pasek zadan jest ponad oknami: klik w niego nie trafia w okno pod nim */
+    if (menu_start_czy_w_docku(x, y)) {
+        popup_zamknij();
+        return 0;
+    }
+    if (popup_typ && popup_klik(x, y)) return 1;
+
+    trafione = okno_pod_punktem(x, y);
     if (!trafione) {
         if (aktywne_okno && aktywne_okno->otwarte && aktywne_okno->w_polu_tekstowym) {
             okno_wyjdz_z_pola_tekstowego(aktywne_okno);
@@ -681,12 +904,28 @@ int okno_obsluz_klikniecie(int x, int y)
         return 0;
     }
 
+    /* zlapanie granicy split view (ponizej paskow tytulu, zeby nie zabrac przyciskow) */
+    if (split_wazny() && (trafione == split_lewe || trafione == split_prawe) &&
+        x >= split_x - SPLIT_UCHWYT && x <= split_x + SPLIT_UCHWYT &&
+        y >= trafione->y + 24) {
+        przeciaganie_dzielnika = 1;
+        return 1;
+    }
+
     if (trafione != aktywne_okno) {
         struct okno *poprzednie = aktywne_okno;
+        struct okno *partner = 0;
+        /* oba okna ze split view wychodza na wierzch razem */
+        if (split_wazny()) {
+            if (trafione == split_lewe) partner = split_prawe;
+            else if (trafione == split_prawe) partner = split_lewe;
+        }
+        if (partner) okno_przenies_na_wierzch(partner);
         okno_przenies_na_wierzch(trafione);
-        /* zmienia sie tylko wyglad dwoch okien: tracacego i zdobywajacego fokus */
         if (poprzednie && poprzednie != trafione && poprzednie->otwarte && !poprzednie->zminimalizowane)
             odswiez_obszar(poprzednie->x, poprzednie->y, poprzednie->szerokosc, poprzednie->wysokosc);
+        if (partner)
+            odswiez_obszar(partner->x, partner->y, partner->szerokosc, partner->wysokosc);
         odswiez_obszar(trafione->x, trafione->y, trafione->szerokosc, trafione->wysokosc);
         odswiez_pasek();
     }
@@ -709,13 +948,15 @@ int okno_obsluz_klikniecie(int x, int y)
         else okno_maksymalizuj(trafione);
         return 1;
     }
-    if (!trafione->zmaksymalizowane &&
-        x >= trafione->x + 2 && x < trafione->x + trafione->szerokosc - 2 &&
+    /* pasek tytulu: przeciaganie (takze przypietego okna - wtedy sie odepnie) */
+    if (x >= trafione->x + 2 && x < trafione->x + trafione->szerokosc - 2 &&
         y >= trafione->y + 2 && y < trafione->y + 22) {
         aktywne_okno = trafione;
         przeciaganie = 1;
         przesuniecie_x = x - trafione->x;
         przesuniecie_y = y - trafione->y;
+        start_x = trafione->x;
+        start_y = trafione->y;
         return 1;
     }
     if (!trafione->zmaksymalizowane) {
@@ -752,11 +993,43 @@ int okno_obsluz_klikniecie(int x, int y)
     return 1;
 }
 
+static void split_przesun_granice(int x)
+{
+    if (x < SPLIT_MIN_W) x = SPLIT_MIN_W;
+    if (x > EKRAN_SZEROKOSC - SPLIT_MIN_W) x = EKRAN_SZEROKOSC - SPLIT_MIN_W;
+    /* krok co 4 px: mniej przerysowan */
+    if (x - split_x < 4 && split_x - x < 4) return;
+    split_x = x;
+    split_lewe->szerokosc = x;
+    split_prawe->x = x;
+    split_prawe->szerokosc = EKRAN_SZEROKOSC - x;
+    odswiez_obszar(0, PASEK_GORNY_WYSOKOSC, EKRAN_SZEROKOSC,
+                   OKNA_DOL_MAKS - PASEK_GORNY_WYSOKOSC);
+}
+
 void okno_obsluz_ruch(int x, int y)
 {
     int nx;
     int ny;
+    if (przeciaganie_dzielnika) {
+        if (split_wazny()) split_przesun_granice(x);
+        return;
+    }
     if (!przeciaganie && !zmienianie_rozmiaru) {
+        if (popup_typ == POPUP_MENU) {
+            /* menu znika, gdy kursor odjedzie */
+            if (x < popup_x - 16 || x > popup_x + POPUP_W + 16 ||
+                y < popup_y - 24 || y > popup_y + popup_h + 16)
+                popup_zamknij();
+            return;
+        }
+        if (popup_typ == POPUP_WYBOR) return;
+        if (aktywne_okno && aktywne_okno->otwarte && !aktywne_okno->zminimalizowane &&
+            !aktywne_okno->pelnoekranowy && w_przycisku(aktywne_okno, x, y, 2) &&
+            okno_pod_punktem(x, y) == aktywne_okno) {
+            popup_otworz_menu(aktywne_okno);
+            return;
+        }
         if (aktywne_okno && aktywne_okno->otwarte && aktywne_okno->obsluz_ruch) {
             int wx = x - aktywne_okno->x;
             int wy = y - aktywne_okno->y;
@@ -770,17 +1043,50 @@ void okno_obsluz_ruch(int x, int y)
     if (!aktywne_okno || !aktywne_okno->otwarte || aktywne_okno->zminimalizowane) return;
 
     if (przeciaganie) {
+        int cel = KAFEL_BRAK;
+
+        if (aktywne_okno->zmaksymalizowane) {
+            int dx = x - (aktywne_okno->x + przesuniecie_x);
+            int dy = y - (aktywne_okno->y + przesuniecie_y);
+            if (dx < 0) dx = -dx;
+            if (dy < 0) dy = -dy;
+            if (dx + dy < PROG_ODPIECIA) return;
+            /* odpiecie: wraca dawny rozmiar, okno laduje pod kursorem */
+            aktywne_okno->szerokosc = aktywne_okno->szerokosc_poprzednia;
+            aktywne_okno->wysokosc = aktywne_okno->wysokosc_poprzednia;
+            aktywne_okno->zmaksymalizowane = 0;
+            przesuniecie_x = aktywne_okno->szerokosc / 2;
+            przesuniecie_y = 11;
+            aktywne_okno->x = x - przesuniecie_x;
+            aktywne_okno->y = y - przesuniecie_y;
+            if (aktywne_okno->x < 0) aktywne_okno->x = 0;
+            if (aktywne_okno->x + aktywne_okno->szerokosc > EKRAN_SZEROKOSC)
+                aktywne_okno->x = EKRAN_SZEROKOSC - aktywne_okno->szerokosc;
+            if (aktywne_okno->y + aktywne_okno->wysokosc > OKNA_DOL_MAKS)
+                aktywne_okno->y = OKNA_DOL_MAKS - aktywne_okno->wysokosc;
+            if (aktywne_okno->y < PASEK_GORNY_WYSOKOSC)
+                aktywne_okno->y = PASEK_GORNY_WYSOKOSC;
+            start_x = aktywne_okno->x;
+            start_y = aktywne_okno->y;
+            odswiez_caly_ekran();
+        }
+
+        if (x <= KRAWEDZ_LEWA) cel = KAFEL_LEWY;
+        else if (x >= EKRAN_SZEROKOSC - KRAWEDZ_PRAWA) cel = KAFEL_PRAWY;
+        else if (y <= PASEK_GORNY_WYSOKOSC + KRAWEDZ_GORA) cel = KAFEL_CALY;
+
         nx = x - przesuniecie_x;
         ny = y - przesuniecie_y;
 
-        if (nx < 0) nx = 0;
-        if (ny < PASEK_GORNY_WYSOKOSC) ny = PASEK_GORNY_WYSOKOSC;
         if (nx + aktywne_okno->szerokosc > EKRAN_SZEROKOSC)
             nx = EKRAN_SZEROKOSC - aktywne_okno->szerokosc;
-        /* okno moze wejsc pod dock, ale pasek tytulu zostaje nad nim */
-        if (ny > DOCK_SZKLO_Y - 24) ny = DOCK_SZKLO_Y - 24;
+        if (nx < 0) nx = 0;
+        /* cale okno zatrzymuje sie na pasku zadan / docku */
+        if (ny + aktywne_okno->wysokosc > OKNA_DOL_MAKS)
+            ny = OKNA_DOL_MAKS - aktywne_okno->wysokosc;
+        if (ny < PASEK_GORNY_WYSOKOSC) ny = PASEK_GORNY_WYSOKOSC;
 
-        if (nx == aktywne_okno->x && ny == aktywne_okno->y) return;
+        if (nx == aktywne_okno->x && ny == aktywne_okno->y && cel == snap_cel) return;
 
         int stare_x = aktywne_okno->x;
         int stare_y = aktywne_okno->y;
@@ -789,8 +1095,14 @@ void okno_obsluz_ruch(int x, int y)
 
         aktywne_okno->x = nx;
         aktywne_okno->y = ny;
-        okno_odrysuj_scene(stare_x, stare_y, szerokosc, wysokosc,
-                   nx, ny, szerokosc, wysokosc);
+        if (cel != snap_cel) {
+            snap_cel = cel;
+            odswiez_obszar(0, PASEK_GORNY_WYSOKOSC, EKRAN_SZEROKOSC,
+                           OKNA_DOL_MAKS - PASEK_GORNY_WYSOKOSC);
+        } else {
+            okno_odrysuj_scene(stare_x, stare_y, szerokosc, wysokosc,
+                               nx, ny, szerokosc, wysokosc);
+        }
     }
 
     if (zmienianie_rozmiaru) {
@@ -805,7 +1117,7 @@ void okno_obsluz_ruch(int x, int y)
         if (nowy_w < 100) nowy_w = 100;
         if (nowy_h < 100) nowy_h = 100;
         if (aktywne_okno->x + nowy_w > EKRAN_SZEROKOSC) nowy_w = EKRAN_SZEROKOSC - aktywne_okno->x;
-        if (aktywne_okno->y + nowy_h > EKRAN_WYSOKOSC) nowy_h = EKRAN_WYSOKOSC - aktywne_okno->y;
+        if (aktywne_okno->y + nowy_h > OKNA_DOL_MAKS) nowy_h = OKNA_DOL_MAKS - aktywne_okno->y;
         if (nowy_w == stare_w && nowy_h == stare_h) return;
         aktywne_okno->szerokosc = nowy_w;
         aktywne_okno->wysokosc = nowy_h;
@@ -816,15 +1128,29 @@ void okno_obsluz_ruch(int x, int y)
 
 void okno_zakoncz_przeciaganie(void)
 {
-    if (!przeciaganie && !zmienianie_rozmiaru) return;
+    int cel = snap_cel;
+    int bylo_przeciaganie = przeciaganie;
+
+    if (!przeciaganie && !zmienianie_rozmiaru && !przeciaganie_dzielnika) return;
 
     przeciaganie = 0;
     zmienianie_rozmiaru = 0;
+    przeciaganie_dzielnika = 0;
+    snap_cel = KAFEL_BRAK;
 
     if (!aktywne_okno || !aktywne_okno->otwarte) return;
 
-    odtworz_fragment_tla_bufor(0, 0, EKRAN_SZEROKOSC, EKRAN_WYSOKOSC);
-    okno_odrysuj_wszystkie();
+    if (bylo_przeciaganie && cel && !aktywne_okno->pelnoekranowy) {
+        /* "przywroc" ma wracac tam, skad zaczelismy ciagnac */
+        aktywne_okno->x = start_x;
+        aktywne_okno->y = start_y;
+        if (cel != KAFEL_CALY) {
+            split_przypnij(aktywne_okno, cel);   /* sam odswieza ekran */
+            return;
+        }
+        okno_maksymalizuj(aktywne_okno);
+    }
+    odswiez_caly_ekran();
 }
 
 /* ====================================================================
@@ -1162,6 +1488,7 @@ void okno_zminimalizuj(struct okno *okno)
 {
     if (!okno || !okno->otwarte || okno->zminimalizowane) return;
     if (okno->pelnoekranowy) return;
+    popup_zamknij();
 
     if (!tryb_klasyczny) okno_genie_animuj(okno, 0);
 
@@ -1188,6 +1515,7 @@ void okno_zminimalizuj(struct okno *okno)
 void okno_przywroc(struct okno *okno)
 {
     if (!okno || !okno->otwarte || !okno->zminimalizowane) return;
+    popup_zamknij();
 
     if (!tryb_klasyczny) okno_genie_animuj(okno, 1);
 
@@ -1201,15 +1529,7 @@ void okno_maksymalizuj(struct okno *okno)
 {
     if (!okno || !okno->otwarte || okno->zminimalizowane || okno->zmaksymalizowane) return;
     if (okno->pelnoekranowy) return;
-    okno->x_poprzednie = okno->x;
-    okno->y_poprzednie = okno->y;
-    okno->szerokosc_poprzednia = okno->szerokosc;
-    okno->wysokosc_poprzednia = okno->wysokosc;
-    okno->x = 0;
-    okno->y = PASEK_GORNY_WYSOKOSC;
-    okno->szerokosc = EKRAN_SZEROKOSC;
-    okno->wysokosc = OKNA_DOL_MAKS - PASEK_GORNY_WYSOKOSC;
-    okno->zmaksymalizowane = 1;
+    kafel_ustaw(okno, KAFEL_CALY);
     okno_przenies_na_wierzch(okno);
     pulp_zglosz_zmiane();
     okno_odrysuj_wszystkie();
@@ -1234,28 +1554,29 @@ void okno_przywroc_rozmiar(struct okno *okno)
 }
 
 /* Po przelaczeniu trybu (nowoczesny <-> klasyczny) zmienia sie dolna granica
- * okien (dock vs pasek zadan). Maksymalizowane i pelnoekranowe okna dostaja
- * nowa wysokosc, a pozostale sa podciagane tak, by nie lezaly pod dolnym paskiem. */
+ * okien (dock vs pasek zadan). Przypiete i pelnoekranowe okna dostaja nowa
+ * wysokosc, a pozostale sa podciagane tak, by nie lezaly pod dolnym paskiem. */
 void okno_dopasuj_do_trybu(void)
 {
+    int maks_h = OKNA_DOL_MAKS - PASEK_GORNY_WYSOKOSC;
+    popup_typ = POPUP_BRAK;
+    snap_cel = KAFEL_BRAK;
     for (int i = 0; i < liczba_okien; i++) {
         struct okno *o = okno_z_listy(i);
         if (!o || !o->otwarte) continue;
         if (o->zmaksymalizowane || o->pelnoekranowy) {
-            o->x = 0;
+            /* x i szerokosc zostaja, zeby polowki split view sie nie rozpadly */
             o->y = PASEK_GORNY_WYSOKOSC;
-            o->szerokosc = EKRAN_SZEROKOSC;
-            o->wysokosc = OKNA_DOL_MAKS - PASEK_GORNY_WYSOKOSC;
-        } else if (o->y + o->wysokosc > OKNA_DOL_MAKS) {
-            int ny = OKNA_DOL_MAKS - o->wysokosc;
-            if (ny < PASEK_GORNY_WYSOKOSC) ny = PASEK_GORNY_WYSOKOSC;
-            o->y = ny;
+            o->wysokosc = maks_h;
+        } else {
+            if (o->wysokosc > maks_h) o->wysokosc = maks_h;
+            if (o->y + o->wysokosc > OKNA_DOL_MAKS) o->y = OKNA_DOL_MAKS - o->wysokosc;
+            if (o->y < PASEK_GORNY_WYSOKOSC) o->y = PASEK_GORNY_WYSOKOSC;
         }
-        if (o->y_poprzednie + o->wysokosc_poprzednia > OKNA_DOL_MAKS) {
-            int ny = OKNA_DOL_MAKS - o->wysokosc_poprzednia;
-            if (ny < PASEK_GORNY_WYSOKOSC) ny = PASEK_GORNY_WYSOKOSC;
-            o->y_poprzednie = ny;
-        }
+        if (o->wysokosc_poprzednia > maks_h) o->wysokosc_poprzednia = maks_h;
+        if (o->y_poprzednie + o->wysokosc_poprzednia > OKNA_DOL_MAKS)
+            o->y_poprzednie = OKNA_DOL_MAKS - o->wysokosc_poprzednia;
+        if (o->y_poprzednie < PASEK_GORNY_WYSOKOSC) o->y_poprzednie = PASEK_GORNY_WYSOKOSC;
     }
 }
 
