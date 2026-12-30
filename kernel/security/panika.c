@@ -234,7 +234,7 @@ void panika_z_rejestrami(const char *powod, const panika_rejestry_t *rejestry)
         wypisz_komunikat(vga_pisz, powod);
     }
 
-    /* pisk na glosniku PC zanim system zasyje */
+    /* pisk na glosniku PC zanim system umrze */
     pcspk_beep(1000, 800);
 
     zatrzymaj();
