@@ -227,18 +227,13 @@ void __attribute__((section(".text.entry"))) kernel_main(void)
     __asm__ volatile ("mov %%cr4, %0" : "=r"(cr4_val));
     cr4_val |= (1 << 9)  | (1 << 10);
     __asm__ volatile ("mov %0, %%cr4" :: "r"(cr4_val));
-
-    __asm__ volatile ("movb $'A', %%al; movw $0x3F8, %%dx; outb %%al, %%dx" ::: "eax", "edx");
     zegar_init();
-    __asm__ volatile ("movb $'B', %%al; movw $0x3F8, %%dx; outb %%al, %%dx" ::: "eax", "edx");
     rysowanie_init();
-    __asm__ volatile ("movb $'C', %%al; movw $0x3F8, %%dx; outb %%al, %%dx" ::: "eax", "edx");
     {
         char tekst_czasu[9];
         zegar_pobierz(tekst_czasu);
         ustaw_czas_paska(tekst_czasu);
     }
-    __asm__ volatile ("movb $'D', %%al; movw $0x3F8, %%dx; outb %%al, %%dx" ::: "eax", "edx");
 
     init_fs();
     mem_guard_check();
@@ -319,29 +314,21 @@ void __attribute__((section(".text.entry"))) kernel_main(void)
 
     pulp_init();
 
-    kprint("q\n");
     pik_init();
-    kprint("w\n");
     timer_init(100);
-    kprint("e\n");
     pik_enable_irq(0);
-    kprint("r\n");
     __asm__ volatile ("sti" ::: "memory");
     proces_init();
     mem_guard_check();
-    kprint("t\n");
 
     driver_manager_init_all();
     mem_guard_check();
     gsm_init();
     telefon_init();
 
-    kprint("y\n");
     if (!net_ready()) {
-        kprint("u\n");
         net_init();
     }
-    kprint("i");
     ustaw_status_internetu(net_ready());
 
     /* ekran logowania (albo tworzenia pierwszego konta) przed pulpitem */
@@ -350,7 +337,7 @@ void __attribute__((section(".text.entry"))) kernel_main(void)
     dzwiek_startowy();
     mem_guard_check();
     
-    kprint("system doszedl do glownej petli\n");
+    kprint("[system] doszedl do glownej petli\n");
 
     static uint32_t usb_reinit_counter = 0;
     while(1) {
