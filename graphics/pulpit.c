@@ -81,7 +81,8 @@ enum {
     T_PRZECIAGANIE,    /* przeciaganie zaznaczonych ikon */
     T_PUSTE_CZEKA,     /* wcisnieto na pustym pulpicie */
     T_RAMKA,           /* rysowanie ramki zaznaczenia */
-    T_SYS_CZEKA        /* wcisnieto na ikonie systemowej */
+    T_SYS_CZEKA,        /* wcisnieto na ikonie systemowej */
+    T_SYS_PRZECIAGANIE  /* przeciąganie ikony systemowej */
 };
 
 struct pulp_ikona {
@@ -136,15 +137,17 @@ static int ramka_h;
 
 static uint8_t pulp_trzeba_odswiezyc = 0;
 
-/* ikony systemowe: zawsze w ostatniej kolumnie siatki (Kosz na dole, Moj komputer na gorze) */
+/* ikony systemowe: domyslnie w pierwszej kolumnie (Moj komputer na gorze, Kosz pod nim) */
 #define SYS_KOMPUTER 0
 #define SYS_KOSZ     1
 #define SYS_LICZBA   2
 static struct pulp_ikona sys_ikony[SYS_LICZBA];
+static int sys_rozlozone;       /* 1 = pozycje ikon systemowych sa juz ustawione */
 static int sys_press = -1;
 static int sys_ostatni_klik = -1;
 static int sys_klik_czas;
 static int sys_kosz_podswietlony;
+static int sys_px0, sys_py0;
 
 /* ====================================================================
  * Male narzedzia
@@ -191,7 +194,7 @@ static int parsuj_uint(char **p)
 {
     int v = 0;
     while (**p >= '0' && **p <= '9') {
-        v = v * 10 + (**p - '0');
+        if (v < 100000) v = v * 10 + (**p - '0');   /* bez przepelnienia int */
         (*p)++;
     }
     return v;
@@ -267,8 +270,7 @@ static int dol_pulpitu(void)
 
 static int siatka_kol(void)
 {
-    /* ostatnia kolumna jest zarezerwowana dla ikon systemowych */
-    int n = (EKRAN_SZEROKOSC - 2 * SIATKA_X0) / KOM_W - 1;
+    int n = (EKRAN_SZEROKOSC - 2 * SIATKA_X0) / KOM_W;
     if (n < 1) n = 1;
     if (n > SIATKA_MAX_KOL) n = SIATKA_MAX_KOL;
     return n;
@@ -312,12 +314,48 @@ static int y_z_wier(int w)
     return SIATKA_Y0 + w * KOM_H;
 }
 
-/* kolumna dla ikon systemowych: ostatnia pelna kolumna ekranu */
-static int sys_kolumna(void)
+/* najblizsze wolne pole siatki; gdy brak wolnych, zwraca pole wyjsciowe */
+static int najblizsze_wolne(const uint8_t *zajete, int k0, int w0)
 {
-    int k = (EKRAN_SZEROKOSC - 2 * SIATKA_X0) / KOM_W - 1;
-    if (k < 0) k = 0;
-    return k;
+    int kolumn = siatka_kol();
+    int wierszy = siatka_wier();
+    int best = w0 * SIATKA_MAX_KOL + k0;
+    int bestd = 0x7FFFFFFF;
+
+    for (int w = 0; w < wierszy; w++) {
+        for (int k = 0; k < kolumn; k++) {
+            if (zajete[w * SIATKA_MAX_KOL + k]) continue;
+            int ddx = (k - k0) * KOM_W;
+            int ddy = (w - w0) * KOM_H;
+            int d = ddx * ddx + ddy * ddy;
+            if (d < bestd) {
+                bestd = d;
+                best = w * SIATKA_MAX_KOL + k;
+            }
+        }
+    }
+    return best;
+}
+
+static void zajmij_pole(uint8_t *zajete, int x, int y)
+{
+    zajete[wier_z_y(y) * SIATKA_MAX_KOL + kol_z_x(x)] = 1;
+}
+
+/* przyciaga ikone systemowa do wolnego pola (nie na inna ikone) */
+static void sys_przyciagnij(int s)
+{
+    uint8_t zajete[SIATKA_MAX_KOL * SIATKA_MAX_WIER];
+    int pole;
+
+    for (int i = 0; i < SIATKA_MAX_KOL * SIATKA_MAX_WIER; i++) zajete[i] = 0;
+    for (int i = 0; i < liczba_ikon; i++) zajmij_pole(zajete, ikony[i].x, ikony[i].y);
+    for (int i = 0; i < SYS_LICZBA; i++)
+        if (i != s) zajmij_pole(zajete, sys_ikony[i].x, sys_ikony[i].y);
+
+    pole = najblizsze_wolne(zajete, kol_z_x(sys_ikony[s].x), wier_z_y(sys_ikony[s].y));
+    sys_ikony[s].x = x_z_kol(pole % SIATKA_MAX_KOL);
+    sys_ikony[s].y = y_z_wier(pole / SIATKA_MAX_KOL);
 }
 
 static void sys_ustaw(struct pulp_ikona *ik, const char *nazwa, const char *etykieta,
@@ -339,11 +377,21 @@ static void sys_ustaw(struct pulp_ikona *ik, const char *nazwa, const char *etyk
     ik->y = y_z_wier(wier);
 }
 
+/* ustawia pozycje domyslne tylko raz, zeby odswiezanie nie cofalo przesunietych ikon */
 static void sys_ikony_init(void)
 {
-    int kol = sys_kolumna();
+    int kol = 0; /* pierwsza kolumna po lewej stronie */
+    if (sys_rozlozone) {
+        for (int i = 0; i < SYS_LICZBA; i++) {
+            /* uklad ekranu mogl sie zmienic (np. tryb klasyczny) */
+            sys_ikony[i].x = x_z_kol(kol_z_x(sys_ikony[i].x));
+            sys_ikony[i].y = y_z_wier(wier_z_y(sys_ikony[i].y));
+        }
+        return;
+    }
     sys_ustaw(&sys_ikony[SYS_KOMPUTER], "Moj komputer", "Moj komp.", TYP_KOMPUTER, kol, 0);
-    sys_ustaw(&sys_ikony[SYS_KOSZ], "Kosz", "Kosz", TYP_KOSZ, kol, siatka_wier() - 1);
+    sys_ustaw(&sys_ikony[SYS_KOSZ], "Kosz", "Kosz", TYP_KOSZ, kol, 1);
+    sys_rozlozone = 1;
 }
 
 /* ====================================================================
@@ -693,7 +741,7 @@ static void ik_inny(const struct pulp_ikona *ik, int ox, int oy)
     if (!ik->ext[0]) return;
 
     for (int i = 0; ik->ext[i]; i++) {
-        suma += (int)ik->ext[i];
+        suma += (int)(uint8_t)ik->ext[i];       /* bez ujemnego indeksu palety */
         if (n < 3) txt[n++] = ik->ext[i];
     }
     txt[n] = 0;
@@ -887,7 +935,8 @@ static void odswiez_pulpit_obszar(int x, int y, int w, int h)
         if (!okno_widoczne(o)) continue;
         ow.x1 = o->x; ow.y1 = o->y; ow.x2 = o->x + o->szerokosc; ow.y2 = o->y + o->wysokosc;
         for (int j = 0; j < na; j++) {
-            if (nb + 4 > POLA_MAX) {
+            /* zostaw miejsce na 4 kawalki i na wszystkie jeszcze nieprzetworzone pola */
+            if (nb + 4 + (na - j - 1) > POLA_MAX) {
                 b[nb++] = a[j];
                 continue;
             }
@@ -971,12 +1020,30 @@ static void odswiez_caly_pulpit(void)
  * zalogowanego uzytkownika. Najpierw wracamy na dysk systemowy (zmiana
  * napedu resetuje katalog), dopiero potem wchodzimy do domu.
  * ==================================================================== */
+static int na_innym_dysku(void)
+{
+    return fs_is_floppy() || fs_is_cdrom() || fs_is_usb();
+}
+
 static void pulp_przejdz_do_domu(void)
 {
     if (fs_is_floppy()) fs_set_device_floppy(0);
     if (fs_is_cdrom()) fs_set_device_cdrom(0);
     if (fs_is_usb()) fs_set_device_usb(0);
     konta_wejdz_do_domu();
+}
+
+/* numer katalogu z innego dysku nie ma sensu na dysku systemowym */
+static void przywroc_katalog(uint32_t katalog, int byl_inny_dysk)
+{
+    if (!byl_inny_dysk) fs_set_current_dir(katalog);
+}
+
+/* wchodzi do PULPIT w katalogu domowym; zwraca 1 przy sukcesie */
+static int pulp_wejdz_na_pulpit(void)
+{
+    pulp_przejdz_do_domu();
+    return cd("pulpit") == 0;
 }
 
 /* ====================================================================
@@ -986,31 +1053,49 @@ int ikony_wczytaj_uklad(void)
 {
     char buf[1024];
     int n;
+    uint32_t stary_dir;
+    int inny;
 
     saved_count = 0;
     if (!konta_czy_zalogowano()) return 0;
 
+    stary_dir = fs_get_current_dir();
+    inny = na_innym_dysku();
     pulp_przejdz_do_domu();
     n = read_file(PLIK_UKLAD, buf, sizeof(buf) - 1);
+    przywroc_katalog(stary_dir, inny);
     if (n <= 0) return 0;
+    if (n > (int)sizeof(buf) - 1) n = (int)sizeof(buf) - 1;
     buf[n] = 0;
+
     char *p = buf;
     while (*p && saved_count < PULPIT_MAX_ICONI) {
         while (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t') p++;
         if (!*p) break;
-        int j = 0;
-        while (*p && *p != ' ' && *p != '\n' && *p != '\r' && *p != '\t' && j < 12) {
-            saved[saved_count].nazwa[j++] = *p++;
-        }
-        saved[saved_count].nazwa[j] = 0;
-        while (*p == ' ') p++;
-        saved[saved_count].x = parsuj_uint(&p);
-        while (*p == ' ') p++;
-        saved[saved_count].y = parsuj_uint(&p);
-        while (*p == ' ') p++;
-        saved[saved_count].jest_folder = (uint8_t)(parsuj_uint(&p) != 0 ? 1 : 0);
-        saved_count++;
+
+        /* format: "NAZWA x y folder"; nazwa moze zawierac spacje, wiec tniemy od konca */
+        char *start = p;
         while (*p && *p != '\n' && *p != '\r') p++;
+        char *q = p;
+        int spacje = 0;
+        while (q > start && spacje < 3) {
+            q--;
+            if (*q == ' ') spacje++;
+        }
+        if (spacje < 3) continue;       /* uszkodzona linia */
+
+        int dl = (int)(q - start);
+        if (dl > 12) dl = 12;
+        for (int j = 0; j < dl; j++) saved[saved_count].nazwa[j] = start[j];
+        saved[saved_count].nazwa[dl] = 0;
+
+        q++;
+        saved[saved_count].x = parsuj_uint(&q);
+        while (*q == ' ') q++;
+        saved[saved_count].y = parsuj_uint(&q);
+        while (*q == ' ') q++;
+        saved[saved_count].jest_folder = (uint8_t)(parsuj_uint(&q) != 0 ? 1 : 0);
+        saved_count++;
     }
     return saved_count > 0;
 }
@@ -1019,6 +1104,8 @@ void ikony_zapisz_uklad(void)
 {
     char buf[1024];
     int pos = 0;
+    uint32_t stary_dir;
+    int inny;
 
     if (!konta_czy_zalogowano()) return;
 
@@ -1038,13 +1125,15 @@ void ikony_zapisz_uklad(void)
         buf[pos++] = '\n';
     }
     buf[pos] = 0;
+
+    stary_dir = fs_get_current_dir();
+    inny = na_innym_dysku();
     pulp_przejdz_do_domu();
     if (write_file(PLIK_UKLAD, buf, (uint32_t)pos) != 0) {
-        if (create_file(PLIK_UKLAD, (uint32_t)pos) != 0 ||
-            write_file(PLIK_UKLAD, buf, (uint32_t)pos) != 0) {
-            return;
-        }
+        if (create_file(PLIK_UKLAD, (uint32_t)pos) == 0)
+            write_file(PLIK_UKLAD, buf, (uint32_t)pos);
     }
+    przywroc_katalog(stary_dir, inny);
 }
 
 /* ====================================================================
@@ -1054,7 +1143,7 @@ static uint32_t podpis_listy(int n)
 {
     uint32_t h = 2166136261u;
     for (int i = 0; i < n; i++) {
-        for (int j = 0; lista_fs[i].name[j] && j < 13; j++)
+        for (int j = 0; j < 13 && lista_fs[i].name[j]; j++)
             h = (h ^ (uint32_t)(uint8_t)lista_fs[i].name[j]) * 16777619u;
         h = (h ^ (lista_fs[i].is_directory ? 0x55u : 0xAAu)) * 16777619u;
     }
@@ -1065,6 +1154,7 @@ static uint32_t podpis_listy(int n)
 static uint32_t pulpit_podpis(int *wpisy)
 {
     uint32_t stary_dir = fs_get_current_dir();
+    int inny = na_innym_dysku();
     int n;
 
     if (!konta_czy_zalogowano()) {
@@ -1072,16 +1162,15 @@ static uint32_t pulpit_podpis(int *wpisy)
         return 0;
     }
 
-    pulp_przejdz_do_domu();
-    if (cd("pulpit") != 0) {
-        fs_set_current_dir(stary_dir);
+    if (!pulp_wejdz_na_pulpit()) {
+        przywroc_katalog(stary_dir, inny);
         *wpisy = 0;
         return 0;
     }
     n = fs_list_current(lista_fs, PULPIT_MAX_WPISY);
     if (n < 0) n = 0;
     if (n > PULPIT_MAX_WPISY) n = PULPIT_MAX_WPISY;
-    fs_set_current_dir(stary_dir);
+    przywroc_katalog(stary_dir, inny);
     *wpisy = n;
     return podpis_listy(n);
 }
@@ -1148,6 +1237,8 @@ static void uloz_na_siatce(void)
     int wierszy = siatka_wier();
 
     for (int i = 0; i < SIATKA_MAX_KOL * SIATKA_MAX_WIER; i++) zajete[i] = 0;
+    /* pola ikon systemowych sa zajete od poczatku */
+    for (int i = 0; i < SYS_LICZBA; i++) zajmij_pole(zajete, sys_ikony[i].x, sys_ikony[i].y);
 
     for (int i = 0; i < liczba_ikon; i++) {
         ok[i] = 0;
@@ -1184,8 +1275,20 @@ static void uloz_na_siatce(void)
     }
 }
 
+/* przerywa interakcje i przywraca ikony na siatke (nie rysuje) */
 static void anuluj_interakcje(void)
 {
+    if (tryb == T_PRZECIAGANIE) {
+        for (int i = 0; i < liczba_ikon; i++) {
+            if (!ikony[i].przeciagana) continue;
+            ikony[i].x = ikony[i].px0;
+            ikony[i].y = ikony[i].py0;
+        }
+    }
+    if (tryb == T_SYS_PRZECIAGANIE && sys_press >= 0) {
+        sys_ikony[sys_press].x = sys_px0;
+        sys_ikony[sys_press].y = sys_py0;
+    }
     tryb = T_BRAK;
     press_ikona = -1;
     sys_press = -1;
@@ -1199,15 +1302,15 @@ static void pulp_laduj_ikony(void)
     static uint8_t stare_zazn[PULPIT_MAX_ICONI];
     int stare_n = liczba_ikon;
     uint32_t stary_dir = fs_get_current_dir();
+    int inny = na_innym_dysku();    /* sprawdzic PRZED przejsciem na dysk systemowy */
     int n;
-
-    sys_ikony_init();
 
     for (int i = 0; i < stare_n; i++) {
         for (int j = 0; j < 13; j++) stare_nazwy[i][j] = ikony[i].nazwa[j];
         stare_zazn[i] = ikony[i].zaznaczona;
     }
     anuluj_interakcje();
+    sys_ikony_init();
     ostatni_klik_ikona = -1;
 
     /* bez zalogowania nie ma pulpitu: brak ikon, zadnego tworzenia katalogow */
@@ -1219,10 +1322,16 @@ static void pulp_laduj_ikony(void)
     }
 
     ikony_wczytaj_uklad();          /* czyta UKLAD.CFG z katalogu domowego */
-    pulp_przejdz_do_domu();
-    if (cd("pulpit") != 0) {
+    if (!pulp_wejdz_na_pulpit()) {
         create_dir("pulpit");
-        cd("pulpit");
+        if (cd("pulpit") != 0) {
+            /* nie wolno pokazac katalogu domowego jako pulpitu */
+            liczba_ikon = 0;
+            ostatni_podpis = 0;
+            ostatnie_wpisy = 0;
+            przywroc_katalog(stary_dir, inny);
+            return;
+        }
     }
     n = fs_list_current(lista_fs, PULPIT_MAX_WPISY);
     if (n < 0) n = 0;
@@ -1237,8 +1346,12 @@ static void pulp_laduj_ikony(void)
         if (!lista_fs[e].is_directory && nazwa_konczy_sie_na(nm, ".IC")) continue;  /* pliki ikon */
 
         struct pulp_ikona *ik = &ikony[liczba_ikon];
-        for (int j = 0; j < 12; j++) ik->nazwa[j] = nm[j];
-        ik->nazwa[12] = 0;
+        int j = 0;
+        while (j < 12 && nm[j]) {
+            ik->nazwa[j] = nm[j];
+            j++;
+        }
+        ik->nazwa[j] = 0;
         ik->jest_folder = lista_fs[e].is_directory ? 1 : 0;
         ik->zaznaczona = 0;
         ik->przeciagana = 0;
@@ -1254,14 +1367,13 @@ static void pulp_laduj_ikony(void)
         }
         liczba_ikon++;
     }
-    fs_set_current_dir(stary_dir);
+    przywroc_katalog(stary_dir, inny);
     uloz_na_siatce();
 }
 
 /* ====================================================================
  * Zaznaczanie
  * ==================================================================== */
-static void ustaw_zaznaczenie_tylko(int idx);
 
 /* odznacza ikony systemowe (bez odswiezania - robi to wywolujacy) */
 static void sys_odznacz(void)
@@ -1289,6 +1401,7 @@ static void ustaw_zaznaczenie_tylko(int idx)
 
 void pulp_zaznacz_wszystko(void)
 {
+    sys_odznacz();
     for (int i = 0; i < liczba_ikon; i++) {
         if (!ikony[i].zaznaczona) {
             ikony[i].zaznaczona = 1;
@@ -1319,29 +1432,32 @@ static void otworz_ikone(int i)
     char nazwa[13];
     uint8_t typ;
     uint32_t stary_dir;
+    int inny;
     if (i < 0 || i >= liczba_ikon) return;
     for (int j = 0; j < 13; j++) nazwa[j] = ikony[i].nazwa[j];
     typ = ikony[i].typ;
 
     stary_dir = fs_get_current_dir();
-    pulp_przejdz_do_domu();
-    cd("pulpit");
+    inny = na_innym_dysku();
+    if (!pulp_wejdz_na_pulpit()) {
+        przywroc_katalog(stary_dir, inny);
+        return;
+    }
     if (typ == TYP_FOLDER) {
-        cd(nazwa);
-        eksplorator_plikow();
-        fs_set_current_dir(stary_dir);
+        if (cd(nazwa) == 0) eksplorator_plikow();
+        przywroc_katalog(stary_dir, inny);
     } else if (typ == TYP_PROGRAM) {
         proces_zaladuj_elf(nazwa);
-        fs_set_current_dir(stary_dir);
+        przywroc_katalog(stary_dir, inny);
     } else if (typ == TYP_PACZKA) {
         zainstaluj_pakiet_tsi(nazwa);
-        fs_set_current_dir(stary_dir);
+        przywroc_katalog(stary_dir, inny);
         pulp_laduj_ikony();
         odswiez_caly_pulpit();
         if (okno_liczba_okien() > 0) okno_odrysuj_wszystkie();
     } else {
         notatnik_otworz_plik(nazwa);
-        fs_set_current_dir(stary_dir);
+        przywroc_katalog(stary_dir, inny);
     }
 }
 
@@ -1360,6 +1476,12 @@ void pulp_otworz_zaznaczona(void)
             return;
         }
     }
+    for (int i = 0; i < SYS_LICZBA; i++) {
+        if (sys_ikony[i].zaznaczona) {
+            sys_otworz(i);
+            return;
+        }
+    }
 }
 
 /* ====================================================================
@@ -1369,8 +1491,10 @@ void pulp_init(void)
 {
     anuluj_interakcje();
     liczba_ikon = 0;
+    sys_rozlozone = 0;
+    sys_kosz_podswietlony = 0;
+    sys_ostatni_klik = -1;
     for (int i = 0; i < SYS_LICZBA; i++) sys_ikony[i].zaznaczona = 0;
-    sys_ikony_init();
     pulp_laduj_ikony();
     odswiez_caly_pulpit();
 }
@@ -1384,8 +1508,8 @@ void pulp_odswiez(void)
 {
     int n = 0;
     uint32_t h;
+    if (tryb != T_BRAK) return;          /* flaga zostaje - odswiezymy po interakcji */
     pulp_trzeba_odswiezyc = 0;
-    if (tryb != T_BRAK) return;          /* nie ruszamy ikon w trakcie przeciagania */
     h = pulpit_podpis(&n);
     if (h == ostatni_podpis && n == ostatnie_wpisy) return;   /* nic sie nie zmienilo */
     pulp_laduj_ikony();
@@ -1417,16 +1541,19 @@ int pulp_mouse_press(int x, int y)
     int s;
 
     /* zgubione zwolnienie przeciagania z eksploratora - sprzatamy bez upuszczania */
-    if (eksplorator_przeciaganie_aktywne()) eksplorator_zakoncz_przeciaganie(0, x, y);
+    if (eksplorator_przeciaganie_aktywne()) {
+        eksplorator_zakoncz_przeciaganie(0, x, y);
+        if (sys_kosz_podswietlony) {
+            sys_kosz_podswietlony = 0;
+            pend_dodaj_komorke(sys_ikony[SYS_KOSZ].x, sys_ikony[SYS_KOSZ].y);
+            pend_flush();
+        }
+    }
 
     if (tryb != T_BRAK) {
         /* zgubione zwolnienie przycisku - sprzatamy po poprzedniej interakcji */
-        int bylo_ramki = ramka_aktywna;
-        int rx = ramka_x, ry = ramka_y, rw = ramka_w, rh = ramka_h;
         anuluj_interakcje();
-        if (bylo_ramki) pend_dodaj(rx, ry, rw, rh);
-        for (int i = 0; i < liczba_ikon; i++) pend_dodaj_komorke(ikony[i].x, ikony[i].y);
-        pend_flush();
+        odswiez_caly_pulpit();
     }
     if (y < PASEK_GORNY_WYSOKOSC) return 0;
     if (menu_start_czy_w_docku(x, y)) return 0;
@@ -1443,6 +1570,7 @@ int pulp_mouse_press(int x, int y)
         pend_dodaj_komorke(sys_ikony[s].x, sys_ikony[s].y);
         pend_flush();
         sys_press = s;
+        ostatni_klik_ikona = -1;
         tryb = T_SYS_CZEKA;
         return 1;
     }
@@ -1450,6 +1578,7 @@ int pulp_mouse_press(int x, int y)
     for (int i = liczba_ikon - 1; i >= 0; i--) {
         if (!w_ikonie(&ikony[i], x, y)) continue;
         press_ikona = i;
+        sys_ostatni_klik = -1;
         tryb = T_IKONA_CZEKA;
         if (!ikony[i].zaznaczona) ustaw_zaznaczenie_tylko(i);
         return 1;
@@ -1459,6 +1588,7 @@ int pulp_mouse_press(int x, int y)
     press_ikona = -1;
     tryb = T_PUSTE_CZEKA;
     ostatni_klik_ikona = -1;
+    sys_ostatni_klik = -1;
     ustaw_zaznaczenie_tylko(-1);
     return 1;
 }
@@ -1501,32 +1631,15 @@ static void przeciaganie_ruch(int mx, int my)
     /* wyznacz pola docelowe: najblizsze wolne pole siatki */
     {
         uint8_t zajete[SIATKA_MAX_KOL * SIATKA_MAX_WIER];
-        int kolumn = siatka_kol();
-        int wierszy = siatka_wier();
         for (int i = 0; i < SIATKA_MAX_KOL * SIATKA_MAX_WIER; i++) zajete[i] = 0;
+        for (int i = 0; i < SYS_LICZBA; i++) zajmij_pole(zajete, sys_ikony[i].x, sys_ikony[i].y);
         for (int i = 0; i < liczba_ikon; i++) {
             if (ikony[i].przeciagana) continue;
-            zajete[wier_z_y(ikony[i].y) * SIATKA_MAX_KOL + kol_z_x(ikony[i].x)] = 1;
+            zajmij_pole(zajete, ikony[i].x, ikony[i].y);
         }
         for (int i = 0; i < liczba_ikon; i++) {
             if (!ikony[i].przeciagana) continue;
-            int k0 = kol_z_x(ikony[i].x);
-            int w0 = wier_z_y(ikony[i].y);
-            int best = -1;
-            int bestd = 0x7FFFFFFF;
-            for (int w = 0; w < wierszy; w++) {
-                for (int k = 0; k < kolumn; k++) {
-                    if (zajete[w * SIATKA_MAX_KOL + k]) continue;
-                    int ddx = (k - k0) * KOM_W;
-                    int ddy = (w - w0) * KOM_H;
-                    int d = ddx * ddx + ddy * ddy;
-                    if (d < bestd) {
-                        bestd = d;
-                        best = w * SIATKA_MAX_KOL + k;
-                    }
-                }
-            }
-            if (best < 0) best = w0 * SIATKA_MAX_KOL + k0;
+            int best = najblizsze_wolne(zajete, kol_z_x(ikony[i].x), wier_z_y(ikony[i].y));
             zajete[best] = 1;
             ikony[i].cel_x = x_z_kol(best % SIATKA_MAX_KOL);
             ikony[i].cel_y = y_z_wier(best / SIATKA_MAX_KOL);
@@ -1619,6 +1732,31 @@ void pulp_mouse_ruch(int x, int y)
         return;
     }
 
+    if (tryb == T_SYS_CZEKA) {
+        if (pulp_abs(x - press_x) < PROG_PRZECIAGANIA && pulp_abs(y - press_y) < PROG_PRZECIAGANIA)
+            return;
+        sys_px0 = sys_ikony[sys_press].x;
+        sys_py0 = sys_ikony[sys_press].y;
+        sys_ostatni_klik = -1;
+        tryb = T_SYS_PRZECIAGANIE;
+    }
+    if (tryb == T_SYS_PRZECIAGANIE) {
+        int nx = sys_px0 + (x - press_x);
+        int ny = sys_py0 + (y - press_y);
+        if (nx < SIATKA_X0) nx = SIATKA_X0;
+        if (ny < PASEK_GORNY_WYSOKOSC) ny = PASEK_GORNY_WYSOKOSC;
+        if (nx + KOM_W > EKRAN_SZEROKOSC) nx = EKRAN_SZEROKOSC - KOM_W;
+        if (ny + KOM_H > DOCK_PAS_Y) ny = DOCK_PAS_Y - KOM_H;
+        if (sys_ikony[sys_press].x != nx || sys_ikony[sys_press].y != ny) {
+            pend_dodaj_komorke(sys_ikony[sys_press].x, sys_ikony[sys_press].y);
+            sys_ikony[sys_press].x = nx;
+            sys_ikony[sys_press].y = ny;
+            pend_dodaj_komorke(nx, ny);
+            pend_flush();
+        }
+        return;
+    }
+
     if (tryb == T_PUSTE_CZEKA) {
         if (pulp_abs(x - press_x) < PROG_PRZECIAGANIA && pulp_abs(y - press_y) < PROG_PRZECIAGANIA)
             return;
@@ -1655,6 +1793,18 @@ void pulp_mouse_release(int x, int y)
         dotyka = pend_flush();
         if (dotyka && okno_liczba_okien() > 0) okno_odrysuj_wszystkie();
         ikony_zapisz_uklad();
+        return;
+    }
+
+    if (tryb == T_SYS_PRZECIAGANIE) {
+        int i = sys_press;
+        tryb = T_BRAK;
+        sys_press = -1;
+        if (i < 0 || i >= SYS_LICZBA) return;
+        pend_dodaj_komorke(sys_ikony[i].x, sys_ikony[i].y);
+        sys_przyciagnij(i);
+        pend_dodaj_komorke(sys_ikony[i].x, sys_ikony[i].y);
+        if (pend_flush() && okno_liczba_okien() > 0) okno_odrysuj_wszystkie();
         return;
     }
 
