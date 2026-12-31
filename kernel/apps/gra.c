@@ -14,6 +14,7 @@
 #include <graphics/czcionka.h>
 #include <include/printf/types.h>
 #include <kernel/core/proces.h>
+#include <kernel/sys/timer.h>
 
 extern uint32_t *obraz;
 extern void driver_manager_poll_all(void);
@@ -510,8 +511,8 @@ void gra(void)
         
         gra_rysuj_zawartosc(okno_gra.x + 8, okno_gra.y + 30, okno_gra.szerokosc - 16, okno_gra.wysokosc - 38);
         odswiez_fragment_widoku(okno_gra.x + 8, okno_gra.y + 30, okno_gra.szerokosc - 16, okno_gra.wysokosc - 38);
-        for (int i = 0; i < 300000; i++) {
-            __asm__ volatile("nop");
-        }
+        uint32_t start = timer_ticks_get();
+    uint32_t target = start + 1;
+    while (timer_ticks_get() < target);
     }
 }

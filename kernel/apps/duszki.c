@@ -13,6 +13,7 @@
 #include <graphics/czcionka.h>
 #include <include/printf/types.h>
 #include <kernel/core/proces.h>
+#include <kernel/sys/timer.h>
 
 extern uint32_t *obraz;
 extern void driver_manager_poll_all(void);
@@ -412,8 +413,8 @@ void duszki(void)
         int gh = okno_duszki.wysokosc - 38;
         duszki_rysuj(gx, gy, gw, gh);
 
-        for (int i = 0; i < 50000; i++) {
-            __asm__ volatile("nop");
-        }
+        uint32_t start = timer_ticks_get();
+    uint32_t target = start + 1;
+    while (timer_ticks_get() < target);
     }
 }
