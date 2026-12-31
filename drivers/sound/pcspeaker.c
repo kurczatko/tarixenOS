@@ -9,6 +9,7 @@
 
 #include <drivers/sound/pcspeaker.h>
 #include <include/printf/kprint.h>
+#include <kernel/sys/timer.h>
 
 typedef unsigned char uint8_t;
 typedef unsigned short uint16_t;
@@ -38,12 +39,10 @@ static inline uint8_t pcspk_inb(uint16_t port) {
     return v;
 }
 
-#define PCSPK_DELAY_LOOPS 10000u
-
-static void pcspk_delay_ms(uint32_t ms) {
-    for (uint32_t i = 0; i < ms; i++) {
-        for (volatile uint32_t j = 0; j < PCSPK_DELAY_LOOPS; j++);
-    }
+void pcspk_delay_ms(uint32_t ms) {
+    uint32_t start = timer_ticks_get();
+    uint32_t target_ticks = (ms + 9) / 10;  /* timer 100Hz -> 10ms na tick */
+    while (timer_ticks_get() - start < target_ticks);
 }
 
 /* ===================== API ===================== */
