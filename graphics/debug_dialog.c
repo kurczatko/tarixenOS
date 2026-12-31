@@ -9,6 +9,7 @@
 #include <graphics/czcionka.h>
 #include <graphics/rysowanie.h>
 #include <kernel/security/panika.h>
+#include <sounds/uwaga.h>
 
 static struct okno okno_debug;
 static uint8_t debug_otwarte = 0;
@@ -35,6 +36,7 @@ static void debug_obsluz_klik(int x, int y)
 
 void debug_dialog_otworz(void)
 {
+    uwaga_sound();
     if (debug_otwarte) return;
     okno_stworz(&okno_debug, (EKRAN_SZEROKOSC - 300) / 2, (EKRAN_WYSOKOSC - 150) / 2,
                 300, 150, "DEBUG", debug_rysuj_zawartosc);
