@@ -1772,6 +1772,11 @@ void kursor_graficzny_pozycja(int *x, int *y)
     *y = kursor_y;
 }
 
+void kursor_graficzny_odswiez(void)
+{
+    narysuj_kursor_bitmapa(kursor_x, kursor_y);
+}
+
 /* Ustawia skale kursora (0 = 1x, 1 = 2x, 2 = 3x). Zmiana jest natychmiastowa:
  * caly ekran jest odswiezany, wiec stary, mniejszy kursor znika. */
 void kursor_ustaw_skale(int skala)

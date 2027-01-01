@@ -257,17 +257,21 @@ uint32_t syscall_handler(void)
             return pobierz_kolor_tapety();
         case SYSCALL_EKRAN_CZYŚĆ:
             wypelnij_ekran((uint32_t)ebx);
+            kursor_graficzny_odswiez();
             return 0;
         case SYSCALL_EKRAN_PIKSEL:
             rysuj_piksel((int)ebx, (int)ecx, (uint32_t)edx);
+            kursor_graficzny_odswiez();
             return 0;
         case SYSCALL_EKRAN_PROSTOKĄT:
             rysuj_prostokat((int)ebx, (int)ecx, (int)edx, (int)esi, (uint32_t)edi);
+            kursor_graficzny_odswiez();
             return 0;
         case SYSCALL_TEKST_RYSUJ:
             if (!wskaznik_uzytkownika_prawidlowy((const void *)edx))
                 return 0xFFFFFFFF;
             rysuj_tekst_chicago((int)ebx, (int)ecx, (const char *)edx, (uint32_t)esi);
+            kursor_graficzny_odswiez();
             return 0;
         case SYSCALL_OKNO_STWÓRZ: {
             if (!wskaznik_uzytkownika_prawidlowy((const void *)edi))
@@ -305,6 +309,7 @@ uint32_t syscall_handler(void)
                 return 0xFFFFFFFF;
             }
             okno_narysuj(okno);
+            kursor_graficzny_odswiez();
             return 0;
         }
         case SYSCALL_OKNO_POBIERZ_STAN: {
@@ -344,6 +349,7 @@ uint32_t syscall_handler(void)
             if (x < 0 || x >= okno->szerokosc - 16 || y < 22 || y >= okno->wysokosc - 2)
                 return 0xFFFFFFFF;
             rysuj_piksel(okno->x + 8 + x, okno->y + 30 + y, color);
+            kursor_graficzny_odswiez();
             return 0;
         }
         case SYSCALL_OKNO_PROSTOKAT: {
@@ -356,6 +362,7 @@ uint32_t syscall_handler(void)
             if (x < 0 || y < 22 || x + w > okno->szerokosc - 16 || y + h > okno->wysokosc - 2)
                 return 0xFFFFFFFF;
             rysuj_prostokat(okno->x + 8 + x, okno->y + 30 + y, w, h, 0);
+            kursor_graficzny_odswiez();
             return 0;
         }
         case SYSCALL_OKNO_TEKST: {
@@ -370,6 +377,7 @@ uint32_t syscall_handler(void)
             if (x < 0 || y < 22 || x >= okno->szerokosc - 16 || y >= okno->wysokosc - 2)
                 return 0xFFFFFFFF;
             rysuj_tekst_chicago(okno->x + 8 + x, okno->y + 30 + y, text, color);
+            kursor_graficzny_odswiez();
             return 0;
         }
         case SYSCALL_OKNO_KLIK: {

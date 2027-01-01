@@ -1415,13 +1415,6 @@ static void sched_przelacz(struct proces *cur, int yield) {
     cur->regs.esp = saved_esp;
 }
 
-/* Czeka na przerwanie. Timer w tym czasie nadpisuje regs.esp, wiec tez go przywracamy. */
-static void sched_czekaj_na_irq(struct proces *cur) {
-    uint32_t saved_esp = cur->regs.esp;
-    __asm__ volatile("sti; hlt; cli" ::: "memory");
-    cur->regs.esp = saved_esp;
-}
-
 /* ------------------------------------------------------------------------- */
 /* Tablica procesow                                                          */
 /* ------------------------------------------------------------------------- */
@@ -1806,12 +1799,7 @@ void proces_yield(void) {
         return;
     }
 
-    uint32_t before = cur->ctx_switches;
-    sched_przelacz(cur, 1);
-    if (cur->ctx_switches == before && (f & 0x200U)) {
-        /* nie ma komu oddac CPU: spij do najblizszego przerwania zamiast krecic petla. */
-        sched_czekaj_na_irq(cur);
-    }
+    schedule_cpu(cpu, 1);
     irq_restore(f);
 }
 

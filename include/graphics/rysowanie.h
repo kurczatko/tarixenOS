@@ -49,6 +49,7 @@ void wypelnij_trojkat_3d(int x1, int y1, int z1, int x2, int y2, int z2, int x3,
 void kursor_graficzny_init(void);
 void kursor_graficzny_przesun(int delta_x, int delta_y);
 void kursor_graficzny_pozycja(int *x, int *y);
+void kursor_graficzny_odswiez(void);
 void odswiez_widok(void);
 void odswiez_fragment_widoku(int x, int y, int szerokosc, int wysokosc);
 void odtworz_fragment_tla(int x, int y, int szerokosc, int wysokosc);
