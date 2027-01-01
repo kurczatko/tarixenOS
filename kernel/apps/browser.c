@@ -1718,7 +1718,21 @@ static int extract_host_path(char *host, uint32_t host_capacity, char *path, uin
     browser_use_https = 0;
     if (starts_with(cursor, "http://")) { cursor += 7; }
     else if (starts_with(cursor, "https://")) { cursor += 8; browser_use_https = 1; }
-    else return 0;
+    else {
+        /* brak przedrostka: dopisz "http://" do paska adresu */
+        uint32_t n = 0, i = 0;
+        if (!address[0] || address[0] == '/') return 0;
+        while (address[i] && address[i] != '/' && address[i] != '?') {
+            if (address[i] == ':' && address[i + 1] == '/') return 0;   /* np. ftp:// */
+            i++;
+        }
+        while (address[n]) n++;
+        if (n + 7 >= sizeof(address)) return 0;
+        for (i = n + 1; i > 0; i--) address[i + 6] = address[i - 1];
+        copy_bytes(address, "http://", 7);
+        address_cursor = 0;
+        cursor = address + 7;
+    }
 
     while (cursor[host_length] && cursor[host_length] != '/' && cursor[host_length] != ':' &&
            host_length + 1 < host_capacity) {
@@ -2166,14 +2180,98 @@ static void browser_run_js_actions(void)
     }
 }
 
+/* Maski krycia 0..255 (wygladzone krawedzie), 16x20. */
+static const uint8_t lock_closed[20][16] = {
+    {  0,  0,  0,  0,  0,  0, 16, 64, 64, 16,  0,  0,  0,  0,  0,  0},
+    {  0,  0,  0,  0, 12,147,251,255,255,251,147, 12,  0,  0,  0,  0},
+    {  0,  0,  0,  0,187,255,255,219,219,255,255,187,  0,  0,  0,  0},
+    {  0,  0,  0, 92,255,243, 72,  0,  0, 72,243,255, 92,  0,  0,  0},
+    {  0,  0,  0,175,255,131,  0,  0,  0,  0,131,255,175,  0,  0,  0},
+    {  0,  0,  0,191,255, 72,  0,  0,  0,  0, 72,255,191,  0,  0,  0},
+    {  0,  0,  0,191,255, 64,  0,  0,  0,  0, 64,255,191,  0,  0,  0},
+    {  0,  0,  0,191,255, 64,  0,  0,  0,  0, 64,255,191,  0,  0,  0},
+    {  0,  0,  0,191,255, 64,  0,  0,  0,  0, 64,255,191,  0,  0,  0},
+    {  0,  4,155,251,255,255,255,255,255,255,255,255,251,155,  4,  0},
+    {  0, 96,255,255,255,255,255,255,255,255,255,255,255,255, 96,  0},
+    {  0,128,255,255,255,255,243,128,128,243,255,255,255,255,128,  0},
+    {  0,128,255,255,255,255,128,  0,  0,128,255,255,255,255,128,  0},
+    {  0,128,255,255,255,255,128,  0,  0,128,255,255,255,255,128,  0},
+    {  0,128,255,255,255,255,243, 44, 44,243,255,255,255,255,128,  0},
+    {  0,128,255,255,255,255,255, 64, 64,255,255,255,255,255,128,  0},
+    {  0,128,255,255,255,255,255,159,159,255,255,255,255,255,128,  0},
+    {  0, 96,255,255,255,255,255,255,255,255,255,255,255,255, 96,  0},
+    {  0,  4,155,251,255,255,255,255,255,255,255,255,251,155,  4,  0},
+    {  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0},
+};
+static const uint8_t lock_open[20][16] = {
+    {  0,  0,  0,  0,  0, 72,195,247,247,195, 72,  0,  0,  0,  0,  0},
+    {  0,  0,  0,  0,112,255,255,255,255,255,255,112,  0,  0,  0,  0},
+    {  0,  0,  0, 48,255,255,151, 44, 44,151,255,255, 48,  0,  0,  0},
+    {  0,  0,  0,159,255,167,  0,  0,  0,  0,167,255,159,  0,  0,  0},
+    {  0,  0,  0,191,255, 80,  0,  0,  0,  0, 80,255,191,  0,  0,  0},
+    {  0,  0,  0,191,255, 64,  0,  0,  0,  0, 64,255,191,  0,  0,  0},
+    {  0,  0,  0, 48, 64, 16,  0,  0,  0,  0, 64,255,191,  0,  0,  0},
+    {  0,  0,  0,  0,  0,  0,  0,  0,  0,  0, 64,255,191,  0,  0,  0},
+    {  0,  0,  0,  0,  0,  0,  0,  0,  0,  0, 64,255,191,  0,  0,  0},
+    {  0,  4,155,251,255,255,255,255,255,255,255,255,251,155,  4,  0},
+    {  0, 96,255,255,255,255,255,255,255,255,255,255,255,255, 96,  0},
+    {  0,128,255,255,255,255,243,128,128,243,255,255,255,255,128,  0},
+    {  0,128,255,255,255,255,128,  0,  0,128,255,255,255,255,128,  0},
+    {  0,128,255,255,255,255,128,  0,  0,128,255,255,255,255,128,  0},
+    {  0,128,255,255,255,255,243, 44, 44,243,255,255,255,255,128,  0},
+    {  0,128,255,255,255,255,255, 64, 64,255,255,255,255,255,128,  0},
+    {  0,128,255,255,255,255,255,159,159,255,255,255,255,255,128,  0},
+    {  0, 96,255,255,255,255,255,255,255,255,255,255,255,255, 96,  0},
+    {  0,  4,155,251,255,255,255,255,255,255,255,255,251,155,  4,  0},
+    {  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0},
+};
+
+/* Rysuje maske, mieszajac kolor ikony z tlem paska; lekki gradient na korpusie. */
+static void draw_lock_mask(int x, int y, const uint8_t mask[20][16], uint32_t color, uint32_t bg)
+{
+    for (int py = 0; py < 20; py++) {
+        uint32_t shade = py < 9 ? 100 : 112 - (uint32_t)(py - 9) * 3;
+        for (int px = 0; px < 16; px++) {
+            uint32_t a = mask[py][px], out = 0;
+            if (!a) continue;
+            for (int c = 0; c < 24; c += 8) {
+                uint32_t fg = ((color >> c) & 0xFF) * shade / 100;
+                if (fg > 255) fg = 255;
+                out |= ((fg * a + ((bg >> c) & 0xFF) * (255 - a)) / 255) << c;
+            }
+            rysuj_piksel(x + px, y + py, out);
+        }
+    }
+}
+
+/* Klodka w pasku adresu. Zwraca szerokosc zajeta przez ikone (0 = brak). */
+static int draw_lock(int x, int y, uint32_t bg)
+{
+    if (starts_with(address, "https://")) {
+        /* zielona dopiero, gdy trwa laczenie albo strona sie wczytala */
+        if (!net_task_busy() && !page[0] && !is_image_page) return 0;
+        draw_lock_mask(x + 7, y + 2, lock_closed, 0x0016A34A, bg);
+        return 20;
+    }
+    if (starts_with(address, "http://")) {
+        draw_lock_mask(x + 7, y + 2, lock_open, 0x00DC2626, bg);
+        return 20;
+    }
+    return 0;
+}
+
 static void browser_draw(int x, int y, int width, int height)
 {
     uint32_t scroll_y = page_scroll_y;
 
     /* strona moze byc w polowie parsowania: nie rysuj jej */
     if (browser_busy()) {
-        rysuj_tekst_chicago(x + 8, y + 30, status, 0x00000000);
-        rysuj_tekst_chicago(x + 8, y + 54, "Ladowanie strony...", 0x00000000);
+        int by = y + BROWSER_TAB_BAR_H;   /* pasek adresu z klodka */
+        draw_round_rect(x, by, 610, 24, 0x00FFFFFF, 1);
+        int icon = draw_lock(x, by, 0x00FFFFFF);
+        rysuj_tekst_chicago(x + 8 + icon, by + 8, address, 0x00000000);
+        rysuj_tekst_chicago(x, by + 30, status, 0x00000000);
+        rysuj_tekst_chicago(x, by + 54, "Ladowanie strony...", 0x00000000);
         return;
     }
 
@@ -2208,11 +2306,12 @@ static void browser_draw(int x, int y, int width, int height)
     height -= BROWSER_TAB_BAR_H;
 
     draw_round_rect(x, y, 610, 24, address_focused ? 0x00FFF4CC : 0x00FFFFFF, 1);
+    int icon = draw_lock(x, y, address_focused ? 0x00FFF4CC : 0x00FFFFFF);
     int addr_scroll_x = 0;
     if (address_focused) {
         int addr_len = 0;
         while (address[addr_len]) addr_len++;
-        int visible_chars = 74;
+        int visible_chars = icon ? 71 : 74;
         if (addr_len > visible_chars) {
             int start_char = address_cursor - visible_chars + 1;
             if (start_char < 0) start_char = 0;
@@ -2220,9 +2319,9 @@ static void browser_draw(int x, int y, int width, int height)
             addr_scroll_x = -start_char * 8;
         }
     }
-    rysuj_tekst_chicago(x + 8 + addr_scroll_x, y + 8, address, 0x00000000);
+    rysuj_tekst_chicago(x + 8 + icon + addr_scroll_x, y + 8, address, 0x00000000);
     if (address_focused) {
-        int cursor_x = x + 8 + address_cursor * 8 + addr_scroll_x;
+        int cursor_x = x + 8 + icon + address_cursor * 8 + addr_scroll_x;
         if (cursor_x >= x + 8 && cursor_x <= x + 600) {
             rysuj_prostokat(cursor_x, y + 8, 2, 12, 0x00000000);
         }
