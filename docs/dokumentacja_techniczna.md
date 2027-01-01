@@ -232,6 +232,14 @@ void map_page(uint32_t *table, uint32_t vaddr, uint32_t paddr, uint32_t flags)
 
 flagi: PAGE_PRESENT (0x1), PAGE_READWRITE (0x2), PAGE_USER (0x4).
 
+### paging_map_identity_range
+
+mapuje wskazany zakres adresow fizycznych pod tymi samymi adresami wirtualnymi. Zwraca 0 po sukcesie lub -1, gdy zakres jest nieosiagalny albo zabraklo ramek na tablice stron. Uzywane m.in. do dostepu do tabel ACPI umieszczonych poza poczatkowo zmapowanym obszarem RAM.
+
+```
+int paging_map_identity_range(uint32_t addr, uint32_t size)
+```
+
 ## przerwania i syscall - kernel/sys/syscall.c
 
 ### syscall_handler

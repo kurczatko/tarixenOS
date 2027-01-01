@@ -6,6 +6,7 @@
 */
 
 #include <drivers/acpi/acpi.h>
+#include <kernel/memory/paging.h>
 #include <stdint.h>
 
 /* Przyblizony zegar magistrali do przeliczenia ilorazu CPU na MHz (Intel Sandy Bridge+) */
@@ -199,9 +200,9 @@ static void acpi_zeruj_dane(struct acpi_platform_info *d)
    cichego obcinania. */
 static const uint8_t *acpi_map_fizyczny(uint64_t addr, uint32_t rozmiar)
 {
-    (void)rozmiar;
     if (addr == 0) return 0;
     if (addr > (uint64_t)(uintptr_t)~(uintptr_t)0) return 0;
+    if (paging_map_identity_range((uint32_t)addr, rozmiar) != 0) return 0;
     return (const uint8_t *)(uintptr_t)addr;
 }
 
@@ -227,6 +228,7 @@ static int acpi_waliduj_sdt(const uint8_t *t, const char *sygnatura)
     }
     len = rd32(t + 4);
     if (len < 36 || len > 0x1000000U) return 0;
+    if (paging_map_identity_range((uint32_t)(uintptr_t)t, len) != 0) return 0;
     return acpi_sprawdz_sume_kontrolna(t, len) == 0;
 }
 

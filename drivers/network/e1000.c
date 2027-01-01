@@ -6,6 +6,7 @@
 */
 
 #include <drivers/network/e1000.h>
+#include <kernel/memory/paging.h>
 
 #define PCI_CONFIG_ADDRESS 0xCF8
 #define PCI_CONFIG_DATA 0xCFC
@@ -91,9 +92,11 @@ static int e1000_find_device(void)
 
             uint32_t bar0 = pci_read32((uint8_t)bus, slot, 0, 0x10);
             if (bar0 == 0 || bar0 == 0xFFFFFFFF || (bar0 & 1)) return 0;
+            uint32_t mmio_base = bar0 & 0xFFFFFFF0U;
+            if (paging_map_identity_range(mmio_base, 0x6000U) != 0) return 0;
             uint32_t command = pci_read32((uint8_t)bus, slot, 0, 0x04);
             pci_write32((uint8_t)bus, slot, 0, 0x04, command | 0x00000006);
-            registers = (volatile uint8_t *)(bar0 & 0xFFFFFFF0);
+            registers = (volatile uint8_t *)mmio_base;
             return 1;
         }
     }

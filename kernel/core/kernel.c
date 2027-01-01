@@ -220,6 +220,7 @@ void __attribute__((section(".text.entry"))) kernel_main(void)
     kprint("[system] zainstalowano GDT\n");
     idt_install();
     kprint("[system] zainstalowano IDT\n");
+    paging_init();
 
     __asm__ volatile ("fninit" ::: "memory");
     uint32_t cr0_val;

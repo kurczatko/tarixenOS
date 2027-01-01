@@ -7,6 +7,7 @@
 
 #include <drivers/acpi/acpi_sleep.h>
 #include <drivers/acpi/acpi.h>
+#include <kernel/memory/paging.h>
 #include <stdint.h>
 
 extern "C" {
@@ -517,6 +518,7 @@ static int s_sig_eq(const uint8_t *p, const char *sig)
 static const uint8_t *s_map_phys(uint64_t addr)
 {
     if (addr == 0 || addr > 0xFFFFFFFFULL) return 0;
+    if (paging_map_identity_range((uint32_t)addr, 64U) != 0) return 0;
     return (const uint8_t *)(uintptr_t)addr;
 }
 
@@ -526,6 +528,7 @@ static int s_valid_sdt(const uint8_t *t, const char *sig)
     if (sig && !s_sig_eq(t, sig)) return 0;
     uint32_t len = s_rd32(t + 4);
     if (len < 36 || len > 0x1000000U) return 0;
+    if (paging_map_identity_range((uint32_t)(uintptr_t)t, len) != 0) return 0;
     return s_checksum(t, len) == 0;
 }
 

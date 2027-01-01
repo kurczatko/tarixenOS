@@ -1001,6 +1001,7 @@ void odswiez_fragment_widoku(int x, int y, int szerokosc, int wysokosc)
                 hal_gfx_putpixel((uint32_t)px, (uint32_t)py, obraz[(uint32_t)py * EKRAN_SZEROKOSC + (uint32_t)px]);
             }
         }
+        narysuj_kursor_bitmapa(kursor_x, kursor_y);
         return;
     }
     if (x < 0) {
@@ -1042,6 +1043,7 @@ void odswiez_widok(void)
             for (int x = 0; x < EKRAN_SZEROKOSC; x++)
                 hal_gfx_putpixel((uint32_t)x, (uint32_t)y, obraz[offset + x]);
         }
+        narysuj_kursor_bitmapa(kursor_x, kursor_y);
         return;
     }
     if (framebuffer_ma_szybki_format()) {

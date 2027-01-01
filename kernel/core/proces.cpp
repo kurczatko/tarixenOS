@@ -1295,14 +1295,15 @@ static void schedule_cpu(uint32_t cpu, int yield) {
 
         if (cur_runnable && expired && cur->time_slice == 0) cur->time_slice = time_slice_for(cur);
 
-        if (next && cur_runnable && !cur_is_idle && mig == NO_CPU) {
+        if ((next || (idle && expired)) && cur_runnable && !cur_is_idle && mig == NO_CPU) {
             /* CAS: nie wskrzeszamy zadania zabitego w miedzyczasie przez inny CPU */
             if (state_cas(cur, PROCES_RUNNING, PROCES_READY)) runq_enqueue_locked(cur, cpu);
         }
         tlock_unlock(&rq->lock);
     }
 
-    if (!next && (!cur_runnable || cur_is_idle || mig != NO_CPU)) {
+    if (!next && (!cur_runnable || cur_is_idle || mig != NO_CPU ||
+                  (cur_runnable && expired && !cur_is_idle))) {
         next = sched_claim(balance_pull(cpu));
         if (!next && !cur_is_idle && idle) {
             next = idle;
@@ -1646,6 +1647,13 @@ static int proces_kill(uint32_t pid, uint32_t cpu) {
 
     struct proces_ext *e = ext_of(p);
     int was_current = (current_cpu[cpu] == p);
+    struct okno *windows[MAX_OKNA_PROCESU + 1U];
+    uint32_t window_count = 0;
+    if (p->window && p->window->otwarte) windows[window_count++] = p->window;
+    for (uint32_t i = 0; i < MAX_OKNA_PROCESU; i++) {
+        if (p->okna[i].otwarte && &p->okna[i] != p->window)
+            windows[window_count++] = &p->okna[i];
+    }
     if (p->kernel_stack && (p->state == PROCES_BLOCKED || p->state == PROCES_SLEEPING)) {
         wait_remove_any_locked(p);
     }
@@ -1656,6 +1664,11 @@ static int proces_kill(uint32_t pid, uint32_t cpu) {
     }
     state_set(p, PROCES_TERMINATED);           /* od teraz nikt go nie wstawi ani nie przejmie */
     sched_try_dequeue(p);
+    tlock_unlock(&waitq_lock);
+
+    for (uint32_t i = 0; i < window_count; i++) okno_zamknij(windows[i]);
+
+    tlock_lock(&waitq_lock);
     __atomic_store_n(&p->pid, 0, __ATOMIC_RELEASE);
     __atomic_fetch_sub(&process_count, 1U, __ATOMIC_SEQ_CST);
     tlock_unlock(&waitq_lock);
@@ -1933,7 +1946,11 @@ uint32_t *proces_klonuj_page_directory(void) {
 
     for (int i = 0; i < 1024; i++) new_dir[i] = 0;
 
-    for (int i = 0; i < 256; i++) new_dir[i] = kernel_dir[i];
+    for (int i = 0; i < 256; i++) {
+        if ((uint32_t)i < (USER_MEM_START >> 22) ||
+            (uint32_t)i >= ((USER_MEM_END + 0x3FFFFFU) >> 22))
+            new_dir[i] = kernel_dir[i];
+    }
 
     uint32_t *user_pt = (uint32_t *)oom_alloc_frame();
     if (!user_pt) { paging_free_frame(new_dir); return 0; }
