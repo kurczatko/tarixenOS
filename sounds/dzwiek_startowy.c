@@ -1,36 +1,19 @@
 #include <drivers/sound/pcspeaker.h>
-
-/* Para nut o tej samej wysokosci, rozstrojonych o 3 Hz: daje falowanie
- * (pseudo-vibrato) na glosniku, ktory nie ma regulacji glosnosci. */
-#define SHIM(f, ms) { (f), (ms) / 2 }, { (f) + 3, (ms) - (ms) / 2 }
-
-/* Nuty: Bb4=466  Eb5=622  F5=698  G5=784  Bb5=932  Eb4=311 */
 static const pcspk_note melody[] = {
-    { 0, 400 },                                   /* cisza na wstep */
+    /* wejscie w gore */
+    {  622, 120 }, {  784, 120 }, {  932, 120 }, { 1245, 360 },
+    {    0,  80 },
 
-    /* rozlozony akord w gore, coraz krotsze odstepy */
-    { 466, 160 }, { 622, 160 }, { 698, 160 }, { 932, 240 },
-    { 0, 80 },
+    /* spokojna odpowiedz */
+    { 1047, 180 }, {  932, 180 }, {  784, 180 }, {  932, 360 },
+    {    0,  80 },
 
-    /* pierwsze trzymane dzwieki z falowaniem */
-    SHIM(622, 900),
-    SHIM(698, 500),
-    { 0, 140 },
+    /* final */
+    {  622, 100 }, {  784, 100 }, {  932, 100 }, { 1245, 600 },
 
-    /* opadajaca fraza */
-    { 932, 260 }, { 784, 260 }, { 698, 340 },
-    SHIM(622, 1100),
-    { 0, 100 },
-
-    /* tremolo na Bb4 - "oddech" przed koncem */
-    { 466, 140 }, { 0, 60 },
-    { 466, 110 }, { 0, 60 },
-    { 466, 80 },  { 0, 40 },
-    { 466, 50 },  { 0, 40 },
-
-    /* koncowy akord: niski Eb trzymany z falowaniem, potem cisza */
-    SHIM(311, 2000),
-    { 0, 300 },
+    /* echo */
+    {    0,  90 }, { 1245,  60 },
+    {    0, 130 }, { 1245,  40 },
 };
 
 void dzwiek_startowy(void) {
