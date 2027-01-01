@@ -89,6 +89,10 @@ void okno_odrysuj_dolny_pas(void);
 #define POPUP_POZ_H      22
 #define POPUP_NAGL_H     20
 
+/* ramka przeciagania w trybie klasycznym: kreski czarne i biale, na przemian */
+#define RAMKA_GRUBOSC    2     /* grubosc konturu w px */
+#define RAMKA_KRESKA     5     /* dlugosc jednej kreski (czarnej lub bialej) w px */
+
 /* 1 = dwa przebiegi rozmycia tresci okna (jak dawniej), 0 = jeden przebieg.
  * Drugi przebieg wplywa na ok. 12% koloru tresci, wiec praktycznie go nie widac,
  * a kosztuje tyle co pierwszy. */
@@ -129,6 +133,10 @@ static struct okno *popup_okno;     /* okno, ktorego dotyczy menu */
 static int popup_strona;            /* strona wypelniana przez wybor okna */
 static struct okno *popup_pozycje[POPUP_MAKS_POZ];
 static int popup_n;
+
+/* kontur przeciagania (tryb klasyczny): gdzie aktualnie lezy przerywana ramka */
+static int ramka_aktywna;
+static int ramka_x, ramka_y, ramka_w, ramka_h;
 
 static struct okno *okno_z_listy(int indeks)
 {
@@ -992,6 +1000,81 @@ int okno_obsluz_klikniecie(int x, int y)
     if (trafione->obsluz_klik) trafione->obsluz_klik(x - trafione->x, y - trafione->y);
     return 1;
 }
+/* poziome kreski konturu: leza na gornej lub dolnej krawedzi */
+static void ramka_kreski_poziome(int x, int y, int w)
+{
+    for (int i = 0; i < w; i += RAMKA_KRESKA) {
+        int d = w - i < RAMKA_KRESKA ? w - i : RAMKA_KRESKA;
+        uint32_t kolor = ((i / RAMKA_KRESKA) & 1) ? K95_BIALY : K95_CZARNY;
+        k_prost(x + i, y, d, RAMKA_GRUBOSC, kolor);
+    }
+}
+
+/* pionowe kreski konturu: leza na lewej lub prawej krawedzi */
+static void ramka_kreski_pionowe(int x, int y, int h)
+{
+    for (int i = 0; i < h; i += RAMKA_KRESKA) {
+        int d = h - i < RAMKA_KRESKA ? h - i : RAMKA_KRESKA;
+        uint32_t kolor = ((i / RAMKA_KRESKA) & 1) ? K95_BIALY : K95_CZARNY;
+        k_prost(x, y + i, RAMKA_GRUBOSC, d, kolor);
+    }
+}
+
+/* rysuje przerywany kontur prostokata w buforze (bez odswiezania ekranu) */
+static void ramka_rysuj_kontur(int x, int y, int w, int h)
+{
+    ramka_kreski_poziome(x, y, w);
+    ramka_kreski_poziome(x, y + h - RAMKA_GRUBOSC, w);
+    ramka_kreski_pionowe(x, y, h);
+    ramka_kreski_pionowe(x + w - RAMKA_GRUBOSC, y, h);
+}
+
+/* odtwarza scene pod czterema paskami konturu; wnetrze zostaje nietkniete */
+static void ramka_przywroc_tlo(int x, int y, int w, int h)
+{
+    int g = RAMKA_GRUBOSC;
+    odrysuj_okna_w_obszarze(x, y, w, g, 0);
+    odrysuj_okna_w_obszarze(x, y + h - g, w, g, 0);
+    odrysuj_okna_w_obszarze(x, y + g, g, h - 2 * g, 0);
+    odrysuj_okna_w_obszarze(x + w - g, y + g, g, h - 2 * g, 0);
+    odswiez_fragment_widoku(x, y, w, h);
+}
+
+/* przesuwa kontur na nowe miejsce (lub zmienia podglad krawedzi) */
+static void okno_przeciagnij_ramka(struct okno *okno, int nx, int ny, int cel)
+{
+    int w = okno->szerokosc;
+    int h = okno->wysokosc;
+
+    if (cel != snap_cel) {
+        /* zmiana podgladu krawedzi: pelne odswiezenie kasuje stary kontur,
+         * wiec kontur trzeba narysowac od nowa */
+        snap_cel = cel;
+        odswiez_obszar(0, PASEK_GORNY_WYSOKOSC, EKRAN_SZEROKOSC,
+                       OKNA_DOL_MAKS - PASEK_GORNY_WYSOKOSC);
+        ramka_aktywna = 1;
+        ramka_x = nx;
+        ramka_y = ny;
+        ramka_w = w;
+        ramka_h = h;
+        ramka_rysuj_kontur(nx, ny, w, h);
+        odswiez_fragment_widoku(nx, ny, w, h);
+        return;
+    }
+
+    if (ramka_aktywna && nx == ramka_x && ny == ramka_y) return;
+
+    if (ramka_aktywna)
+        ramka_przywroc_tlo(ramka_x, ramka_y, ramka_w, ramka_h);
+
+    ramka_aktywna = 1;
+    ramka_x = nx;
+    ramka_y = ny;
+    ramka_w = w;
+    ramka_h = h;
+    ramka_rysuj_kontur(nx, ny, w, h);
+    odswiez_fragment_widoku(nx, ny, w, h);
+}
 
 static void split_przesun_granice(int x)
 {
@@ -1086,6 +1169,12 @@ void okno_obsluz_ruch(int x, int y)
             ny = OKNA_DOL_MAKS - aktywne_okno->wysokosc;
         if (ny < PASEK_GORNY_WYSOKOSC) ny = PASEK_GORNY_WYSOKOSC;
 
+        /* tryb klasyczny: okno stoi, po ekranie przesuwa sie tylko kontur */
+        if (tryb_klasyczny) {
+            okno_przeciagnij_ramka(aktywne_okno, nx, ny, cel);
+            return;
+        }
+
         if (nx == aktywne_okno->x && ny == aktywne_okno->y && cel == snap_cel) return;
 
         int stare_x = aktywne_okno->x;
@@ -1130,6 +1219,9 @@ void okno_zakoncz_przeciaganie(void)
 {
     int cel = snap_cel;
     int bylo_przeciaganie = przeciaganie;
+    int ramka = ramka_aktywna;
+    int rx = ramka_x;
+    int ry = ramka_y;
 
     if (!przeciaganie && !zmienianie_rozmiaru && !przeciaganie_dzielnika) return;
 
@@ -1137,8 +1229,15 @@ void okno_zakoncz_przeciaganie(void)
     zmienianie_rozmiaru = 0;
     przeciaganie_dzielnika = 0;
     snap_cel = KAFEL_BRAK;
+    ramka_aktywna = 0;
 
     if (!aktywne_okno || !aktywne_okno->otwarte) return;
+
+    /* tryb klasyczny: dopiero po puszczeniu okno trafia pod kontur */
+    if (bylo_przeciaganie && tryb_klasyczny && ramka && !cel) {
+        aktywne_okno->x = rx;
+        aktywne_okno->y = ry;
+    }
 
     if (bylo_przeciaganie && cel && !aktywne_okno->pelnoekranowy) {
         /* "przywroc" ma wracac tam, skad zaczelismy ciagnac */
@@ -1561,6 +1660,7 @@ void okno_dopasuj_do_trybu(void)
     int maks_h = OKNA_DOL_MAKS - PASEK_GORNY_WYSOKOSC;
     popup_typ = POPUP_BRAK;
     snap_cel = KAFEL_BRAK;
+    ramka_aktywna = 0;
     for (int i = 0; i < liczba_okien; i++) {
         struct okno *o = okno_z_listy(i);
         if (!o || !o->otwarte) continue;
