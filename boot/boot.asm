@@ -98,6 +98,8 @@ video_mode_setup:
     jmp protected_mode_start
 
 stage2_load:
+    call bios_clear
+    call bios_print_badge
     mov si, boot_loading_message
     call bios_print
     xor ax, ax
@@ -194,6 +196,7 @@ kernel_loaded:
 
     cmp byte [cd_boot], 0
     je .live_image_loaded
+    call bios_print_badge
     mov si, live_image_message
     call bios_print
     mov word [sectors_left], LIVE_IMAGE_SECTORS
@@ -265,8 +268,83 @@ bios_print:
 .done:
     ret
 
+bios_print_badge:
+    push ax
+    push bx
+    push dx
+    mov ah, 0x03
+    xor bh, bh
+    int 0x10
+    mov [bios_cursor_row], dh
+    mov [bios_cursor_col], dl
+    mov al, '['
+    mov bl, 0x07
+    call bios_put_char
+    mov al, 'O'
+    mov bl, 0x0A
+    call bios_put_char
+    mov al, 'K'
+    mov bl, 0x0A
+    call bios_put_char
+    mov al, ' '
+    mov bl, 0x07
+    call bios_put_char
+    mov al, ']'
+    mov bl, 0x07
+    call bios_put_char
+    mov ah, 0x02
+    xor bh, bh
+    mov dh, [bios_cursor_row]
+    mov dl, [bios_cursor_col]
+    int 0x10
+    pop dx
+    pop bx
+    pop ax
+    ret
+
+bios_put_char:
+    push ax
+    push bx
+    push cx
+    push dx
+    mov [bios_char], al
+    mov [bios_attr], bl
+    mov ah, 0x02
+    xor bh, bh
+    mov dh, [bios_cursor_row]
+    mov dl, [bios_cursor_col]
+    int 0x10
+    mov al, [bios_char]
+    mov bl, [bios_attr]
+    mov ah, 0x09
+    mov cx, 1
+    xor bh, bh
+    int 0x10
+    inc byte [bios_cursor_col]
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    ret
+
+bios_clear:
+    mov ax, 0x0600
+    mov bh, 0x07
+    xor cx, cx
+    mov dx, 0x184F
+    int 0x10
+    mov ah, 0x02
+    xor bh, bh
+    xor dx, dx
+    int 0x10
+    ret
+
 boot_loading_message db 'TarixenOS: ladowanie systemu...', 13, 10, 0
 live_image_message db 'TarixenOS: kopiowanie obrazu do RAM...', 13, 10, 0
+bios_cursor_row db 0
+bios_cursor_col db 0
+bios_char db 0
+bios_attr db 0
 
 dest_addr      dd 0
 sectors_left   dw 0
