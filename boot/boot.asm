@@ -91,7 +91,15 @@ times 510 - ($ - $$) db 0
 dw 0xAA55
 
 stage2:
+    jmp stage2_load
+
+video_mode_setup:
 %include "graphics/vesa.asm"
+    jmp protected_mode_start
+
+stage2_load:
+    mov si, boot_loading_message
+    call bios_print
     xor ax, ax
     mov es, ax
 
@@ -174,10 +182,10 @@ read_kernel_loop:
 kernel_loaded:
     cmp byte [cd_boot], 0
     je .mark_disk_boot
-    mov word [0x0500], 0x4C49
+    mov word [0x0600], 0x4C49
     jmp .boot_mode_marked
 .mark_disk_boot:
-    mov word [0x0500], 0
+    mov word [0x0600], 0
 .boot_mode_marked:
     in al, 0x92
     or al, 2
@@ -186,6 +194,8 @@ kernel_loaded:
 
     cmp byte [cd_boot], 0
     je .live_image_loaded
+    mov si, live_image_message
+    call bios_print
     mov word [sectors_left], LIVE_IMAGE_SECTORS
     mov dword [dest_addr], LIVE_IMAGE_BASE
     mov dword [dap_lba_low], ISO_IMAGE_LBA
@@ -232,6 +242,9 @@ kernel_loaded:
     jmp .live_image_loop
 
 .live_image_loaded:
+    jmp video_mode_setup
+
+protected_mode_start:
     lgdt [gdt_descriptor]
 
     mov eax, cr0
@@ -240,6 +253,20 @@ kernel_loaded:
     jmp dword CODE_SEG:protected_mode
 
 ; dane
+
+bios_print:
+    lodsb
+    test al, al
+    jz .done
+    mov ah, 0x0E
+    mov bx, 0x0007
+    int 0x10
+    jmp bios_print
+.done:
+    ret
+
+boot_loading_message db 'TarixenOS: ladowanie systemu...', 13, 10, 0
+live_image_message db 'TarixenOS: kopiowanie obrazu do RAM...', 13, 10, 0
 
 dest_addr      dd 0
 sectors_left   dw 0

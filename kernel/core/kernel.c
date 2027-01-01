@@ -240,7 +240,7 @@ void __attribute__((section(".text.entry"))) kernel_main(void)
     }
 
     uint16_t boot_mode;
-    __asm__ volatile ("movw 0x0500, %0" : "=r"(boot_mode));
+    __asm__ volatile ("movw 0x0600, %0" : "=r"(boot_mode));
     plyty_init();
     if (boot_mode == 0x4C49) {
         if (fs_mount_live_ramdisk() == 0) {
