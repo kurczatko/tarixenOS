@@ -2018,11 +2018,23 @@ static void browser_fetch_now(void)
     okno_narysuj(&browser_window);
 }
 
+/* Cale ladowanie (DNS, polaczenie, TLS, dane, obrazki) ma wspolny limit. */
+static void browser_fetch_job(void)
+{
+    net_limit_begin();
+    browser_fetch_now();
+    if (net_limit_expired()) {
+        set_status("Przekroczono 10 s: blad lub niepelna strona");
+        okno_narysuj(&browser_window);
+    }
+    net_limit_end();
+}
+
 /* Zleca pobieranie w tle; z wnetrza pobierania (np. JS) dziala od razu. */
 static void browser_fetch(void)
 {
     if (net_task_inside()) { browser_fetch_now(); return; }
-    net_task_start(browser_fetch_now);
+    net_task_start(browser_fetch_job);
 }
 
 /* Czy pobieranie trwa, a pytajacy jest spoza niego. */

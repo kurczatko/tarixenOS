@@ -24,11 +24,15 @@ int net_tcp_send(struct net_tcp_connection *connection, const uint8_t *data, uin
 int net_tcp_receive(struct net_tcp_connection *connection, uint8_t *data, uint16_t capacity,
                     uint32_t attempts);
 void net_tcp_close(struct net_tcp_connection *connection);
-
 int net_task_start(void (*job)(void));
 void net_task_run(void);
 void net_task_yield(void);
 int net_task_busy(void);
 int net_task_inside(void);
+
+/* wspolny limit 10 s na cale ladowanie strony */
+void net_limit_begin(void);
+void net_limit_end(void);
+int net_limit_expired(void);
 
 #endif

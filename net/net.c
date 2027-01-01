@@ -47,9 +47,28 @@ extern void intel_82578dc_set_callbacks(int (*)(const void *, uint16_t), int (*)
 #define IP_UDP 17
 #define IP_TCP 6
 #define LOCAL_PORT 49152
-#define NET_WAIT_POLLS 50000000
 #define NET_TIMEOUT_TICKS 500    /* 5 s przy 100 Hz */
 #define NET_IDLE_TICKS    1000   /* 10 s bez danych */
+#define NET_RETRY_TICKS   200    /* ARP/DNS: 2 s na probe */
+#define NET_ATTEMPTS      4
+#define NET_LIMIT_TICKS   1000   /* 10 s na cale ladowanie strony */
+
+static uint32_t limit_start;
+static int limit_on;
+
+void net_limit_begin(void) { limit_start = timer_ticks_get(); limit_on = 1; }
+void net_limit_end(void)   { limit_on = 0; }
+
+int net_limit_expired(void)
+{
+    return limit_on && timer_ticks_get() - limit_start >= NET_LIMIT_TICKS;
+}
+
+/* Czy petla moze czekac dalej: limit etapu i limit calego ladowania. */
+static int net_waiting(uint32_t start, uint32_t ticks)
+{
+    return !net_limit_expired() && timer_ticks_get() - start < ticks;
+}
 
 /* ---- pobieranie na osobnym stosie (przelaczanie kooperacyjne) ---- */
 extern void wlokno_przelacz(void **save_sp, void *new_sp);
@@ -173,13 +192,15 @@ static void send_arp_request(const uint8_t target[4])
 
 static int resolve_arp(const uint8_t target[4], uint8_t result[6])
 {
-    send_arp_request(target);
-    for (uint32_t start = timer_ticks_get(); timer_ticks_get() - start < NET_TIMEOUT_TICKS; ) {
+    for (int attempt = 0; attempt < NET_ATTEMPTS; attempt++) {
+    send_arp_request(target);   /* ponawiaj, ramka mogla zginac */
+    for (uint32_t start = timer_ticks_get(); net_waiting(start, NET_RETRY_TICKS); ) {
         int length = net_rx(frame, sizeof(frame));
         if (length < 42 || read16(frame + 12) != ETH_ARP) continue;
         if (read16(frame + 20) == 2 && equal_bytes(frame + 38, local_ip, 4) && equal_bytes(frame + 28, target, 4)) {
             copy_bytes(result, frame + 22, 6); return 1;
         }
+    }
     }
     return 0;
 }
@@ -254,7 +275,7 @@ static int __attribute__((unused)) dhcp_configure(void)
     uint8_t offered[4] = {0,0,0,0};
     uint8_t server[4] = {0,0,0,0};
     int got_offer = 0;
-    for (uint32_t tries = 0; tries < NET_WAIT_POLLS && !got_offer; tries++) {
+    for (uint32_t start = timer_ticks_get(); !got_offer && net_waiting(start, NET_TIMEOUT_TICKS); ) {
         int length = net_receive_fn(frame, sizeof(frame));
         if (length < 14 + 20 + 8 + 240 || read16(frame + 12) != ETH_IPV4 || frame[23] != IP_UDP) continue;
         uint8_t *udp = frame + 34;
@@ -278,7 +299,7 @@ static int __attribute__((unused)) dhcp_configure(void)
     dhcp[p++] = 255;
     make_udp_packet(frame, broadcast_mac, zero_ip, broadcast_ip, 68, 67, dhcp, (uint16_t)p);
 
-    for (uint32_t start = timer_ticks_get(); timer_ticks_get() - start < NET_TIMEOUT_TICKS; ) {
+    for (uint32_t start = timer_ticks_get(); net_waiting(start, NET_TIMEOUT_TICKS); ) {
         int length = net_receive_fn(frame, sizeof(frame));
         if (length < 14 + 20 + 8 + 240 || read16(frame + 12) != ETH_IPV4 || frame[23] != IP_UDP) continue;
         uint8_t *udp = frame + 34;
@@ -443,12 +464,14 @@ static int dns_resolve(const char *host, uint8_t address[4])
     if (parse_ip_address(host, address)) return 1;
     uint8_t query[512];
     uint8_t dns_mac[6];
-    uint16_t identifier = 0x4A31;
+    static uint16_t next_identifier = 0x4A31;
+    uint16_t identifier = next_identifier++;   /* spozniona stara odpowiedz nie pasuje */
     uint16_t query_length = build_dns_query(query, host, identifier);
     if (!query_length) return 0;
     if (!resolve_next_hop(dns_ip, dns_mac)) return 0;
+    for (int attempt = 0; attempt < NET_ATTEMPTS; attempt++) {
     make_udp_packet(frame, dns_mac, local_ip, dns_ip, 53000, 53, query, query_length);
-    for (uint32_t start = timer_ticks_get(); timer_ticks_get() - start < NET_TIMEOUT_TICKS; ) {
+    for (uint32_t start = timer_ticks_get(); net_waiting(start, NET_RETRY_TICKS); ) {
         int length = net_rx(frame, sizeof(frame));
         if (length < 14 + 20 + 8 + 12 || read16(frame + 12) != ETH_IPV4 || frame[23] != IP_UDP) continue;
         uint8_t *udp = frame + 34;
@@ -475,6 +498,7 @@ static int dns_resolve(const char *host, uint8_t address[4])
             if (type == 1 && klass == 1 && data_length == 4) { copy_bytes(address, answer + p, 4); return 1; }
             p += data_length;
         }
+    }
     }
     return 0;
 }
@@ -510,7 +534,7 @@ static int tcp_wait(uint8_t *packet, uint8_t **tcp_out, uint16_t *payload_length
         *payload_length = ip_length - 20 - header_length;
         *tcp_out = tcp;
         return length;
-    } while (timer_ticks_get() - start < timeout_ticks);
+    } while (!net_limit_expired() && timer_ticks_get() - start < timeout_ticks);
     return 0;
 }
 
@@ -534,9 +558,9 @@ int net_tcp_connect(struct net_tcp_connection *connection, const char *host, uin
     connection->sequence++;
     make_tcp_packet(frame, connection->remote_mac, connection->remote_ip, connection->local_port, port,
                     connection->sequence, connection->acknowledgement, 0x10, 0, 0);
-    for (uint32_t tries = 0; tries < 1000000000; tries++) {
-        if ((tries & 0x3FF) == 0) { __asm__ volatile("pause" ::: "memory"); }
+    for (uint32_t start = timer_ticks_get(); net_waiting(start, NET_TIMEOUT_TICKS); ) {
         if (net_send_fn(frame, 54)) break;
+        net_task_yield();
     }
     connection->connected = 1;
     return 1;
@@ -549,9 +573,9 @@ int net_tcp_send(struct net_tcp_connection *connection, const uint8_t *data, uin
     make_tcp_packet(frame, connection->remote_mac, connection->remote_ip, connection->local_port,
                     connection->remote_port, connection->sequence, connection->acknowledgement, 0x18, data, length);
     packet_length = (uint16_t)(14 + 20 + 20 + length);
-    for (uint32_t tries = 0; tries < 1000000000; tries++) {
-        if ((tries & 0x3FF) == 0) { __asm__ volatile("pause" ::: "memory"); }
+    for (uint32_t start = timer_ticks_get(); net_waiting(start, NET_TIMEOUT_TICKS); ) {
         if (net_send_fn(frame, packet_length)) break;
+        net_task_yield();
     }
     connection->sequence += length;
     return 1;
@@ -563,7 +587,7 @@ int net_tcp_receive(struct net_tcp_connection *connection, uint8_t *data, uint16
     uint16_t payload_length;
     if (!connection || !connection->connected || !data || !capacity) return -1;
     (void)attempts;   /* zamiast liczby prob obowiazuje limit czasu */
-    for (uint32_t start = timer_ticks_get(); timer_ticks_get() - start < NET_IDLE_TICKS; ) {
+    for (uint32_t start = timer_ticks_get(); net_waiting(start, NET_IDLE_TICKS); ) {
         int length = tcp_wait(frame, &tcp, &payload_length, connection->remote_ip, connection->remote_port,
                               connection->local_port, 0);
         if (!length) continue;
@@ -673,7 +697,7 @@ int net_http_request(const char *method, const char *host, uint16_t port, const 
     uint32_t used = 0;
     uint8_t finished = 0;
     uint32_t last_data = timer_ticks_get();
-    while (!finished && used + 1 < capacity) {
+    while (!finished && used + 1 < capacity && !net_limit_expired()) {
         int length = tcp_wait(frame, &tcp, &payload_length, remote_ip, port, local_port, 0);
         if (!length) {
             if (timer_ticks_get() - last_data > NET_IDLE_TICKS) break;
@@ -698,6 +722,7 @@ int net_http_request(const char *method, const char *host, uint16_t port, const 
         if ((flags & 0x04) || acknowledgement > tcp_sequence + 4096) break;
     }
     response[used] = 0;
+    if (!used) return -4;   /* serwer nic nie przyslal */
     return (int)used;
 }
 
