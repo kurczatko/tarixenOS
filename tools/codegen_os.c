@@ -13,6 +13,7 @@ static uint8_t cg_heap[131072];
 static int cg_heap_pos = 0;
 
 static void *cg_os_malloc(int rozmiar) {
+    if (rozmiar <= 0 || rozmiar > (int)sizeof(cg_heap) - cg_heap_pos) return 0;
     void *p = cg_heap + cg_heap_pos;
     cg_heap_pos += rozmiar;
     return p;
@@ -23,19 +24,20 @@ static void __attribute__((unused)) cg_os_free(void *p) {
 }
 
 void cg_init(cg_t *cg) {
+    cg_heap_pos = 0;
     for (int i = 0; i < (int)sizeof(*cg) / 4; i++) ((uint32_t *)cg)[i] = 0;
     cg->code_cap = 65536; cg->code = cg_os_malloc(cg->code_cap);
     cg->rodata_cap = 65536; cg->rodata = cg_os_malloc(cg->rodata_cap);
+    if (!cg->code || !cg->rodata) {
+        cg->errors++;
+        return;
+    }
     cg->stack_depth = 0;
     cg->label_counter = 0;
 }
 
 void cg_emit(cg_t *cg, uint8_t b) {
-    if (cg->code_size >= cg->code_cap) {
-        uint8_t *nowy = cg_os_malloc(cg->code_cap * 2);
-        for (int i = 0; i < cg->code_size; i++) nowy[i] = cg->code[i];
-        cg->code_cap *= 2; cg->code = nowy;
-    }
+    if (cg->code_size >= cg->code_cap) { cg->errors++; return; }
     cg->code[cg->code_size++] = b;
 }
 
@@ -76,9 +78,8 @@ int cg_find_var(cg_t *cg, const char *name) {
 int cg_add_rodata(cg_t *cg, const char *s, int len) {
     int off = cg->rodata_size;
     if (cg->rodata_size + len + 1 > cg->rodata_cap) {
-        uint8_t *nowy = cg_os_malloc(cg->rodata_cap * 2);
-        for (int i = 0; i < cg->rodata_size; i++) nowy[i] = cg->rodata[i];
-        cg->rodata_cap *= 2; cg->rodata = nowy;
+        cg->errors++;
+        return -1;
     }
     for (int i = 0; i < len; i++) cg->rodata[cg->rodata_size + i] = s[i];
     cg->rodata_size += len;

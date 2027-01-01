@@ -10,9 +10,10 @@
 #include <include/printf/kprint.h>
 #include <fs/system_plikow.h>
 #include <kernel/loader/loader.h>
+#include <kernel/memory/paging.h>
 #include <include/printf/types.h>
 
-#define BASE_ADDR 0x00100000
+#define BASE_ADDR USER_MEM_START
 #define SYSCALL_OKNO_STWORZ 6
 #define SYSCALL_TEKST_RYSUJ 5
 #define SYSCALL_OKNO_RYSUJ 7
@@ -36,6 +37,8 @@ static uint8_t cc_heap[262144];
 static int cc_heap_pos = 0;
 
 static void *cc_os_malloc(int rozmiar) {
+    cc_heap_pos = (cc_heap_pos + 3) & ~3;
+    if (rozmiar <= 0 || rozmiar > (int)sizeof(cc_heap) - cc_heap_pos) return 0;
     void *p = cc_heap + cc_heap_pos;
     cc_heap_pos += rozmiar;
     return p;
@@ -57,7 +60,17 @@ static void emit_mov_imm(cc_t *cc, uint8_t op, uint32_t imm, int *fix_pos_out) {
 }
 
 static void add_fixup(cc_t *cc, int pos, int off) {
-    if (cc->fix_count >= cc->fix_cap) { cc->fix_cap = cc->fix_cap ? cc->fix_cap * 2 : 16; cc->fixups = cc_os_malloc(cc->fix_cap * sizeof(strfix_t)); }
+    if (cc->fix_count >= cc->fix_cap) {
+        int nowa_pojemnosc = cc->fix_cap ? cc->fix_cap * 2 : 16;
+        strfix_t *nowe = cc_os_malloc(nowa_pojemnosc * (int)sizeof(strfix_t));
+        if (!nowe) {
+            cc_error(cc, "brak pamieci na poprawki ELF");
+            return;
+        }
+        for (int i = 0; i < cc->fix_count; i++) nowe[i] = cc->fixups[i];
+        cc->fixups = nowe;
+        cc->fix_cap = nowa_pojemnosc;
+    }
     cc->fixups[cc->fix_count].pos = pos;
     cc->fixups[cc->fix_count].rodata_off = off;
     cc->fix_count++;
@@ -90,10 +103,7 @@ static void cc_primary(cc_t *cc) {
         int off = cg_add_rodata(&cc->cg, t->str, 0);
         int dlugosc = 0; while (t->str[dlugosc]) dlugosc++;
         off = cg_add_rodata(&cc->cg, t->str, dlugosc);
-        if (cc->fix_count >= cc->fix_cap) { cc->fix_cap = cc->fix_cap ? cc->fix_cap * 2 : 16; cc->fixups = cc_os_malloc(cc->fix_cap * sizeof(strfix_t)); }
-        cc->fixups[cc->fix_count].pos = cc->cg.code_size;
-        cc->fixups[cc->fix_count].rodata_off = off;
-        cc->fix_count++;
+        add_fixup(cc, cc->cg.code_size, off);
         cg_emit(&cc->cg, 0xB8); cg_emit32(&cc->cg, 0);
         lex_next(&cc->lx);
     } else if (t->kind == TOK_LPAREN) {
@@ -303,31 +313,39 @@ static void cc_func(cc_t *cc) {
     cc->in_func=0;
 }
 
+static void elf_zapisz_u32(uint8_t *bufor, uint32_t wartosc) {
+    bufor[0] = (uint8_t)wartosc;
+    bufor[1] = (uint8_t)(wartosc >> 8);
+    bufor[2] = (uint8_t)(wartosc >> 16);
+    bufor[3] = (uint8_t)(wartosc >> 24);
+}
+
 static int zapisz_elf_do_bufora(cg_t *cg, uint8_t *bufor, int max_rozmiar) {
     uint32_t total = cg->code_size + cg->rodata_size;
     if (52 + 32 + total > (uint32_t)max_rozmiar) return -1;
-    uint8_t *p = bufor;
-    for (int i = 0; i < 84; i++) p[i] = 0;
-    p[0]=0x7F; p[1]='E'; p[2]='L'; p[3]='F';
-    p[4]=1; p[5]=1; p[6]=1;
-    p[16]=2; p[17]=0;
-    p[18]=3; p[19]=0;
-    p[24]=1;
-    p[0x18]=0x00; p[0x19]=0x10; p[0x1A]=0x00; p[0x1B]=0x00;
-    p[0x1C]=0x34; p[0x1D]=0x00;
-    p[0x34]=0x04; p[0x35]=0x00;
-    p[0x36]=0x20; p[0x37]=0x00;
-    p[0x38]=0x01; p[0x39]=0x00;
-    p += 52;
-    for (int i = 0; i < 32; i++) p[i] = 0;
-    p[0]=1;
-    p[8]=0x00; p[9]=0x10; p[10]=0x00; p[11]=0x00;
-    p[12]=0x00; p[13]=0x10; p[14]=0x00; p[15]=0x00;
-    p[16]=total&0xFF; p[17]=(total>>8)&0xFF; p[18]=(total>>16)&0xFF; p[19]=(total>>24)&0xFF;
-    p[20]=(total+4096)&0xFF; p[21]=((total+4096)>>8)&0xFF; p[22]=((total+4096)>>16)&0xFF; p[23]=((total+4096)>>24)&0xFF;
-    p[24]=7;
-    p[28]=0x00; p[29]=0x10; p[30]=0x00; p[31]=0x00;
-    p += 32;
+    for (int i = 0; i < 84; i++) bufor[i] = 0;
+    bufor[0] = 0x7F; bufor[1] = 'E'; bufor[2] = 'L'; bufor[3] = 'F';
+    bufor[4] = 1; bufor[5] = 1; bufor[6] = 1;
+    bufor[16] = 2;
+    bufor[18] = 3;
+    elf_zapisz_u32(bufor + 20, 1);
+    elf_zapisz_u32(bufor + 24, BASE_ADDR);
+    elf_zapisz_u32(bufor + 28, 52);
+    bufor[40] = 52;
+    bufor[42] = 32;
+    bufor[44] = 1;
+
+    uint8_t *ph = bufor + 52;
+    elf_zapisz_u32(ph, 1);
+    elf_zapisz_u32(ph + 4, 84);
+    elf_zapisz_u32(ph + 8, BASE_ADDR);
+    elf_zapisz_u32(ph + 12, BASE_ADDR);
+    elf_zapisz_u32(ph + 16, total);
+    elf_zapisz_u32(ph + 20, total + 4096);
+    elf_zapisz_u32(ph + 24, 7);
+    elf_zapisz_u32(ph + 28, 1);
+
+    uint8_t *p = bufor + 84;
     for (int i = 0; i < cg->code_size; i++) p[i] = cg->code[i];
     p += cg->code_size;
     for (int i = 0; i < cg->rodata_size; i++) p[i] = cg->rodata[i];
@@ -335,9 +353,31 @@ static int zapisz_elf_do_bufora(cg_t *cg, uint8_t *bufor, int max_rozmiar) {
 }
 
 int kompiluj_plik(const char *wejsciowa, const char *wyjsciowa) {
+    if (!wejsciowa || !wyjsciowa) return -1;
+    cc_heap_pos = 0;
     char *src = cc_os_malloc(65536 + 1);
-    int len = read_file(wejsciowa, src, 65536);
-    if (len <= 0) { kprint("nie mozna odczytac: %s\n", wejsciowa); return -1; }
+    if (!src) {
+        kprint("brak pamieci na zrodlo: %s\n", wejsciowa);
+        return -1;
+    }
+    int source_size = fs_get_file_size(wejsciowa);
+    if (source_size < 0) {
+        kprint("nie mozna znalezc pliku zrodlowego: %s\n", wejsciowa);
+        return -1;
+    }
+    if (source_size == 0) {
+        kprint("plik zrodlowy jest pusty: %s\n", wejsciowa);
+        return 1;
+    }
+    if (source_size > 65536) {
+        kprint("plik zrodlowy jest za duzy: %s\n", wejsciowa);
+        return -1;
+    }
+    int len = read_file(wejsciowa, src, (uint32_t)source_size);
+    if (len < 0 || len != source_size) {
+        kprint("blad odczytu pliku zrodlowego: %s\n", wejsciowa);
+        return -1;
+    }
     src[len] = 0;
 
     cc_t cc; for (int i = 0; i < (int)sizeof(cc) / 4; i++) ((uint32_t *)&cc)[i] = 0;
@@ -352,9 +392,10 @@ int kompiluj_plik(const char *wejsciowa, const char *wyjsciowa) {
     cg_emit(&cc.cg, 0xCD); cg_emit(&cc.cg, 0x80);
     cg_emit(&cc.cg, 0xF4);
     int main_pos = cc.cg.code_size;
-    uint32_t rel = main_pos - (cc.cg.code_size - 4);
+    uint32_t rel = main_pos - (call_main_pos + 4);
     cc.cg.code[call_main_pos] = rel & 0xFF; cc.cg.code[call_main_pos+1]=(rel>>8)&0xFF; cc.cg.code[call_main_pos+2]=(rel>>16)&0xFF; cc.cg.code[call_main_pos+3]=(rel>>24)&0xFF;
     cc_func(&cc);
+    if (cc.cg.errors) return 1;
     uint32_t rodata_base = BASE_ADDR + cc.cg.code_size;
     for (int i = 0; i < cc.fix_count; i++) {
         uint32_t addr = rodata_base + cc.fixups[i].rodata_off;
@@ -366,7 +407,8 @@ int kompiluj_plik(const char *wejsciowa, const char *wyjsciowa) {
     int elf_size = zapisz_elf_do_bufora(&cc.cg, elf_buf, sizeof(elf_buf));
     if (elf_size < 0) { kprint("elf za duzy\n"); return -1; }
 
-    if (create_file(wyjsciowa, (uint32_t)elf_size) != 0) {
+    if (create_file(wyjsciowa, (uint32_t)elf_size) != 0 &&
+        fs_get_file_size(wyjsciowa) < 0) {
         kprint("nie mozna utworzyc: %s\n", wyjsciowa);
         return -1;
     }
