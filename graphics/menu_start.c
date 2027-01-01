@@ -60,7 +60,7 @@ extern uint32_t *obraz;
 
 #define MENU_X 4
 #define MENU_Y (PASEK_GORNY_WYSOKOSC + 2)
-#define MENU_SZEROKOSC 200
+#define MENU_SZEROKOSC 205
 #define MENU_MARGINES 4
 #define POZYCJA_WYSOKOSC 22
 #define POZYCJA_ODSTEP 2
