@@ -7,11 +7,13 @@
 
 #include <kernel/sys/timer.h>
 #include <kernel/core/proces.h>
+#include <drivers/sound/pcspeaker.h>
 
 static uint32_t g_timer_ticks = 0;
 
 void timer_handler(void) {
     g_timer_ticks++;
+    pcspk_tick();
     proces_tick();
 }
 

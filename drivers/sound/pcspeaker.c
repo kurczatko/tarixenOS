@@ -36,16 +36,52 @@ static inline uint8_t pcspk_inb(uint16_t port) {
     return v;
 }
 
+/* ===================== przerwania ===================== */
+
+#define EFLAGS_IF  (1u << 9)
+
+/* Wylacza przerwania i zwraca poprzedni EFLAGS. */
+static inline uint32_t pcspk_irq_save(void) {
+    uint32_t flags;
+    __asm__ volatile("pushfl; popl %0; cli" : "=r"(flags) : : "memory");
+    return flags;
+}
+
+/* Wlacza przerwania tylko wtedy, gdy byly wlaczone wczesniej. */
+static inline void pcspk_irq_restore(uint32_t flags) {
+    if (flags & EFLAGS_IF) __asm__ volatile("sti" : : : "memory");
+}
+
+/* Stan odtwarzania w tle, wspolny dla kodu i przerwania timera. */
+static const pcspk_note *g_notes = 0;
+static uint32_t g_count = 0;
+static uint32_t g_index = 0;
+static uint32_t g_ticks_left = 0;
+
+static uint32_t pcspk_ms_to_ticks(uint32_t ms) {
+    return (ms + 9) / 10;  /* timer 100Hz -> 10ms na tick */
+}
+
+/* Czeka aktywnie (blokuje). Dziala tez przy wylaczonych przerwaniach. */
 void pcspk_delay_ms(uint32_t ms) {
+    uint32_t flags;
+    __asm__ volatile("pushfl; popl %0" : "=r"(flags));
+
+    if (!(flags & EFLAGS_IF)) {
+        /* timer stoi (np. panika): odczyt portu 0x80 trwa ok. 1 us */
+        for (uint32_t i = 0; i < ms * 1000u; i++) (void)pcspk_inb(0x80);
+        return;
+    }
+
     uint32_t start = timer_ticks_get();
-    uint32_t target_ticks = (ms + 9) / 10;  /* timer 100Hz -> 10ms na tick */
+    uint32_t target_ticks = pcspk_ms_to_ticks(ms);
     while (timer_ticks_get() - start < target_ticks);
 }
 
 /* ===================== API ===================== */
 
 void pcspk_init(void) {
-    pcspk_off();
+    pcspk_stop();
     kprint("[pcspeaker] gotowy\n");
 }
 
@@ -77,20 +113,60 @@ void pcspk_off(void) {
     pcspk_outb(PC_SPEAKER_PORT, v & ~(SPK_GATE_BIT | SPK_DATA_BIT));
 }
 
-/* Pojedynczy dźwięk o zadanej długości. */
+/* Pojedynczy dźwięk o zadanej długości. Blokuje; przerywa melodie w tle. */
 void pcspk_beep(uint32_t freq, uint32_t ms) {
+    pcspk_stop();
     pcspk_on(freq);
     pcspk_delay_ms(ms);
     pcspk_off();
 }
+static void pcspk_start_note(void) {
+    const pcspk_note *n = &g_notes[g_index];
 
-/* Odtwarza sekwencję nut. Nuta z freq = 0 to pauza. */
+    pcspk_on(n->freq);   /* freq = 0 to pauza */
+    g_ticks_left = pcspk_ms_to_ticks(n->ms);
+}
+
+/* Rozpoczyna sekwencje nut w tle i od razu wraca.
+ * Tablica musi istniec do konca odtwarzania (np. static const).
+ * Nowa melodia zastepuje poprzednia. */
 void pcspk_play(const pcspk_note *notes, uint32_t count) {
-    for (uint32_t i = 0; i < count; i++) {
-        if (notes[i].freq) pcspk_on(notes[i].freq);
-        else               pcspk_off();
+    uint32_t flags = pcspk_irq_save();
 
-        pcspk_delay_ms(notes[i].ms);
+    if (!notes || count == 0) {
+        g_notes = 0;
+        pcspk_off();
+    } else {
+        g_notes = notes;
+        g_count = count;
+        g_index = 0;
+        pcspk_start_note();
     }
+
+    pcspk_irq_restore(flags);
+}
+
+void pcspk_stop(void) {
+    uint32_t flags = pcspk_irq_save();
+
+    g_notes = 0;
     pcspk_off();
+
+    pcspk_irq_restore(flags);
+}
+
+/* Wolane z przerwania timera co 10 ms. Nie moze blokowac. */
+void pcspk_tick(void) {
+    if (!g_notes) return;
+    if (g_ticks_left > 1) {
+        g_ticks_left--;
+        return;
+    }
+
+    if (++g_index >= g_count) {
+        g_notes = 0;
+        pcspk_off();
+        return;
+    }
+    pcspk_start_note();
 }
