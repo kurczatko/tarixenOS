@@ -450,6 +450,11 @@ static int konta_utworz(const char *nazwa, const char *haslo, int admin)
     u->aktywny = 1;
     u->admin = admin ? 1 : 0;
 
+    if (fs_is_cdrom()) {
+        liczba++;
+        return UT_OK;
+    }
+
     if (utworz_katalogi(u->katalog_domowy, 0) != 0) return UT_DYSK;
 
     liczba++;

@@ -5,9 +5,12 @@ KERNEL_SECTORS      equ 2048
 KERNEL_START_LBA    equ 126000
 STAGE2_LBA          equ 8
 STAGE2_SECTORS      equ 4
+ISO_IMAGE_LBA       equ 34
 MAX_CHUNK           equ 127          ; max sektorow na jedno wywlanie
 CODE_SEG            equ 0x08
 DATA_SEG            equ 0x10
+LIVE_IMAGE_BASE     equ 0x02800000
+LIVE_IMAGE_SECTORS  equ 32768
 
     jmp short boot_start
     nop
@@ -46,6 +49,19 @@ boot_start:
     mov ss, ax
     mov sp, 0x7C00
     mov [boot_drive], dl
+    cmp dl, 0xE0
+    jae .boot_cd
+    mov si, stage2_dap
+    mov ah, 0x42
+    int 0x13
+    jc disk_error
+    jmp stage2
+
+.boot_cd:
+    mov byte [cd_boot], 1
+    mov word [stage2_dap_count], 1
+    mov word [stage2_dap_buffer_offset], 0x7E00
+    mov dword [stage2_dap_lba_low], ISO_IMAGE_LBA + STAGE2_LBA / 4
     mov si, stage2_dap
     mov ah, 0x42
     int 0x13
@@ -57,13 +73,17 @@ disk_error:
     jmp disk_error
 
 boot_drive db 0
+cd_boot db 0
 
 stage2_dap:
     db 0x10
     db 0
+stage2_dap_count:
     dw STAGE2_SECTORS
+stage2_dap_buffer_offset:
     dw 0x7E00
     dw 0x0000
+stage2_dap_lba_low:
     dd STAGE2_LBA
     dd 0
 
@@ -79,15 +99,26 @@ stage2:
     mov dword [dest_addr], 0x100000
     mov dword [dap_lba_low], KERNEL_START_LBA
     mov dword [dap_lba_high], 0
+    cmp byte [cd_boot], 0
+    je read_kernel_loop
+    mov word [sectors_left], KERNEL_SECTORS / 4
+    mov dword [dap_lba_low], ISO_IMAGE_LBA + KERNEL_START_LBA / 4
 
 read_kernel_loop:
     mov ax, [sectors_left]
     test ax, ax
     jz kernel_loaded
 
+    cmp byte [cd_boot], 0
+    jne .cd_chunk
     cmp ax, MAX_CHUNK
     jbe .chunk_ok
     mov ax, MAX_CHUNK
+    jmp .chunk_ok
+.cd_chunk:
+    cmp ax, 32
+    jbe .chunk_ok
+    mov ax, 32
 .chunk_ok:
     mov [chunk_sectors], ax
     mov [dap_count], ax
@@ -104,9 +135,17 @@ read_kernel_loop:
     mov [dst_base_lo], ax
     shr eax, 16
     mov [dst_base_hi], al
+    shr eax, 8
+    mov [dst_base_top], al
 
     movzx ecx, word [chunk_sectors]
+    cmp byte [cd_boot], 0
+    je .copy_512
+    shl ecx, 10
+    jmp .copy_chunk
+.copy_512:
     shl ecx, 8
+.copy_chunk:
 
     ; kopiowanie z 0x10000 do dest_addr
     xor ax, ax
@@ -119,7 +158,13 @@ read_kernel_loop:
     ; przesuniecie wskaznikow
     movzx eax, word [chunk_sectors]
     add [dap_lba_low], eax
+    cmp byte [cd_boot], 0
+    je .advance_512
+    shl eax, 11                      ; * 2048 bajtow na plycie CD
+    jmp .advance_dest
+.advance_512:
     shl eax, 9                       ; * 512 bajtow
+.advance_dest:
     add [dest_addr], eax
 
     mov ax, [chunk_sectors]
@@ -127,11 +172,66 @@ read_kernel_loop:
     jmp read_kernel_loop
 
 kernel_loaded:
+    cmp byte [cd_boot], 0
+    je .mark_disk_boot
+    mov word [0x0500], 0x4C49
+    jmp .boot_mode_marked
+.mark_disk_boot:
+    mov word [0x0500], 0
+.boot_mode_marked:
     in al, 0x92
     or al, 2
     and al, 0xFE
     out 0x92, al
 
+    cmp byte [cd_boot], 0
+    je .live_image_loaded
+    mov word [sectors_left], LIVE_IMAGE_SECTORS
+    mov dword [dest_addr], LIVE_IMAGE_BASE
+    mov dword [dap_lba_low], ISO_IMAGE_LBA
+    mov dword [dap_lba_high], 0
+
+.live_image_loop:
+    mov ax, [sectors_left]
+    test ax, ax
+    jz .live_image_loaded
+    cmp ax, 32
+    jbe .live_chunk_ok
+    mov ax, 32
+.live_chunk_ok:
+    mov [chunk_sectors], ax
+    mov [dap_count], ax
+    mov dl, [boot_drive]
+    mov si, disk_address_packet
+    mov ah, 0x42
+    int 0x13
+    jc disk_error
+
+    mov eax, [dest_addr]
+    mov [dst_base_lo], ax
+    shr eax, 16
+    mov [dst_base_hi], al
+    shr eax, 8
+    mov [dst_base_top], al
+
+    movzx ecx, word [chunk_sectors]
+    shl ecx, 10
+    xor ax, ax
+    mov es, ax
+    mov si, copy_gdt
+    mov ah, 0x87
+    int 0x15
+    jc disk_error
+
+    movzx eax, word [chunk_sectors]
+    add [dap_lba_low], eax
+    shl eax, 11
+    add [dest_addr], eax
+    mov ax, [chunk_sectors]
+    sub [sectors_left], ax
+    jmp .live_image_loop
+
+.live_image_loaded:
     lgdt [gdt_descriptor]
 
     mov eax, cr0
@@ -173,7 +273,9 @@ dst_base_lo:
 dst_base_hi:
     db 0
     db 0x93
-    dw 0
+    db 0
+dst_base_top:
+    db 0
     dq 0
     dq 0
 

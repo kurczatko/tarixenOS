@@ -20,6 +20,7 @@
 #include <kernel/apps/duszki.h>
 #include <kernel/apps/malowanie.h>
 #include <kernel/apps/telefon.h>
+#include <kernel/apps/installer.h>
 #include <kernel/core/zadania.h>
 #include <graphics/terminal.h>
 #include <graphics/ustawienia.h>
@@ -61,11 +62,11 @@ extern uint32_t *obraz;
 #define MENU_Y (PASEK_GORNY_WYSOKOSC + 2)
 #define MENU_SZEROKOSC 200
 #define MENU_MARGINES 4
-#define POZYCJA_WYSOKOSC 34
-#define POZYCJA_ODSTEP 4
-/* dwie pozycje: WYLACZ i URUCHOM PONOWNIE. Wysokosc musi miescic sie w
+#define POZYCJA_WYSOKOSC 22
+#define POZYCJA_ODSTEP 2
+/* Menu Start miesci trzy pozycje w limicie rozmycia tla.
  * SZKLO_MAX_H (80 px z rysowanie.c), inaczej rysuj_szklo ja obetnie. */
-#define MENU_LICZBA_POZYCJI 2
+#define MENU_LICZBA_POZYCJI 3
 #define MENU_WYSOKOSC (2 * MENU_MARGINES + MENU_LICZBA_POZYCJI * POZYCJA_WYSOKOSC + \
                        (MENU_LICZBA_POZYCJI - 1) * POZYCJA_ODSTEP)
 
@@ -80,7 +81,7 @@ extern uint32_t *obraz;
 #define DOCK_WYS     DOCK_WYSOKOSC_PX
 #define DOCK_DOL     DOCK_MARGINES_DOLNY
 #define DOCK_PROMIEN 16
-#define DOCK_APEK    12
+#define DOCK_APEK    13
 #define DOCK_ROZDZ   16
 #define DOCK_Y       DOCK_SZKLO_Y
 #define DOCK_IKONA_Y (DOCK_Y + 9)
@@ -316,28 +317,14 @@ static void ikona_telefon(int x, int y)
     ikona_kolo(x + 16, y + 24, 1, 0x0022C55E);
 }
 
-/* WYLACZ: czerwony kafelek z bialym symbolem zasilania */
-static void ikona_wylacz(int x, int y)
+static void ikona_instalator(int x, int y)
 {
-    int cx = x + 16;
-    int cy = y + 16;
-    ikona_tafla(x, y, 0x00EF4444);
-    ikona_kolo(cx, cy, 9, 0x00FFFFFF);
-    ikona_kolo(cx, cy, 7, 0x00EF4444);
-    rysuj_prostokat(cx - 3, cy - 10, 6, 9, 0x00EF4444);   /* przerwa u gory */
-    rysuj_prostokat(cx - 2, cy - 10, 4, 8, 0x00FFFFFF);   /* kreska */
-}
-
-/* URUCHOM PONOWNIE: zielony kafelek z bialym lukiem i grotem */
-static void ikona_restart(int x, int y)
-{
-    int cx = x + 16;
-    int cy = y + 16;
-    ikona_tafla(x, y, 0x0022C55E);
-    ikona_kolo(cx, cy, 9, 0x00FFFFFF);
-    ikona_kolo(cx, cy, 7, 0x0022C55E);
-    rysuj_prostokat(cx + 1, cy - 10, 10, 9, 0x0022C55E);  /* przerwa */
-    rysuj_prostokat(cx + 3, cy - 11, 5, 4, 0x00FFFFFF);   /* grot */
+    ikona_tafla(x, y, 0x00475569);
+    ikona_zaokr(x + 5, y + 16, 22, 11, 3, 0x00FFFFFF);
+    rysuj_prostokat(x + 8, y + 19, 16, 2, 0x00475569);
+    ikona_linia(x + 16, y + 5, x + 16, y + 14, 3, 0x0022C55E);
+    ikona_linia(x + 12, y + 10, x + 16, y + 14, 3, 0x0022C55E);
+    ikona_linia(x + 20, y + 10, x + 16, y + 14, 3, 0x0022C55E);
 }
 
 /* ====================================================================
@@ -356,12 +343,14 @@ static void (*const ikony_dock[DOCK_APEK])(int, int) = {
     ikona_duszki,
     ikona_terminal,
     ikona_ustawienia,
-    ikona_telefon
+    ikona_telefon,
+    ikona_instalator
 };
 
 static const char *const nazwy_dock[DOCK_APEK] = {
     "NOTATNIK", "KONTA", "PLIKI", "WWW", "KALKULATOR",
-    "GRA", "MALOWANIE", "ZADANIA", "DUSZKI", "TERMINAL", "USTAWIENIA", "TELEFON"
+    "GRA", "MALOWANIE", "ZADANIA", "DUSZKI", "TERMINAL", "USTAWIENIA", "TELEFON",
+    "INSTALATOR"
 };
 
 static char male_na_duze(char c)
@@ -706,7 +695,8 @@ static int sm_hover = -1;
 
 static const char *const nazwy_menu95[DOCK_APEK] = {
     "Notatnik", "Konta", "Pliki", "Przegladarka", "Kalkulator",
-    "Gra", "Malowanie", "Menedzer zadan", "Duszki", "Terminal", "Ustawienia", "Telefon"
+    "Gra", "Malowanie", "Menedzer zadan", "Duszki", "Terminal", "Ustawienia", "Telefon",
+    "Instalator systemu"
 };
 
 /* stala kolejnosc przyciskow okien na pasku zadan (kolejnosc otwierania) */
@@ -1314,7 +1304,7 @@ static void polprzezroczysty_zaokr(int x, int y, int w, int h, int r, uint32_t k
     }
 }
 
-/* gorna krawedz pozycji o numerze i (0 = WYLACZ, 1 = URUCHOM PONOWNIE) */
+/* gorna krawedz pozycji o numerze i w menu Start */
 static int menu_pozycja_y(int i)
 {
     return MENU_Y + MENU_MARGINES + i * (POZYCJA_WYSOKOSC + POZYCJA_ODSTEP);
@@ -1335,18 +1325,16 @@ static void menu_start_narysuj(void)
 {
     rysuj_szklo(MENU_X, MENU_Y, MENU_SZEROKOSC, MENU_WYSOKOSC, 10, KOLOR_TLO_MENU, 150, 1);
 
-    int gora0 = menu_pozycja_y(0);
-    polprzezroczysty_zaokr(MENU_X + 6, gora0, MENU_SZEROKOSC - 12, POZYCJA_WYSOKOSC, 6,
-                           KOLOR_ELEMENT_MENU, 120);
-    ikona_wylacz(MENU_X + 10, gora0 + 2);
-    rysuj_tekst_chicago(MENU_X + 50, gora0 + (POZYCJA_WYSOKOSC / 2) - 4, "WYLACZ", KOLOR_TEKST_BIALY);
-
-    int gora1 = menu_pozycja_y(1);
-    polprzezroczysty_zaokr(MENU_X + 6, gora1, MENU_SZEROKOSC - 12, POZYCJA_WYSOKOSC, 6,
-                           KOLOR_ELEMENT_MENU, 120);
-    ikona_restart(MENU_X + 10, gora1 + 2);
-    rysuj_tekst_chicago(MENU_X + 50, gora1 + (POZYCJA_WYSOKOSC / 2) - 4, "URUCHOM PONOWNIE",
-                        KOLOR_TEKST_BIALY);
+    static const char *const pozycje[MENU_LICZBA_POZYCJI] = {
+        "INSTALATOR SYSTEMU", "WYLACZ", "URUCHOM PONOWNIE"
+    };
+    for (int i = 0; i < MENU_LICZBA_POZYCJI; i++) {
+        int gora = menu_pozycja_y(i);
+        polprzezroczysty_zaokr(MENU_X + 6, gora, MENU_SZEROKOSC - 12, POZYCJA_WYSOKOSC, 5,
+                               KOLOR_ELEMENT_MENU, 120);
+        rysuj_tekst_chicago(MENU_X + 18, gora + (POZYCJA_WYSOKOSC / 2) - 4,
+                            pozycje[i], KOLOR_TEKST_BIALY);
+    }
 
     odswiez_widok();
 }
@@ -1394,6 +1382,7 @@ static void dock_uruchom(int indeks)
     case 9: terminal_otworz(); break;
     case 10: ustawienia_otworz(); break;
     case 11: telefon_otworz(); break;
+    case 12: instalator_systemu_otworz(); break;
     }
 }
 
@@ -1456,8 +1445,9 @@ void menu_start_mouse_click(void)
         if (x >= MENU_X && x < MENU_X + MENU_SZEROKOSC &&
             y >= MENU_Y && y < MENU_Y + MENU_WYSOKOSC) {
             int it = menu_pozycja_at(x, y);
-            if (it == 0) shutdown();
-            else if (it == 1) system_restartuj();
+            if (it == 0) instalator_systemu_otworz();
+            else if (it == 1) shutdown();
+            else if (it == 2) system_restartuj();
             return;
         }
         menu_otwarte = 0;

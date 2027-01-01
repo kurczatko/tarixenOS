@@ -16,5 +16,6 @@ struct tsi_header {
 } __attribute__((packed));
 
 void zainstaluj_pakiet_tsi(const char *nazwa_pliku);
+void instalator_systemu_otworz(void);
 
 #endif

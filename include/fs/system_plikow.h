@@ -39,6 +39,9 @@ struct fs_entry_info {
 
 /* Inicjalizacja i wybor urzadzenia */
 void init_fs(void);
+int  fs_mount_live_ramdisk(void);
+int  fs_is_live_ramdisk(void);
+int  fs_read_live_image_sectors(uint32_t lba, uint32_t count, void *buffer);
 void fs_set_device_floppy(int use_floppy);
 int  fs_is_floppy(void);
 void fs_set_device_cdrom(int use_cdrom);
@@ -50,6 +53,9 @@ void fs_sync(void);
 /* Surowy dostep do sektorow */
 void read_sector(uint32_t sector, char *buffer);
 void write_sector(uint32_t sector, const char *buffer);
+uint32_t fs_primary_ata_sector_count(void);
+int fs_primary_ata_write_sectors(uint32_t sector, uint32_t count, const void *buffer);
+void fs_primary_ata_flush(void);
 
 /* Operacje na plikach i katalogach biezacego katalogu */
 int  create_file(const char *name, uint32_t size);

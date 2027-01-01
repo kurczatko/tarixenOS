@@ -10,6 +10,7 @@
 #include <drivers/storage/floppy.h>
 #include <drivers/storage/plyty.h>
 #include <drivers/usb/storage/storage.h>
+#include <kernel/memory/paging.h>
 
 #define SECTOR_SIZE    512
 #define ENTRIES_PER_SECTOR (SECTOR_SIZE / sizeof(struct fat32_entry))
@@ -23,6 +24,10 @@
 
 #define BCACHE_SLOTS 32
 #define ZERO_CHUNK   8
+#define LIVE_RAM_SECTORS 131072u
+#define LIVE_RAM_SECTORS_PER_PAGE 8u
+#define LIVE_RAM_PAGE_COUNT (LIVE_RAM_SECTORS / LIVE_RAM_SECTORS_PER_PAGE)
+#define LIVE_RAM_IMAGE_BASE 0x02800000u
 
 /*dlugie nazwy*/
 #define LFN_MAX_CHARS       255
@@ -106,8 +111,11 @@ static uint32_t next_free_hint = 2;
 static uint8_t fs_use_floppy = 0;
 static uint8_t fs_use_cdrom = 0;
 static uint8_t fs_use_usb = 0;
+static uint8_t fs_use_live_ram = 0;
 static uint32_t fs_usb_lba_offset = 0;
 static uint8_t ata_dirty = 0;
+static uint32_t live_ram_source_sectors = 0;
+static uint32_t *live_ram_pages[LIVE_RAM_PAGE_COUNT];
 
 #define FS_READY() (total_clusters != 0)
 
@@ -221,6 +229,56 @@ static void ata_flush(void)
     ata_dirty = 0;
 }
 
+static void live_ram_reset(void)
+{
+    for (uint32_t i = 0; i < LIVE_RAM_PAGE_COUNT; i++) {
+        if (live_ram_pages[i]) paging_free_frame(live_ram_pages[i]);
+        live_ram_pages[i] = 0;
+    }
+    live_ram_source_sectors = 0;
+}
+
+static int live_ram_read_base_sector(uint32_t lba, void *buffer)
+{
+    if (lba >= live_ram_source_sectors) return -1;
+    const uint8_t *source = (const uint8_t *)(LIVE_RAM_IMAGE_BASE + lba * SECTOR_SIZE);
+    uint8_t *destination = (uint8_t *)buffer;
+    for (uint32_t i = 0; i < SECTOR_SIZE; i++) destination[i] = source[i];
+    return 0;
+}
+
+uint32_t fs_primary_ata_sector_count(void)
+{
+    uint16_t identify[256];
+    uint8_t status;
+
+    if (ata_wait_bsy()) return 0;
+    outb(0x1F6, 0xA0);
+    outb(0x1F2, 0);
+    outb(0x1F3, 0);
+    outb(0x1F4, 0);
+    outb(0x1F5, 0);
+    outb(ATA_STATUS, 0xEC);
+    ata_delay();
+    status = inb(ATA_STATUS);
+    if (status == 0 || status == 0xFF || ata_wait_bsy()) return 0;
+    if (inb(0x1F4) != 0 || inb(0x1F5) != 0 || ata_wait_drq()) return 0;
+    insw(ATA_DATA, identify, 256);
+    return (uint32_t)identify[60] | ((uint32_t)identify[61] << 16);
+}
+
+int fs_primary_ata_write_sectors(uint32_t sector, uint32_t count, const void *buffer)
+{
+    if (!buffer || count == 0 || count > ATA_MAX_CHUNK) return -1;
+    if (ata_write(sector, count, buffer) != 0) return -1;
+    return 0;
+}
+
+void fs_primary_ata_flush(void)
+{
+    ata_flush();
+}
+
 /* ------------------------------------------------------------------ */
 /*  Warstwa urzadzen (surowa)                                         */
 /* ------------------------------------------------------------------ */
@@ -228,6 +286,21 @@ static void ata_flush(void)
 static int dev_read_raw(uint32_t lba, uint32_t count, void *buf)
 {
     uint8_t *p = (uint8_t *)buf;
+    if (fs_use_live_ram) {
+        if (lba >= live_ram_source_sectors || count > live_ram_source_sectors - lba) return -1;
+        for (uint32_t i = 0; i < count; i++) {
+            uint32_t sector = lba + i;
+            uint32_t *page = live_ram_pages[sector / LIVE_RAM_SECTORS_PER_PAGE];
+            uint8_t *destination = p + i * SECTOR_SIZE;
+            if (page) {
+                const uint8_t *source = (const uint8_t *)page + (sector % LIVE_RAM_SECTORS_PER_PAGE) * SECTOR_SIZE;
+                for (uint32_t j = 0; j < SECTOR_SIZE; j++) destination[j] = source[j];
+            } else if (live_ram_read_base_sector(sector, destination)) {
+                return -1;
+            }
+        }
+        return 0;
+    }
     if (fs_use_cdrom) {
         static char temp[2048];
         for (uint32_t i = 0; i < count; i++) {
@@ -249,6 +322,30 @@ static int dev_read_raw(uint32_t lba, uint32_t count, void *buf)
 static int dev_write_raw(uint32_t lba, uint32_t count, const void *buf)
 {
     const uint8_t *p = (const uint8_t *)buf;
+    if (fs_use_live_ram) {
+        if (lba >= live_ram_source_sectors || count > live_ram_source_sectors - lba) return -1;
+        for (uint32_t i = 0; i < count; i++) {
+            uint32_t sector = lba + i;
+            uint32_t page_index = sector / LIVE_RAM_SECTORS_PER_PAGE;
+            uint32_t *page = live_ram_pages[page_index];
+            if (!page) {
+                page = (uint32_t *)paging_alloc_frame();
+                if (!page) return -1;
+                for (uint32_t j = 0; j < LIVE_RAM_SECTORS_PER_PAGE; j++) {
+                    if (live_ram_read_base_sector(page_index * LIVE_RAM_SECTORS_PER_PAGE + j,
+                                                  (uint8_t *)page + j * SECTOR_SIZE)) {
+                        paging_free_frame(page);
+                        return -1;
+                    }
+                }
+                live_ram_pages[page_index] = page;
+            }
+            const uint8_t *source = p + i * SECTOR_SIZE;
+            uint8_t *destination = (uint8_t *)page + (sector % LIVE_RAM_SECTORS_PER_PAGE) * SECTOR_SIZE;
+            for (uint32_t j = 0; j < SECTOR_SIZE; j++) destination[j] = source[j];
+        }
+        return 0;
+    }
     if (fs_use_cdrom) return -1;
     if (fs_use_floppy) {
         for (uint32_t i = 0; i < count; i++) floppy_write_sector(lba + i, (const char *)(p + i * SECTOR_SIZE));
@@ -347,7 +444,7 @@ static void fat_cache_invalidate(void)
 void fs_sync(void)
 {
     fat_flush_cache();
-    if (ata_dirty && !fs_use_floppy && !fs_use_cdrom && !fs_use_usb) ata_flush();
+    if (ata_dirty && !fs_use_floppy && !fs_use_cdrom && !fs_use_usb && !fs_use_live_ram) ata_flush();
 }
 
 static void fat_load(uint32_t lba)
@@ -1129,9 +1226,46 @@ void init_fs(void)
     if (!mount_fs()) kprint("Blad: brak systemu FAT32\n");
 }
 
+int fs_mount_live_ramdisk(void)
+{
+    fs_sync();
+    live_ram_reset();
+    fs_use_floppy = 0;
+    fs_use_cdrom = 0;
+    fs_use_usb = 0;
+    fs_use_live_ram = 1;
+    live_ram_source_sectors = LIVE_RAM_SECTORS;
+
+    if (!mount_fs() || bpb.sectors > live_ram_source_sectors) {
+        kprint("[blad] obraz live nie zawiera poprawnego FAT32\n");
+        fs_use_live_ram = 0;
+        live_ram_reset();
+        return -1;
+    }
+    return 0;
+}
+
+int fs_is_live_ramdisk(void)
+{
+    return fs_use_live_ram;
+}
+
+int fs_read_live_image_sectors(uint32_t lba, uint32_t count, void *buffer)
+{
+    if (!fs_use_live_ram || !buffer || count == 0 ||
+        lba >= live_ram_source_sectors || count > live_ram_source_sectors - lba) return -1;
+
+    const uint8_t *source = (const uint8_t *)(LIVE_RAM_IMAGE_BASE + lba * SECTOR_SIZE);
+    uint8_t *destination = (uint8_t *)buffer;
+    for (uint32_t i = 0; i < count * SECTOR_SIZE; i++) destination[i] = source[i];
+    return 0;
+}
+
 void fs_set_device_floppy(int use_floppy)
 {
     fs_sync();
+    if (fs_use_live_ram) live_ram_reset();
+    fs_use_live_ram = 0;
     fs_use_floppy = (uint8_t)(use_floppy ? 1 : 0);
     mount_fs();
 }
@@ -1144,6 +1278,8 @@ int fs_is_floppy(void)
 void fs_set_device_cdrom(int use_cdrom)
 {
     fs_sync();
+    if (fs_use_live_ram) live_ram_reset();
+    fs_use_live_ram = 0;
     fs_use_cdrom = (uint8_t)(use_cdrom ? 1 : 0);
     fat_cache_lba = INVALID_LBA;
     bcache_invalidate_all();
@@ -1159,6 +1295,8 @@ int fs_is_cdrom(void)
 void fs_set_device_usb(int use_usb)
 {
     fs_sync();
+    if (fs_use_live_ram) live_ram_reset();
+    fs_use_live_ram = 0;
     fs_use_usb = (uint8_t)(use_usb ? 1 : 0);
     if (use_usb) {
         fs_use_floppy = 0;
@@ -1187,7 +1325,7 @@ void write_sector(uint32_t sector, const char *buffer)
     if (fs_use_cdrom) return;
     fat_cache_invalidate();
     dev_write(sector, 1, buffer);
-    if (!fs_use_floppy && !fs_use_usb) ata_flush();
+    if (!fs_use_floppy && !fs_use_usb && !fs_use_live_ram) ata_flush();
 }
 
 /* ------------------------------------------------------------------ */

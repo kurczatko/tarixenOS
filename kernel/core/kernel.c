@@ -239,7 +239,20 @@ void __attribute__((section(".text.entry"))) kernel_main(void)
         ustaw_czas_paska(tekst_czasu);
     }
 
-    init_fs();
+    uint16_t boot_mode;
+    __asm__ volatile ("movw 0x0500, %0" : "=r"(boot_mode));
+    plyty_init();
+    if (boot_mode == 0x4C49) {
+        if (fs_mount_live_ramdisk() == 0) {
+            kprint("[system] uruchomiono zapisywalny system live w RAM\n");
+        } else {
+            kprint("[blad] nie mozna zamontowac systemu live w RAM; tryb CD tylko do odczytu\n");
+            fs_set_device_cdrom(1);
+            init_fs();
+        }
+    } else {
+        init_fs();
+    }
     kprint("[system] zainicjowano system plikow\n");
     mem_guard_check();
 
