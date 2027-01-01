@@ -1250,9 +1250,14 @@ int fs_is_live_ramdisk(void)
     return fs_use_live_ram;
 }
 
+int fs_has_live_image(void)
+{
+    return live_ram_source_sectors != 0;
+}
+
 int fs_read_live_image_sectors(uint32_t lba, uint32_t count, void *buffer)
 {
-    if (!fs_use_live_ram || !buffer || count == 0 ||
+    if (!live_ram_source_sectors || !buffer || count == 0 ||
         lba >= live_ram_source_sectors || count > live_ram_source_sectors - lba) return -1;
 
     const uint8_t *source = (const uint8_t *)(LIVE_RAM_IMAGE_BASE + lba * SECTOR_SIZE);
@@ -1261,10 +1266,24 @@ int fs_read_live_image_sectors(uint32_t lba, uint32_t count, void *buffer)
     return 0;
 }
 
+int fs_set_device_live_ramdisk(void)
+{
+    if (!live_ram_source_sectors) return -1;
+    fs_sync();
+    fs_use_floppy = 0;
+    fs_use_cdrom = 0;
+    fs_use_usb = 0;
+    fs_use_live_ram = 1;
+    if (!mount_fs() || bpb.sectors > live_ram_source_sectors) {
+        fs_use_live_ram = 0;
+        return -1;
+    }
+    return 0;
+}
+
 void fs_set_device_floppy(int use_floppy)
 {
     fs_sync();
-    if (fs_use_live_ram) live_ram_reset();
     fs_use_live_ram = 0;
     fs_use_floppy = (uint8_t)(use_floppy ? 1 : 0);
     mount_fs();
@@ -1278,7 +1297,6 @@ int fs_is_floppy(void)
 void fs_set_device_cdrom(int use_cdrom)
 {
     fs_sync();
-    if (fs_use_live_ram) live_ram_reset();
     fs_use_live_ram = 0;
     fs_use_cdrom = (uint8_t)(use_cdrom ? 1 : 0);
     fat_cache_lba = INVALID_LBA;
@@ -1295,7 +1313,6 @@ int fs_is_cdrom(void)
 void fs_set_device_usb(int use_usb)
 {
     fs_sync();
-    if (fs_use_live_ram) live_ram_reset();
     fs_use_live_ram = 0;
     fs_use_usb = (uint8_t)(use_usb ? 1 : 0);
     if (use_usb) {

@@ -70,7 +70,7 @@ static int instalator_kopiuj_obraz(void)
     uint32_t sektory_dysku;
     uint32_t skopiowano = 0;
 
-    if (!fs_is_live_ramdisk()) {
+    if (!fs_has_live_image()) {
         instalator_ustaw_status("Blad: uruchom system z ISO.");
         return -1;
     }
@@ -136,7 +136,7 @@ void instalator_systemu_otworz(void)
 
     instalator_gotowy = 0;
     sektory_dysku = fs_primary_ata_sector_count();
-    if (!fs_is_live_ramdisk()) {
+    if (!fs_has_live_image()) {
         instalator_ustaw_status("Blad: uruchom system z ISO.");
     } else if (!sektory_dysku) {
         instalator_ustaw_status("Blad: brak dysku ATA master.");

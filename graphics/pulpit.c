@@ -1027,9 +1027,13 @@ static int na_innym_dysku(void)
 
 static void pulp_przejdz_do_domu(void)
 {
-    if (fs_is_floppy()) fs_set_device_floppy(0);
-    if (fs_is_cdrom()) fs_set_device_cdrom(0);
-    if (fs_is_usb()) fs_set_device_usb(0);
+    if (fs_has_live_image()) {
+        if (!fs_is_live_ramdisk()) fs_set_device_live_ramdisk();
+    } else {
+        if (fs_is_floppy()) fs_set_device_floppy(0);
+        if (fs_is_cdrom()) fs_set_device_cdrom(0);
+        if (fs_is_usb()) fs_set_device_usb(0);
+    }
     konta_wejdz_do_domu();
 }
 

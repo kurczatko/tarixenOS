@@ -337,9 +337,13 @@ static int przycisk_x(int i)
 static void ustaw_urzadzenie(int dev)
 {
     urzadzenie = dev;
-    fs_set_device_floppy(dev == 1);
-    fs_set_device_cdrom(dev == 2);
-    fs_set_device_usb(dev == 3);
+    if (dev == 0 && fs_has_live_image()) {
+        if (fs_set_device_live_ramdisk() != 0) ustaw_status("BLAD: LIVE RAM");
+    } else {
+        fs_set_device_floppy(dev == 1);
+        fs_set_device_cdrom(dev == 2);
+        fs_set_device_usb(dev == 3);
+    }
     fs_reset_directory();
     wybrany_element = -1;
     przewiniecie = 0;
@@ -723,14 +727,18 @@ void eksplorator_plikow(void)
 {
     /* najpierw ustawienie urzadzenia (mount_fs zeruje biezacy katalog),
      * dopiero potem wejscie do katalogu domowego zalogowanego uzytkownika */
-    fs_set_device_floppy(0);
-    fs_set_device_cdrom(0);
-    fs_set_device_usb(0);
+    status_plikow[0] = 0;
+    if (fs_has_live_image()) {
+        if (fs_set_device_live_ramdisk() != 0) ustaw_status("BLAD: LIVE RAM");
+    } else {
+        fs_set_device_floppy(0);
+        fs_set_device_cdrom(0);
+        fs_set_device_usb(0);
+    }
     urzadzenie = 0;
     przewiniecie = 0;
     wybrany_element = -1;
     tryb_tworz = 0;
-    status_plikow[0] = 0;
     drag_aktywne = 0;
     zapomnij_ostatni_klik();
 

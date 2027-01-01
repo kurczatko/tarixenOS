@@ -41,7 +41,9 @@ struct fs_entry_info {
 void init_fs(void);
 int  fs_mount_live_ramdisk(void);
 int  fs_is_live_ramdisk(void);
+int  fs_has_live_image(void);
 int  fs_read_live_image_sectors(uint32_t lba, uint32_t count, void *buffer);
+int  fs_set_device_live_ramdisk(void);
 void fs_set_device_floppy(int use_floppy);
 int  fs_is_floppy(void);
 void fs_set_device_cdrom(int use_cdrom);
