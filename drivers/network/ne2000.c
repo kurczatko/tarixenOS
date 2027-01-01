@@ -6,6 +6,9 @@
 */
 
 #include <drivers/network/ne2000.h>
+#include <kernel/memory/idt.h>
+#include <kernel/memory/gdt.h>
+#include <kernel/sys/pik.h>
 
 #define PCI_CONFIG_ADDRESS 0xCF8
 #define PCI_CONFIG_DATA 0xCFC
@@ -133,6 +136,30 @@ static uint8_t next_packet;   /* strona nastepnego pakietu do odczytu */
 static struct ne2000_stats stats;
 static uint8_t tx_buf[NE_MAX_FRAME + 2];
 static uint8_t rx_tmp[4];
+
+/* Kolejka ramek: przerwanie dopisuje (rxq_head), ne2000_receive zdejmuje (rxq_tail). */
+#define RXQ_LEN   16
+#define RXQ_FRAME 1524
+static uint8_t rxq_data[RXQ_LEN][RXQ_FRAME];
+static uint16_t rxq_size[RXQ_LEN];
+static volatile uint32_t rxq_head, rxq_tail;
+static uint8_t rx_drop[RXQ_FRAME];
+static uint8_t pci_irq;
+static uint8_t irq_on;
+
+extern void ne2000_irq_entry(void);
+
+static inline uint32_t ne_irq_save(void)
+{
+    uint32_t flags;
+    __asm__ volatile("pushfl; popl %0; cli" : "=r"(flags) : : "memory");
+    return flags;
+}
+
+static inline void ne_irq_restore(uint32_t flags)
+{
+    if (flags & 0x200u) __asm__ volatile("sti" ::: "memory");
+}
 
 static void outb(uint16_t port, uint8_t value)
 {
@@ -336,6 +363,7 @@ static int ne_find_device(void)
             bar0 = pci_read32((uint8_t)bus, slot, 0, 0x10);
             if (bar0 == 0 || bar0 == 0xFFFFFFFF || !(bar0 & 1)) return 0;
             io_base = (uint16_t)(bar0 & 0xFFFC);
+            pci_irq = (uint8_t)pci_read32((uint8_t)bus, slot, 0, 0x3C);
 
             /* I/O space (bit0) + memory (bit1) + bus master (bit2) */
             command = pci_read32((uint8_t)bus, slot, 0, 0x04);
@@ -367,6 +395,8 @@ static int ne_read_mac_from_prom(void)
     }
     return !all_zero;
 }
+
+static void ne_irq_setup(void);
 
 int ne2000_init(void)
 {
@@ -416,6 +446,7 @@ int ne2000_init(void)
     ne_write_reg(NE_REG_CR, CR_RD2 | CR_STA | CR_PAGE0);
 
     ready = 1;
+    ne_irq_setup();
     return 1;
 }
 
@@ -432,7 +463,7 @@ int ne2000_get_mac(uint8_t mac[6])
     return 1;
 }
 
-int ne2000_send(const void *frame, uint16_t length)
+static int ne_hw_send(const void *frame, uint16_t length)
 {
     uint32_t t;
     uint16_t send_len;
@@ -486,7 +517,15 @@ int ne2000_send(const void *frame, uint16_t length)
     return 1;
 }
 
-int ne2000_receive(void *frame, uint16_t capacity)
+int ne2000_send(const void *frame, uint16_t length)
+{
+    uint32_t flags = ne_irq_save();
+    int rc = ne_hw_send(frame, length);
+    ne_irq_restore(flags);
+    return rc;
+}
+
+static int ne_hw_receive(void *frame, uint16_t capacity)
 {
     uint8_t isr;
     uint8_t curr;
@@ -559,6 +598,72 @@ int ne2000_receive(void *frame, uint16_t capacity)
     return (int)data_len;
 }
 
+int ne2000_receive(void *frame, uint16_t capacity)
+{
+    uint32_t tail, i;
+    uint16_t len;
+    uint8_t *dst = (uint8_t *)frame;
+
+    if (!ready || !frame || capacity == 0) return -1;
+    if (!irq_on) return ne_hw_receive(frame, capacity);
+
+    tail = rxq_tail;
+    if (tail == rxq_head) return 0;
+    __asm__ volatile("" ::: "memory");
+    len = rxq_size[tail];
+    if (len > capacity) len = 0;   /* za duza dla wywolujacego: odrzuc */
+    for (i = 0; i < len; i++) dst[i] = rxq_data[tail][i];
+    __asm__ volatile("" ::: "memory");
+    rxq_tail = (tail + 1) % RXQ_LEN;
+    return (int)len;
+}
+
+/* Wolane z ne2000_irq_entry: przenosi ramki z karty do kolejki. */
+void ne2000_irq_handler(void)
+{
+    for (int n = 0; ready && n < 64; n++) {
+        uint8_t isr;
+        uint32_t head = rxq_head;
+        uint32_t next = (head + 1) % RXQ_LEN;
+        int full = (next == rxq_tail);
+        int len;
+
+        ne_select_page(0);
+        isr = ne_read_reg(NE_REG_ISR);
+        ne_write_reg(NE_REG_ISR, isr & (ISR_PRX | ISR_RXE));
+        if (!(isr & ISR_OVW) && ne_read_curr() == next_packet) break;
+
+        len = ne_hw_receive(full ? rx_drop : rxq_data[head], RXQ_FRAME);
+        if (len > 0 && !full) {
+            rxq_size[head] = (uint16_t)len;
+            __asm__ volatile("" ::: "memory");
+            rxq_head = next;
+        }
+    }
+
+    if (pci_irq >= 8) outb(0xA0, 0x20);   /* EOI */
+    outb(0x20, 0x20);
+}
+
+static void ne_irq_setup(void)
+{
+    uint32_t flags;
+
+    /* brak sensownej linii IRQ: zostajemy przy odpytywaniu */
+    if (pci_irq < 3 || pci_irq > 15) return;
+
+    flags = ne_irq_save();
+    rxq_head = rxq_tail = 0;
+    idt_set_gate((uint8_t)(0x20 + pci_irq), (uint32_t)ne2000_irq_entry,
+                 GDT_RING0_CODE, 0x8E);
+    ne_write_reg(NE_REG_ISR, 0xFF);
+    ne_write_reg(NE_REG_IMR, ISR_PRX | ISR_RXE | ISR_OVW);
+    irq_on = 1;
+    if (pci_irq >= 8) pik_enable_irq(2);
+    pik_enable_irq(pci_irq);
+    ne_irq_restore(flags);
+}
+
 void ne2000_shutdown(void)
 {
     if (!ready) return;
@@ -568,6 +673,7 @@ void ne2000_shutdown(void)
     ne_write_reg(NE_REG_RCR, RCR_MON);
     ne_write_reg(NE_REG_TCR, TCR_LOOP);
     ready = 0;
+    irq_on = 0;
 }
 
 int ne2000_loopback_test(void)
@@ -633,9 +739,11 @@ int ne2000_set_multicast(const uint8_t *addr)
     uint32_t i;
     (void)addr;
     if (!ready) return 0;
+    uint32_t flags = ne_irq_save();
     ne_select_page(1);
     for (i = 0; i < 8; i++) ne_write_reg((uint8_t)(NE_REG_MAR0 + i), 0xFF);  /* przyjmij cały multicast */
     ne_select_page(0);
     ne_write_reg(NE_REG_RCR, RCR_AB | RCR_AM);
+    ne_irq_restore(flags);
     return 1;
 }

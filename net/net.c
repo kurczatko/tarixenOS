@@ -12,6 +12,7 @@
 #include <drivers/network/e1000e.h>
 #include <drivers/network/rtl8139.h>
 #include <drivers/network/ne2000.h>
+#include <kernel/sys/timer.h>
 #include <drivers/network/ne2000_isa.h>
 #include <drivers/network/ne2100.h>
 #include <drivers/network/ne1000_isa.h>
@@ -47,6 +48,52 @@ extern void intel_82578dc_set_callbacks(int (*)(const void *, uint16_t), int (*)
 #define IP_TCP 6
 #define LOCAL_PORT 49152
 #define NET_WAIT_POLLS 50000000
+#define NET_TIMEOUT_TICKS 500    /* 5 s przy 100 Hz */
+#define NET_IDLE_TICKS    1000   /* 10 s bez danych */
+
+/* ---- pobieranie na osobnym stosie (przelaczanie kooperacyjne) ---- */
+extern void wlokno_przelacz(void **save_sp, void *new_sp);
+
+static uint8_t task_stack[65536] __attribute__((aligned(16)));
+static void *task_sp, *caller_sp;
+static void (*task_job)(void);
+static int task_busy, task_inside;
+
+static void task_entry(void)
+{
+    task_job();
+    task_busy = 0;
+    wlokno_przelacz(&task_sp, caller_sp);   /* nie wraca */
+}
+
+int net_task_start(void (*job)(void))
+{
+    uint32_t *sp;
+    if (task_busy) return 0;
+    sp = (uint32_t *)(task_stack + sizeof(task_stack)) - 8;
+    for (int i = 0; i < 8; i++) sp[i] = 0;
+    sp[4] = (uint32_t)task_entry;
+    task_sp = sp;
+    task_job = job;
+    task_busy = 1;
+    return 1;
+}
+
+void net_task_run(void)
+{
+    if (!task_busy || task_inside) return;
+    task_inside = 1;
+    wlokno_przelacz(&caller_sp, task_sp);
+    task_inside = 0;
+}
+
+void net_task_yield(void)
+{
+    if (task_inside) wlokno_przelacz(&task_sp, caller_sp);
+}
+
+int net_task_busy(void) { return task_busy; }
+int net_task_inside(void) { return task_inside; }
 
 static uint8_t mac_address[6];
 static uint8_t local_ip[4];
@@ -62,6 +109,14 @@ static uint8_t frame[FRAME_MAX];
 
 static int (*net_send_fn)(const void *, uint16_t) = e1000_send;
 static int (*net_receive_fn)(void *, uint16_t) = e1000_receive;
+
+/* Odbior ramki; gdy nic nie ma, oddaje sterowanie reszcie systemu. */
+static int net_rx(uint8_t *packet, uint16_t capacity)
+{
+    int length = net_receive_fn(packet, capacity);
+    if (length <= 0) net_task_yield();
+    return length;
+}
 
 static uint16_t read16(const uint8_t *p) { return ((uint16_t)p[0] << 8) | p[1]; }
 static uint32_t read32(const uint8_t *p) { return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]; }
@@ -119,8 +174,8 @@ static void send_arp_request(const uint8_t target[4])
 static int resolve_arp(const uint8_t target[4], uint8_t result[6])
 {
     send_arp_request(target);
-    for (uint32_t tries = 0; tries < NET_WAIT_POLLS; tries++) {
-        int length = net_receive_fn(frame, sizeof(frame));
+    for (uint32_t start = timer_ticks_get(); timer_ticks_get() - start < NET_TIMEOUT_TICKS; ) {
+        int length = net_rx(frame, sizeof(frame));
         if (length < 42 || read16(frame + 12) != ETH_ARP) continue;
         if (read16(frame + 20) == 2 && equal_bytes(frame + 38, local_ip, 4) && equal_bytes(frame + 28, target, 4)) {
             copy_bytes(result, frame + 22, 6); return 1;
@@ -223,7 +278,7 @@ static int __attribute__((unused)) dhcp_configure(void)
     dhcp[p++] = 255;
     make_udp_packet(frame, broadcast_mac, zero_ip, broadcast_ip, 68, 67, dhcp, (uint16_t)p);
 
-    for (uint32_t tries = 0; tries < NET_WAIT_POLLS; tries++) {
+    for (uint32_t start = timer_ticks_get(); timer_ticks_get() - start < NET_TIMEOUT_TICKS; ) {
         int length = net_receive_fn(frame, sizeof(frame));
         if (length < 14 + 20 + 8 + 240 || read16(frame + 12) != ETH_IPV4 || frame[23] != IP_UDP) continue;
         uint8_t *udp = frame + 34;
@@ -393,8 +448,8 @@ static int dns_resolve(const char *host, uint8_t address[4])
     if (!query_length) return 0;
     if (!resolve_next_hop(dns_ip, dns_mac)) return 0;
     make_udp_packet(frame, dns_mac, local_ip, dns_ip, 53000, 53, query, query_length);
-    for (uint32_t tries = 0; tries < NET_WAIT_POLLS; tries++) {
-        int length = net_receive_fn(frame, sizeof(frame));
+    for (uint32_t start = timer_ticks_get(); timer_ticks_get() - start < NET_TIMEOUT_TICKS; ) {
+        int length = net_rx(frame, sizeof(frame));
         if (length < 14 + 20 + 8 + 12 || read16(frame + 12) != ETH_IPV4 || frame[23] != IP_UDP) continue;
         uint8_t *udp = frame + 34;
         if (read16(udp) != 53 || read16(udp + 2) != 53000) continue;
@@ -441,10 +496,11 @@ static void make_tcp_packet(uint8_t *packet, const uint8_t destination_mac[6], c
 
 static int tcp_wait(uint8_t *packet, uint8_t **tcp_out, uint16_t *payload_length,
                     const uint8_t remote_ip[4], uint16_t remote_port, uint16_t local_port,
-                    uint32_t attempts)
+                    uint32_t timeout_ticks)
 {
-    for (uint32_t tries = 0; tries < attempts; tries++) {
-        int length = net_receive_fn(packet, FRAME_MAX);
+    uint32_t start = timer_ticks_get();
+    do {
+        int length = net_rx(packet, FRAME_MAX);
         if (length < 54 || read16(packet + 12) != ETH_IPV4 || packet[23] != IP_TCP || !equal_bytes(packet + 26, remote_ip, 4)) continue;
         uint8_t *tcp = packet + 34;
         if (read16(tcp) != remote_port || read16(tcp + 2) != local_port) continue;
@@ -454,7 +510,7 @@ static int tcp_wait(uint8_t *packet, uint8_t **tcp_out, uint16_t *payload_length
         *payload_length = ip_length - 20 - header_length;
         *tcp_out = tcp;
         return length;
-    }
+    } while (timer_ticks_get() - start < timeout_ticks);
     return 0;
 }
 
@@ -473,7 +529,7 @@ int net_tcp_connect(struct net_tcp_connection *connection, const char *host, uin
     make_tcp_packet(frame, connection->remote_mac, connection->remote_ip, connection->local_port, port,
                     connection->sequence, 0, 0x02, 0, 0);
     if (!tcp_wait(frame, &tcp, &payload_length, connection->remote_ip, port, connection->local_port,
-                  NET_WAIT_POLLS) || !(tcp[13] & 0x12)) return -4;
+                  NET_TIMEOUT_TICKS) || !(tcp[13] & 0x12)) return -4;
     connection->acknowledgement = read32(tcp + 4) + 1;
     connection->sequence++;
     make_tcp_packet(frame, connection->remote_mac, connection->remote_ip, connection->local_port, port,
@@ -506,11 +562,10 @@ int net_tcp_receive(struct net_tcp_connection *connection, uint8_t *data, uint16
     uint8_t *tcp;
     uint16_t payload_length;
     if (!connection || !connection->connected || !data || !capacity) return -1;
-    if (attempts == 0) attempts = 1000000000;
-    for (uint32_t tries = 0; tries < attempts; tries++) {
-        if ((tries & 0x3FF) == 0) { __asm__ volatile("pause" ::: "memory"); }
+    (void)attempts;   /* zamiast liczby prob obowiazuje limit czasu */
+    for (uint32_t start = timer_ticks_get(); timer_ticks_get() - start < NET_IDLE_TICKS; ) {
         int length = tcp_wait(frame, &tcp, &payload_length, connection->remote_ip, connection->remote_port,
-                              connection->local_port, 1);
+                              connection->local_port, 0);
         if (!length) continue;
         uint8_t flags = tcp[13];
         uint32_t sequence = read32(tcp + 4);
@@ -607,7 +662,7 @@ int net_http_request(const char *method, const char *host, uint16_t port, const 
 
     tcp_sequence = 0x13572468;
     make_tcp_packet(frame, remote_mac, remote_ip, local_port, port, tcp_sequence, 0, 0x02, 0, 0);
-    if (!tcp_wait(frame, &tcp, &payload_length, remote_ip, port, local_port, NET_WAIT_POLLS) || !(tcp[13] & 0x12)) return -4;
+    if (!tcp_wait(frame, &tcp, &payload_length, remote_ip, port, local_port, NET_TIMEOUT_TICKS) || !(tcp[13] & 0x12)) return -4;
     uint32_t remote_sequence = read32(tcp + 4) + 1;
     tcp_sequence++;
     make_tcp_packet(frame, remote_mac, remote_ip, local_port, port, tcp_sequence, remote_sequence, 0x10, 0, 0);
@@ -617,14 +672,14 @@ int net_http_request(const char *method, const char *host, uint16_t port, const 
     tcp_sequence += request_length;
     uint32_t used = 0;
     uint8_t finished = 0;
-    uint32_t idle_tries = 0;
-    for (uint32_t tries = 0; tries < NET_WAIT_POLLS && !finished && used + 1 < capacity; tries++) {
-        int length = tcp_wait(frame, &tcp, &payload_length, remote_ip, port, local_port, 1);
+    uint32_t last_data = timer_ticks_get();
+    while (!finished && used + 1 < capacity) {
+        int length = tcp_wait(frame, &tcp, &payload_length, remote_ip, port, local_port, 0);
         if (!length) {
-            if (++idle_tries > 5000000) break;
+            if (timer_ticks_get() - last_data > NET_IDLE_TICKS) break;
             continue;
         }
-        idle_tries = 0;
+        last_data = timer_ticks_get();
         uint8_t flags = tcp[13];
         uint32_t sequence = read32(tcp + 4);
         uint32_t acknowledgement = read32(tcp + 8);

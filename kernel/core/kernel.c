@@ -357,6 +357,7 @@ void __attribute__((section(".text.entry"))) kernel_main(void)
         /* browser_anim_tick() NIE jest tu wolane - animacje taktuje
          * wylacznie blok oparty na timerze ponizej (100 Hz = 10 ms/tick). */
         driver_manager_poll_all();
+        net_task_run();
         acpi_sleep_poll();
         gsm_poll();
         mouse_poll();

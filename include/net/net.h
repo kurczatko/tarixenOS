@@ -25,4 +25,10 @@ int net_tcp_receive(struct net_tcp_connection *connection, uint8_t *data, uint16
                     uint32_t attempts);
 void net_tcp_close(struct net_tcp_connection *connection);
 
+int net_task_start(void (*job)(void));
+void net_task_run(void);
+void net_task_yield(void);
+int net_task_busy(void);
+int net_task_inside(void);
+
 #endif

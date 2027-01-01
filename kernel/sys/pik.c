@@ -18,8 +18,9 @@ void pik_init(void) {
         "movb $0x02, %%al; outb %%al, $0xA1\n\t"
         "movb $0x01, %%al; outb %%al, $0x21\n\t"
         "movb $0x01, %%al; outb %%al, $0xA1\n\t"
-        "movb $0x00, %%al; outb %%al, $0x21\n\t"
-        "movb $0x00, %%al; outb %%al, $0xA1\n\t"
+        /* otwarte tylko IRQ0 i kaskada (IRQ2); reszte wlaczaja sterowniki */
+        "movb $0xFA, %%al; outb %%al, $0x21\n\t"
+        "movb $0xFF, %%al; outb %%al, $0xA1\n\t"
         :
         :
         : "al"

@@ -792,6 +792,7 @@ static struct img_slot *img_at(int index_in_page)
 /* Przesuwa klatki animacji wg uplywu czasu. Wywolywac z timera co BROWSER_ANIM_TICK_MS. */
 void browser_anim_tick(void)
 {
+    if (net_task_busy()) return;
     if (!browser_opened || !browser_window.otwarte) return;
     for (int k = 0; k < img_slot_count; k++) {
         struct img_slot *s = &img_slots[k];
@@ -1936,7 +1937,7 @@ static void browser_tab_click(int x)
 /*  Pobieranie stron i obrazow                                        */
 /* ------------------------------------------------------------------ */
 
-static void browser_fetch(void)
+static void browser_fetch_now(void)
 {
     char host[96];
     char path[256];
@@ -2015,6 +2016,19 @@ static void browser_fetch(void)
     browser_response_length = stored;
     tab_save_current();
     okno_narysuj(&browser_window);
+}
+
+/* Zleca pobieranie w tle; z wnetrza pobierania (np. JS) dziala od razu. */
+static void browser_fetch(void)
+{
+    if (net_task_inside()) { browser_fetch_now(); return; }
+    net_task_start(browser_fetch_now);
+}
+
+/* Czy pobieranie trwa, a pytajacy jest spoza niego. */
+static int browser_busy(void)
+{
+    return net_task_busy() && !net_task_inside();
 }
 
 /* ------------------------------------------------------------------ */
@@ -2143,6 +2157,13 @@ static void browser_run_js_actions(void)
 static void browser_draw(int x, int y, int width, int height)
 {
     uint32_t scroll_y = page_scroll_y;
+
+    /* strona moze byc w polowie parsowania: nie rysuj jej */
+    if (browser_busy()) {
+        rysuj_tekst_chicago(x + 8, y + 30, status, 0x00000000);
+        rysuj_tekst_chicago(x + 8, y + 54, "Ladowanie strony...", 0x00000000);
+        return;
+    }
 
     /* --- pasek kart --- */
     {
@@ -2493,6 +2514,7 @@ static int browser_link_at(int x, int y)
 
 void browser_scroll_wheel(int delta)
 {
+    if (net_task_busy()) return;
     int total_height = 0;
     if (!browser_opened || !browser_window.otwarte || !okno_czy_aktywne(&browser_window) || !delta) return;
     open_select = -1;
@@ -2510,6 +2532,7 @@ void browser_scroll_wheel(int delta)
 
 static void browser_click(int x, int y)
 {
+    if (net_task_busy()) return;
     /* otwarta lista wysuwana: klik w liste wybiera pozycje, klik gdziekolwiek zamyka liste */
     if (open_select >= 0) {
         struct browser_field *sf = &fields[open_select];
@@ -2608,6 +2631,7 @@ void browser_open(void)
         okno_narysuj(&browser_window);
         return;
     }
+    if (net_task_busy()) return;   /* nie resetuj stanu w trakcie pobierania */
     css_init();
     js_init();
     img_buffers_setup();
@@ -2624,6 +2648,7 @@ void browser_open(void)
 
 void browser_handle_keyboard_znak(char character)
 {
+    if (net_task_busy()) return;
     if (!browser_opened || !browser_window.otwarte || !okno_czy_aktywne(&browser_window)) return;
 
     open_select = -1;
