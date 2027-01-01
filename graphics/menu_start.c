@@ -680,7 +680,7 @@ static void dock_uruchom(int indeks);
 #define TB_MAX_ZAD   16
 
 #define SM_X         2
-#define SM_W         196
+#define SM_W         201
 #define SM_ITEM_H    24
 #define SM_BOK       24
 #define SM_SEP       8
