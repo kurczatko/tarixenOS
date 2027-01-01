@@ -17,6 +17,10 @@
 #include <drivers/input/mouse.h>
 #include <kernel/loader/loader.h>
 #include <kernel/sys/shutdown.h>
+#include <kernel/sys/timer.h>
+#include <kernel/sys/zegar.h>
+#include <kernel/syscalls/random.h>
+#include <drivers/usb/keyboard/keyboard.h>
 #include <user/tapeta.h>
 
 struct rejestry biezace_rejestry;
@@ -547,6 +551,132 @@ uint32_t syscall_handler(void)
             int pid = proces_zaladuj_elf((const char *)ebx);
             if (pid <= 0) return 0xFFFFFFFF;
             return pid;
+        }
+        case SYSCALL_TIMER_TICKS:
+            return timer_ticks_get();
+        case SYSCALL_CLOCK_GET: {
+            if (!wskaznik_uzytkownika_prawidlowy((const void *)ebx))
+                return 0xFFFFFFFF;
+            if (ebx > USER_MEM_END - 9U)
+                return 0xFFFFFFFF;
+            char *out = (char *)ebx;
+            if (!zegar_pobierz(out)) return 0;
+            return 1;
+        }
+        case SYSCALL_MOUSE_BUTTONS:
+            return mouse_przyciski();
+        case SYSCALL_MOUSE_LEFT:
+            return mouse_lewy_przycisk();
+        case SYSCALL_KEYBOARD_CTRL:
+            return keyboard_ctrl_pressed();
+        case SYSCALL_KEYBOARD_ALT:
+            return keyboard_alt_pressed();
+        case SYSCALL_KEYBOARD_SHIFT:
+            return keyboard_shift_pressed();
+        case SYSCALL_KEYBOARD_WINDOWS:
+            return keyboard_windows_pressed();
+        case SYSCALL_KEYBOARD_DISCARD:
+            keyboard_discard_pending();
+            return 0;
+        case SYSCALL_SCREEN_SIZE:
+            return (uint32_t)((ekran_szerokosc & 0xFFFFU) | ((ekran_wysokosc & 0xFFFFU) << 16));
+        case SYSCALL_OKNO_MINIMALIZUJ: {
+            struct okno *okno = pobierz_okno_procesu((int)ebx);
+            if (!okno) return 0xFFFFFFFF;
+            okno_zminimalizuj(okno);
+            return 0;
+        }
+        case SYSCALL_OKNO_RESTORE: {
+            struct okno *okno = pobierz_okno_procesu((int)ebx);
+            if (!okno) return 0xFFFFFFFF;
+            if (okno->zminimalizowane) okno_przywroc(okno);
+            else if (okno->zmaksymalizowane) okno_przywroc_rozmiar(okno);
+            return 0;
+        }
+        case SYSCALL_OKNO_MAXIMALIZUJ: {
+            struct okno *okno = pobierz_okno_procesu((int)ebx);
+            if (!okno) return 0xFFFFFFFF;
+            okno_maksymalizuj(okno);
+            return 0;
+        }
+        case SYSCALL_OKNO_CZY_AKTYWNE: {
+            struct okno *okno = pobierz_okno_procesu((int)ebx);
+            return okno && okno_czy_aktywne(okno) ? 1U : 0U;
+        }
+        case SYSCALL_OKNO_USTAW_AKTYWNE: {
+            struct okno *okno = pobierz_okno_procesu((int)ebx);
+            if (!okno) return 0xFFFFFFFF;
+            okno_ustaw_aktywne(okno);
+            return 0;
+        }
+        case SYSCALL_PROCESS_SLEEP:
+            proces_sleep_until((uint64_t)timer_ticks_get() + ebx);
+            return 0;
+        case SYSCALL_PROCESS_STATS: {
+            struct proces *proc = (ebx == 0) ? proces_aktualny() : proces_find(ebx);
+            if (!proc || !wskaznik_uzytkownika_prawidlowy((const void *)ecx) ||
+                ecx > USER_MEM_END - 4U * sizeof(uint32_t))
+                return 0xFFFFFFFF;
+            uint32_t *out = (uint32_t *)ecx;
+            out[0] = proc->pid;
+            out[1] = (uint32_t)proc->state;
+            out[2] = (uint32_t)proc->priority;
+            out[3] = proc->cpu;
+            return 0;
+        }
+        case SYSCALL_PROCESS_SET_PRIORITY:
+            return proces_set_priority(ebx, (int32_t)ecx) == 0 ? 0U : 0xFFFFFFFFU;
+        case SYSCALL_FS_SIZE: {
+            if (!wskaznik_uzytkownika_prawidlowy((const void *)ebx))
+                return 0xFFFFFFFF;
+            return (uint32_t)fs_get_file_size((const char *)ebx);
+        }
+        case SYSCALL_FS_CREATE_FILE: {
+            if (!wskaznik_uzytkownika_prawidlowy((const void *)ebx))
+                return 0xFFFFFFFF;
+            return create_file((const char *)ebx, ecx) == 0 ? 0U : 0xFFFFFFFFU;
+        }
+        case SYSCALL_FS_CREATE_DIR: {
+            if (!wskaznik_uzytkownika_prawidlowy((const void *)ebx))
+                return 0xFFFFFFFF;
+            return create_dir((const char *)ebx) == 0 ? 0U : 0xFFFFFFFFU;
+        }
+        case SYSCALL_FS_DELETE: {
+            if (!wskaznik_uzytkownika_prawidlowy((const void *)ebx))
+                return 0xFFFFFFFF;
+            return delete_file((const char *)ebx) == 0 ? 0U : 0xFFFFFFFFU;
+        }
+        case SYSCALL_FS_WRITE: {
+            if (!wskaznik_uzytkownika_prawidlowy((const void *)ebx) ||
+                !wskaznik_uzytkownika_prawidlowy((const void *)ecx))
+                return 0xFFFFFFFF;
+            if (edx > USER_MEM_END - ecx)
+                return 0xFFFFFFFF;
+            return write_file((const char *)ebx, (const char *)ecx, edx) == 0 ? edx : 0xFFFFFFFFU;
+        }
+        case SYSCALL_RANDOM:
+            return random();
+        case SYSCALL_RANDOM_BYTES: {
+            if (!wskaznik_uzytkownika_prawidlowy((const void *)ebx))
+                return 0xFFFFFFFF;
+            if (ecx > USER_MEM_END - ebx)
+                return 0xFFFFFFFF;
+            return random_secure_bytes((uint8_t *)ebx, ecx) == 0 ? ecx : 0xFFFFFFFFU;
+        }
+        case SYSCALL_SCREEN_REFRESH:
+            odswiez_widok();
+            return 0;
+        case SYSCALL_OKNO_GEOMETRIA: {
+            struct okno *okno = pobierz_okno_procesu((int)ebx);
+            if (!okno || !wskaznik_uzytkownika_prawidlowy((const void *)ecx) ||
+                ecx > USER_MEM_END - 4U * sizeof(uint32_t))
+                return 0xFFFFFFFF;
+            uint32_t *out = (uint32_t *)ecx;
+            out[0] = (uint32_t)okno->x;
+            out[1] = (uint32_t)okno->y;
+            out[2] = (uint32_t)okno->szerokosc;
+            out[3] = (uint32_t)okno->wysokosc;
+            return 0;
         }
         case SYSCALL_SHUTDOWN: {
             shutdown();

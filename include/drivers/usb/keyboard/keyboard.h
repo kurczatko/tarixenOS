@@ -11,5 +11,6 @@ void usb_keyboard_discard_pending(void);
 uint8_t usb_keyboard_windows_pressed(void);
 uint8_t usb_keyboard_ctrl_pressed(void);
 uint8_t usb_keyboard_alt_pressed(void);
+uint8_t usb_keyboard_shift_pressed(void);
 
 #endif

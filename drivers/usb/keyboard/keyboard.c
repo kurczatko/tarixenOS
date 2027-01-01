@@ -134,3 +134,7 @@ uint8_t usb_keyboard_ctrl_pressed(void) {
 uint8_t usb_keyboard_alt_pressed(void) {
     return alt_pressed;
 }
+
+uint8_t usb_keyboard_shift_pressed(void) {
+    return shift_pressed;
+}

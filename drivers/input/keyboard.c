@@ -208,6 +208,11 @@ uint8_t keyboard_alt_pressed(void) {
     return tmp;
 }
 
+uint8_t keyboard_shift_pressed(void) {
+    if (shift_pressed) return 1;
+    return usb_keyboard_shift_pressed();
+}
+
 char keyboard_getchar(void) {
     char znak;
 

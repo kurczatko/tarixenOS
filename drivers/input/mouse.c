@@ -19,6 +19,7 @@ static uint8_t packet_size = 3;
 static int accumulated_x = 0;
 static int accumulated_y = 0;
 static uint8_t left_button_pressed = 0;
+static uint8_t mouse_button_mask = 0;
 
 void mouse_pozycja(int *x, int *y) {
     kursor_graficzny_pozycja(x, y);
@@ -84,6 +85,7 @@ void mouse_init(void) {
 }
 
 void mouse_process_event(int delta_x, int delta_y, int wheel, uint8_t buttons) {
+    mouse_button_mask = buttons;
     if (wheel) browser_scroll_wheel(wheel);
 
     if ((buttons & 1) && !left_button_pressed) {
@@ -198,4 +200,9 @@ uint8_t mouse_lewy_przycisk(void)
     }
     ostatni_stan = obecny;
     return klik;
+}
+
+uint8_t mouse_przyciski(void)
+{
+    return mouse_button_mask;
 }
