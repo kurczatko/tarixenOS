@@ -248,12 +248,99 @@ kernel_loaded:
     jmp video_mode_setup
 
 protected_mode_start:
+    ; BIOS VirtualBoxa po int 0x15/AH=0x87 zostawia wylaczona linie A20,
+    ; dlatego wlaczamy ja tutaj, po wszystkich wywolaniach BIOS-u
+    call enable_a20
+    jc a20_error
+    cli
     lgdt [gdt_descriptor]
 
     mov eax, cr0
     or eax, 0x1
     mov cr0, eax
     jmp dword CODE_SEG:protected_mode
+
+; wyjscie: CF = 0 gdy A20 wlaczona, CF = 1 gdy nie udalo sie wlaczyc
+enable_a20:
+    cli
+    cld
+    xor ax, ax
+    mov ds, ax
+    call a20_check
+    jnz .ok
+
+    mov ax, 0x2401                   ; 1) BIOS
+    int 0x15
+    cli
+    call a20_check
+    jnz .ok
+
+    in al, 0x92                      ; 2) szybka bramka A20
+    or al, 2
+    and al, 0xFE                     ; bit 0 = reset, musi byc 0
+    out 0x92, al
+    call a20_check
+    jnz .ok
+
+    call kbc_wait                    ; 3) kontroler klawiatury
+    mov al, 0xD1
+    out 0x64, al
+    call kbc_wait
+    mov al, 0xDF
+    out 0x60, al
+    call kbc_wait
+    mov cx, 0xFFFF
+.retry:
+    call a20_check
+    jnz .ok
+    loop .retry
+    stc
+    ret
+.ok:
+    clc
+    ret
+
+; porownuje 0000:7DFE z FFFF:7E0E (= 0x107DFE), zawartosc jest przywracana
+; wyjscie: ZF = 1 gdy A20 wylaczona (adresy sie zawijaja)
+a20_check:
+    push ds
+    push es
+    xor ax, ax
+    mov ds, ax
+    dec ax
+    mov es, ax
+    push word [es:0x7E0E]
+    push word [ds:0x7DFE]
+    mov word [es:0x7E0E], 0x00FF
+    mov word [ds:0x7DFE], 0xFF00
+    cmp word [es:0x7E0E], 0xFF00
+    pop word [ds:0x7DFE]
+    pop word [es:0x7E0E]
+    pop es
+    pop ds
+    ret
+
+kbc_wait:
+    push cx
+    mov cx, 0xFFFF
+.loop:
+    in al, 0x64
+    test al, 2
+    jz .done
+    loop .loop
+.done:
+    pop cx
+    ret
+
+a20_error:
+    mov ax, 0x0003                   ; tryb tekstowy
+    int 0x10
+    mov si, a20_error_message
+    call bios_print
+.halt:
+    cli
+    hlt
+    jmp .halt
 
 ; dane
 
@@ -339,6 +426,7 @@ bios_clear:
     int 0x10
     ret
 
+a20_error_message db 'TarixenOS: nie mozna wlaczyc linii A20', 13, 10, 0
 boot_loading_message db 'TarixenOS: ladowanie systemu...', 13, 10, 0
 live_image_message db 'TarixenOS: kopiowanie obrazu do RAM...', 13, 10, 0
 bios_cursor_row db 0

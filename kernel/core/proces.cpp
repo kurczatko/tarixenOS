@@ -1140,7 +1140,6 @@ static uint32_t time_slice_for(struct proces *p) {
 
 static void proces_free_user_space(uint32_t *pd) {
     if (!pd || pd == (uint32_t *)kernel_page_dir_phys) return;
-    uint32_t *fb_pt = (uint32_t *)(pd[0xFD000000 >> 22] & ~0xFFF);
     uint32_t first_pde = USER_MEM_START >> 22;
     uint32_t last_pde = (USER_MEM_END - 1U) >> 22;
     for (uint32_t pde = first_pde; pde <= last_pde; pde++) {
@@ -1151,7 +1150,6 @@ static void proces_free_user_space(uint32_t *pd) {
         }
         paging_free_frame(pt);
     }
-    paging_free_frame(fb_pt);
     paging_free_frame(pd);
 }
 
@@ -1953,13 +1951,9 @@ uint32_t *proces_klonuj_page_directory(void) {
     map_page(user_pt, USER_STACK_TOP - PAGE_SIZE, stack_frame,
              PAGE_PRESENT | PAGE_READWRITE | PAGE_USER);
 
-    uint32_t *fb_pt = (uint32_t *)oom_alloc_frame();
-    if (!fb_pt) { paging_free_frame((void *)stack_frame); paging_free_frame(user_pt); paging_free_frame(new_dir); return 0; }
-    for (int i = 0; i < 1024; i++) fb_pt[i] = 0;
-    for (int i = 0; i < 1024; i++) {
-        map_page(fb_pt, 0xFD000000 + i * PAGE_SIZE, 0xFD000000 + i * PAGE_SIZE, PAGE_PRESENT | PAGE_READWRITE);
-    }
-    new_dir[0xFD000000 >> 22] = ((uint32_t)fb_pt | PAGE_PRESENT | PAGE_READWRITE);
+    /* wspolne mapowania jadra powyzej 1 GiB (framebuffer, MMIO) */
+    for (int i = 256; i < 1024; i++)
+        new_dir[i] = kernel_dir[i];
 
     return new_dir;
 }

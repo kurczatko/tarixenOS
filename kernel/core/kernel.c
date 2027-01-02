@@ -368,8 +368,6 @@ void __attribute__((section(".text.entry"))) kernel_main(void)
     while(1) {
         char tekst_czasu[9];
         if (zegar_pobierz(tekst_czasu)) ustaw_czas_paska(tekst_czasu);
-        /* browser_anim_tick() NIE jest tu wolane - animacje taktuje
-         * wylacznie blok oparty na timerze ponizej (100 Hz = 10 ms/tick). */
         driver_manager_poll_all();
         net_task_run();
         acpi_sleep_poll();

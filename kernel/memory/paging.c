@@ -7,6 +7,11 @@
 
 #include <kernel/memory/paging.h>
 
+#define PAGE_4MB          0x00000080    /* bit PS w PDE (wymaga CR4.PSE) */
+#define CR4_PSE           0x00000010
+/* od 3 GiB w gore leza urzadzenia PCI: framebuffer i rejestry MMIO */
+#define MMIO_REGION_START 0xC0000000u
+
 __attribute__((aligned(4096))) static uint32_t page_directory[1024];
 __attribute__((aligned(4096))) static uint32_t page_table_low[1024];
 __attribute__((aligned(4096))) static uint32_t page_table_low2[1024];
@@ -68,6 +73,12 @@ int paging_map_identity_range(uint32_t addr, uint32_t size)
         uint32_t pte_index = (vaddr >> 12) & 0x3FFU;
         uint32_t pde = page_directory[pde_index];
         uint32_t *table;
+
+        if ((pde & PAGE_PRESENT) && (pde & PAGE_4MB)) {
+            /* juz zamapowane identycznosciowo strona 4 MiB */
+            page = (page | 0x3FFFFFu) + 1;
+            continue;
+        }
 
         if (!(pde & PAGE_PRESENT)) {
             table = (uint32_t *)paging_alloc_frame();
@@ -145,6 +156,15 @@ void paging_init(void)
     for (int i = 0; i < 1024; i++) {
         map_page(page_table_fb, 0xFD000000 + i * PAGE_SIZE, 0xFD000000 + i * PAGE_SIZE, PAGE_PRESENT | PAGE_READWRITE);
     }
+    for (uint32_t i = MMIO_REGION_START >> 22; i < 1024; i++) {
+        if (!(page_directory[i] & PAGE_PRESENT))
+            page_directory[i] = (i << 22) | PAGE_PRESENT | PAGE_READWRITE | PAGE_4MB;
+    }
+
+    uint32_t cr4;
+    asm volatile ("mov %%cr4, %0" : "=r"(cr4));
+    cr4 |= CR4_PSE;
+    asm volatile ("mov %0, %%cr4" :: "r"(cr4));
 
     asm volatile ("mov %0, %%cr3" :: "r"(page_directory));
 
