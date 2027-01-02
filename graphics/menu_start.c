@@ -21,6 +21,7 @@
 #include <kernel/apps/malowanie.h>
 #include <kernel/apps/telefon.h>
 #include <kernel/apps/installer.h>
+#include <fs/system_plikow.h>
 #include <kernel/core/zadania.h>
 #include <graphics/terminal.h>
 #include <graphics/ustawienia.h>
@@ -66,7 +67,11 @@ extern uint32_t *obraz;
 #define POZYCJA_ODSTEP 2
 /* Menu Start miesci trzy pozycje w limicie rozmycia tla.
  * SZKLO_MAX_H (80 px z rysowanie.c), inaczej rysuj_szklo ja obetnie. */
-#define MENU_LICZBA_POZYCJI 3
+/* "Instalator systemu" jest tylko w systemie live (z ISO). Po instalacji
+ * na dysk znika z menu Start i docka. */
+#define MENU_POZYCJE_MAKS   3
+#define MENU_PIERWSZA       (fs_has_live_image() ? 0 : 1)
+#define MENU_LICZBA_POZYCJI (MENU_POZYCJE_MAKS - MENU_PIERWSZA)
 #define MENU_WYSOKOSC (2 * MENU_MARGINES + MENU_LICZBA_POZYCJI * POZYCJA_WYSOKOSC + \
                        (MENU_LICZBA_POZYCJI - 1) * POZYCJA_ODSTEP)
 
@@ -81,7 +86,8 @@ extern uint32_t *obraz;
 #define DOCK_WYS     DOCK_WYSOKOSC_PX
 #define DOCK_DOL     DOCK_MARGINES_DOLNY
 #define DOCK_PROMIEN 16
-#define DOCK_APEK    13
+#define DOCK_APEK_MAKS 13    /* instalator musi byc ostatni na listach */
+#define DOCK_APEK    (fs_has_live_image() ? DOCK_APEK_MAKS : DOCK_APEK_MAKS - 1)
 #define DOCK_ROZDZ   16
 #define DOCK_Y       DOCK_SZKLO_Y
 #define DOCK_IKONA_Y (DOCK_Y + 9)
@@ -331,7 +337,7 @@ static void ikona_instalator(int x, int y)
  * DOCK: wszystkie aplikacje, ktore byly w menu start (bez WYLACZ).
  * Po prawej, za separatorem, sa zminimalizowane okna.
  * ==================================================================== */
-static void (*const ikony_dock[DOCK_APEK])(int, int) = {
+static void (*const ikony_dock[DOCK_APEK_MAKS])(int, int) = {
     ikona_notatnik,
     ikona_konta,
     ikona_pliki,
@@ -347,7 +353,7 @@ static void (*const ikony_dock[DOCK_APEK])(int, int) = {
     ikona_instalator
 };
 
-static const char *const nazwy_dock[DOCK_APEK] = {
+static const char *const nazwy_dock[DOCK_APEK_MAKS] = {
     "NOTATNIK", "KONTA", "PLIKI", "WWW", "KALKULATOR",
     "GRA", "MALOWANIE", "ZADANIA", "DUSZKI", "TERMINAL", "USTAWIENIA", "TELEFON",
     "INSTALATOR"
@@ -400,7 +406,7 @@ static struct okno *dock_okno_min(int j)
 #define DOCK_MAG_PROMIEN   100     /* zasieg powiekszenia wokol kursora (px) */
 #define DOCK_MAG_MAX       1741    /* maksymalna skala: 1.7x (1024 = 1.0) */
 #define DOCK_MAG_PODEJSCIE 36      /* ile px nad dockiem zaczyna sie powiekszanie */
-#define DOCK_MAX_POZ       (DOCK_APEK + 16)
+#define DOCK_MAX_POZ       (DOCK_APEK_MAKS + 16)
 #define DOCK_BLOK          44      /* bufor ikony: 32 px + zapas na cien */
 #define DOCK_BLOK_X        6
 #define DOCK_BLOK_Y        4
@@ -418,7 +424,7 @@ static int dock_my = -1000;
 static int dock_hover_aktywny;
 
 /* ikony z kanalem alfa (premultiplied ARGB), potrzebne do skalowania */
-static uint32_t dock_cache[DOCK_APEK + 1][DOCK_BLOK * DOCK_BLOK];
+static uint32_t dock_cache[DOCK_APEK_MAKS + 1][DOCK_BLOK * DOCK_BLOK];
 static int dock_cache_proba;
 static int dock_cache_ok;
 
@@ -430,7 +436,7 @@ static void ikona_generyczna(int x, int y)
 
 static void dock_ikona_bezposrednio(int idx, int x, int y)
 {
-    if (idx >= 0 && idx < DOCK_APEK) ikony_dock[idx](x, y);
+    if (idx >= 0 && idx < DOCK_APEK_MAKS) ikony_dock[idx](x, y);
     else ikona_generyczna(x, y);
 }
 
@@ -454,7 +460,7 @@ static void dock_zbuduj_cache(void)
         for (int i = 0; i < DOCK_BLOK; i++)
             zapas[j * DOCK_BLOK + i] = obraz[(by + j) * EKRAN_SZEROKOSC + bx + i];
 
-    for (int idx = 0; idx <= DOCK_APEK && ok; idx++) {
+    for (int idx = 0; idx <= DOCK_APEK_MAKS && ok; idx++) {
         for (int przebieg = 0; przebieg < 2 && ok; przebieg++) {
             uint32_t tlo = przebieg ? 0x00FFFFFF : 0x00000000;
             uint32_t *cel = przebieg ? biale : czarne;
@@ -652,7 +658,7 @@ static void dock_rysuj_pozycje(int cache_idx, const char *tytul, const struct do
     int gora = dock_ikona_gora(p);
     if (dock_cache_ok) dock_blit(cache_idx, lewo, gora, p->s);
     else dock_ikona_bezposrednio(cache_idx, lewo, gora);
-    if (cache_idx >= DOCK_APEK) {     /* okno bez rozpoznanej aplikacji: pierwsza litera */
+    if (cache_idx >= DOCK_APEK_MAKS) {     /* okno bez rozpoznanej aplikacji: pierwsza litera */
         char lit[2];
         lit[0] = (tytul && tytul[0]) ? male_na_duze(tytul[0]) : '?';
         lit[1] = 0;
@@ -693,7 +699,7 @@ static void dock_uruchom(int indeks);
 static uint8_t sm_otwarte;
 static int sm_hover = -1;
 
-static const char *const nazwy_menu95[DOCK_APEK] = {
+static const char *const nazwy_menu95[DOCK_APEK_MAKS] = {
     "Notatnik", "Konta", "Pliki", "Przegladarka", "Kalkulator",
     "Gra", "Malowanie", "Menedzer zadan", "Duszki", "Terminal", "Ustawienia", "Telefon",
     "Instalator systemu"
@@ -1120,7 +1126,7 @@ void menu_start_rysuj_dock(void)
             struct okno *o = dock_okno_min(j);
             if (!o) continue;
             int idx = dock_indeks_dla_tytulu(o->tytul);
-            dock_rysuj_pozycje(idx >= 0 ? idx : DOCK_APEK, o->tytul, &dock_p[DOCK_APEK + j]);
+            dock_rysuj_pozycje(idx >= 0 ? idx : DOCK_APEK_MAKS, o->tytul, &dock_p[DOCK_APEK + j]);
         }
     }
 }
@@ -1325,7 +1331,7 @@ static void menu_start_narysuj(void)
 {
     rysuj_szklo(MENU_X, MENU_Y, MENU_SZEROKOSC, MENU_WYSOKOSC, 10, KOLOR_TLO_MENU, 150, 1);
 
-    static const char *const pozycje[MENU_LICZBA_POZYCJI] = {
+    static const char *const pozycje[MENU_POZYCJE_MAKS] = {
         "INSTALATOR SYSTEMU", "WYLACZ", "URUCHOM PONOWNIE"
     };
     for (int i = 0; i < MENU_LICZBA_POZYCJI; i++) {
@@ -1333,7 +1339,7 @@ static void menu_start_narysuj(void)
         polprzezroczysty_zaokr(MENU_X + 6, gora, MENU_SZEROKOSC - 12, POZYCJA_WYSOKOSC, 5,
                                KOLOR_ELEMENT_MENU, 120);
         rysuj_tekst_chicago(MENU_X + 18, gora + (POZYCJA_WYSOKOSC / 2) - 4,
-                            pozycje[i], KOLOR_TEKST_BIALY);
+                            pozycje[MENU_PIERWSZA + i], KOLOR_TEKST_BIALY);
     }
 
     odswiez_widok();
@@ -1445,6 +1451,7 @@ void menu_start_mouse_click(void)
         if (x >= MENU_X && x < MENU_X + MENU_SZEROKOSC &&
             y >= MENU_Y && y < MENU_Y + MENU_WYSOKOSC) {
             int it = menu_pozycja_at(x, y);
+            if (it >= 0) it += MENU_PIERWSZA;
             if (it == 0) instalator_systemu_otworz();
             else if (it == 1) shutdown();
             else if (it == 2) system_restartuj();
